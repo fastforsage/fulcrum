@@ -280,6 +280,15 @@ docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
   fastforsage/fulcrum:latest devices
 ```
 
+`docker cp` копирует симлинки как есть — если внутри образа `libamdhip64.so`
+указывает на абсолютный путь вида `/opt/rocm/lib/libamdhip64.so.7`, после
+копирования в `/opt/rocm-gfx906` он станет битым (`devices` так и скажет:
+«битый симлинк: цель отсутствует»). Проверка и лечение:
+
+```bash
+ls -l /opt/rocm-gfx906/lib/libamdhip64.so*     # цель должна существовать
+```
+
 **(б) Собрать наш образ поверх ROCm-образа** — всё внутри, на хосте не нужно
 ничего, кроме docker:
 
@@ -473,6 +482,9 @@ PPL на `tests/data/ppl-sample.txt` — **568.9945**. На другом жел�
 |---|---|---|
 | `docker load`: `invalid tar header` / `unrecognized image format` | файл обрезан или это не `docker save`-архив | сверить `sha256sum -c fulcrum-*.sha256`; пересобрать `./scripts/build-image.sh --save` |
 | `libamdhip64.so: cannot open shared object file` | не смонтирован `/opt/rocm` или не задан путь | `-v /opt/rocm:/opt/rocm:ro -e FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so` |
+| `devices`: «libamdhip64.so не найдена», хотя `/opt/rocm` смонтирован | сообщение старое и скрывало причину; теперь движок печатает настоящий `dlerror` с подсказкой | пересоберите/обновите образ (`docker pull`) и повторите; если причина не ясна — `docker run --rm --entrypoint sh -v /opt/rocm:/opt/rocm:ro <образ> -c 'ls -l /opt/rocm/lib/libamdhip64*; ldd /opt/rocm/lib/libamdhip64.so.7 \| grep -i "not found"'` |
+| «version `GLIBC_2.3x' not found» | ROCm собран под более новую glibc, чем в `runtime`-образе (Debian 12 = 2.36) | собрать образ на базе своей ROCm: `docker build --target gfx906 -t fulcrum:gfx906 .`, затем `docker-compose.gfx906.yml` |
+| «libhsa-runtime64.so.1: cannot open shared object file» | у `libamdhip64.so` не находятся её собственные зависимости (`/opt/rocm/lib` не в путях загрузчика) | `-e LD_LIBRARY_PATH=/opt/rocm/lib` |
 | `error while loading shared libraries: libdrm.so.2` | в минимальном слое нет `libdrm` (см. §5) | собрать через `docker build` (там `libdrm2`) или `-v /usr/lib/x86_64-linux-gnu/libdrm.so.2:/usr/lib/x86_64-linux-gnu/libdrm.so.2:ro` |
 | `devices` печатает «GPU-путь выключен» даже с ROCm | образ собран как `tiny` (musl static) | взять цель `runtime` — статический бинарь не умеет `dlopen` |
 | `hipErrorNoBinaryForGpu` / «ядро не найдено» | `.hsaco` собран под другую архитектуру | пересобрать `./scripts/build-hip.sh` на этой машине и смонтировать новый файл |

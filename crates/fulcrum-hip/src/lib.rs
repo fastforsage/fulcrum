@@ -51,14 +51,37 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::LibNotFound { candidates } => write!(
-                f,
-                "libamdhip64.so не найдена (искали: {}). GPU-путь выключен, CPU работает. \
-                 Укажите путь явно: FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so",
-                candidates.join(", ")
-            ),
+            Error::LibNotFound { candidates } => {
+                let hint = if candidates.iter().any(|c| c.starts_with("/opt/rocm")) {
+                    " Похоже, /opt/rocm не смонтирован: -v /opt/rocm:/opt/rocm:ro"
+                } else {
+                    ""
+                };
+                write!(
+                    f,
+                    "libamdhip64.so не найдена (искали: {}). GPU-путь выключен, CPU работает. \
+                     Укажите путь явно: FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so.{hint}",
+                    candidates.join(", ")
+                )
+            }
             Error::OpenFailed { lib, reason } => {
-                write!(f, "не удалось открыть {lib}: {reason}")
+                // dlerror говорит правду, но не подсказывает, что делать. Три
+                // самых частых случая на железе — с готовым рецептом.
+                let hint = if reason.contains("GLIBC_") || reason.contains("version `") {
+                    " — ROCm собран под другую glibc: соберите образ на базе своей ROCm \
+                     (`docker build --target gfx906`) или поставьте ROCm под вашу систему"
+                } else if reason.contains("cannot open shared object file") {
+                    " — не хватает зависимостей ROCm: добавьте LD_LIBRARY_PATH=/opt/rocm/lib \
+                     и проверьте, что /opt/rocm смонтирован целиком"
+                } else if reason.contains("битый симлинк") {
+                    " — проверьте, что внутри смонтированного каталога лежит файл \
+                     libamdhip64.so.<версия> (docker cp копирует симлинки как есть)"
+                } else if reason.contains("invalid ELF header") || reason.contains("wrong ELF") {
+                    " — это не разделяемая библиотека x86_64 (архитектура или битый файл)"
+                } else {
+                    ""
+                };
+                write!(f, "не удалось открыть {lib}: {reason}{hint}")
             }
             Error::MissingSymbols { lib, missing } => write!(
                 f,
@@ -202,22 +225,54 @@ fn candidates() -> Vec<String> {
         "libamdhip64.so.6".to_string(),
         "libamdhip64.so.5".to_string(),
         "/opt/rocm/lib/libamdhip64.so".to_string(),
+        // часть сборок ROCm кладёт библиотеки в lib64
+        "/opt/rocm/lib64/libamdhip64.so".to_string(),
     ]
+}
+
+/// `dlerror` про «нет самого файла» (а не про сломанную зависимость).
+///
+/// `dlopen("libamdhip64.so")` без пути пишет `libamdhip64.so: cannot open shared
+/// object file: No such file or directory`. Если же не хватает зависимости,
+/// первым в сообщении будет **её** имя: `libhsa-runtime64.so.1: cannot open …`.
+/// Несовпадение glibc — `…: version `GLIBC_2.38' not found`, это не «нет файла».
+fn is_missing_self(reason: &str, target: &str) -> bool {
+    if reason.contains("version `") || reason.contains("invalid ELF") || reason.contains("wrong ELF") {
+        return false;
+    }
+    let named = reason.split(':').next().unwrap_or("").trim();
+    (named == target || named.ends_with(target)) && reason.contains("No such file")
+}
+
+/// «Ценность» ошибки для выбора лучшего сообщения: чем больше, тем полезнее.
+fn e_rank(e: &Error) -> u8 {
+    match e {
+        Error::MissingSymbols { .. } => 3,
+        Error::OpenFailed { .. } => 2,
+        _ => 1,
+    }
+}
+
+/// Стоит ли заменить `prev` на `new` (сообщение информативнее).
+fn worth(new_rank: u8, prev: &Error) -> bool {
+    new_rank > e_rank(prev)
 }
 
 impl Hip {
     /// Загрузить HIP: `FULCRUM_HIP_LIB`, затем стандартные имена и `/opt/rocm`.
+    ///
+    /// Из всех неудач возвращается **самая осмысленная**: «нет символов» лучше
+    /// «не открылась», а «не открылась, потому что нет зависимостей / другая
+    /// glibc» лучше «не найдена». Иначе пользователь видит «не найдена» там,
+    /// где библиотека лежит, но не грузится, и идёт искать не то.
     pub fn load() -> Result<Hip, Error> {
         let cands = candidates();
         let mut last: Option<Error> = None;
         for lib in &cands {
             match Hip::load_lib(lib) {
                 Ok(h) => return Ok(h),
-                // «нет символов» — это чужая библиотека; пробуем дальше, но
-                // причину запомним: она полезнее, чем «не найдена»
-                Err(e @ Error::MissingSymbols { .. }) => last = Some(e),
                 Err(e) => {
-                    if last.is_none() {
+                    if last.as_ref().map_or(true, |prev| worth(e_rank(&e), prev)) {
                         last = Some(e);
                     }
                 }
@@ -234,11 +289,29 @@ impl Hip {
         })?;
         // SAFETY: dlopen ожидает C-строку; RTLD_NOW|RTLD_GLOBAL — стандартный
         // режим для драйверных библиотек (нужны символы из зависимостей).
+        // Путь с «/» проверяем по файловой системе: dlopen в случае симлинка,
+        // зависимостей и несовпадения glibc говорит одно и то же «No such file
+        // or directory» (или «not found»), и раньше **любая** такая ошибка
+        // превращалась в «библиотека не найдена» — вместе с настоящей причиной.
+        if path.contains('/') {
+            if std::fs::symlink_metadata(path).is_err() {
+                return Err(Error::LibNotFound { candidates: vec![path.to_string()] });
+            }
+            if !std::path::Path::new(path).exists() {
+                return Err(Error::OpenFailed {
+                    lib: path.to_string(),
+                    reason: "битый симлинк: цель отсутствует".to_string(),
+                });
+            }
+        }
+
         let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
         if handle.is_null() {
             let reason = unsafe { dl_error() }.unwrap_or_else(|| "dlopen вернул NULL".to_string());
-            // отличаем «нет файла» от «файл есть, но не открылся»
-            return Err(if reason.contains("No such file") || reason.contains("not found") {
+            // имя без «/» ищем через загрузчик: «нет файла» — только если
+            // dlerror называет именно его, а не отсутствующую зависимость
+            let self_missing = !path.contains('/') && is_missing_self(&reason, path);
+            return Err(if self_missing {
                 Error::LibNotFound { candidates: vec![path.to_string()] }
             } else {
                 Error::OpenFailed { lib: path.to_string(), reason }
@@ -737,5 +810,74 @@ mod tests {
         };
         let g = d.fp32_gflops();
         assert!((12_000.0..15_000.0).contains(&g), "оценка {g} Гфлоп/с");
+    }
+}
+
+#[cfg(test)]
+mod diag_tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_vs_missing_dependency() {
+        // нет самого файла — это «не найдена»
+        assert!(is_missing_self(
+            "libamdhip64.so: cannot open shared object file: No such file or directory",
+            "libamdhip64.so"
+        ));
+        // нет зависимости — это НЕ «не найдена»: dlerror называет другую библиотеку
+        assert!(!is_missing_self(
+            "libhsa-runtime64.so.1: cannot open shared object file: No such file or directory",
+            "libamdhip64.so.7"
+        ));
+        // несовпадение glibc — тоже не «не найдена»
+        assert!(!is_missing_self(
+            "/opt/rocm/lib/libamdhip64.so.7: version `GLIBC_2.38' not found (required by /opt/rocm/lib/libamdhip64.so.7)",
+            "libamdhip64.so.7"
+        ));
+    }
+
+    #[test]
+    fn dangling_symlink_says_so() {
+        // ровно этот случай бывает при монтировании ROCm: симлинк есть, цели нет
+        let dir = fulcrum_testkit::temp_path("hip-dangling");
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("libamdhip64.so");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir.join("libamdhip64.so.7"), &link).unwrap();
+
+        let e = Hip::load_lib(link.to_str().unwrap()).unwrap_err();
+        let msg = e.to_string();
+        assert!(matches!(e, Error::OpenFailed { .. }), "{e:?}");
+        assert!(msg.contains("битый симлинк"), "{msg}");
+        std::fs::remove_file(&link).ok();
+    }
+
+    #[test]
+    fn glibc_mismatch_has_actionable_hint() {
+        let e = Error::OpenFailed {
+            lib: "/opt/rocm/lib/libamdhip64.so.7".into(),
+            reason: "version `GLIBC_2.38' not found (required by …)".into(),
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("GLIBC_2.38"), "{msg}");
+        assert!(msg.contains("gfx906"), "ожидали подсказку про образ: {msg}");
+    }
+
+    #[test]
+    fn missing_dependency_has_ld_library_path_hint() {
+        let e = Error::OpenFailed {
+            lib: "/opt/rocm/lib/libamdhip64.so.7".into(),
+            reason: "libhsa-runtime64.so.1: cannot open shared object file: No such file or directory".into(),
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("LD_LIBRARY_PATH"), "{msg}");
+    }
+
+    #[test]
+    fn not_found_mentions_mount_hint() {
+        let e = Error::LibNotFound {
+            candidates: vec!["/opt/rocm/lib/libamdhip64.so".into()],
+        };
+        assert!(e.to_string().contains("смонтирован"), "{e}");
     }
 }
