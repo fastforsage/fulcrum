@@ -223,9 +223,12 @@ pub fn serve(bind: &str) -> io::Result<()> {
     eprintln!("fulcrum monitor → http://{bind}/");
     for stream in listener.incoming() {
         match stream {
+            // поток на соединение: зависший клиент не тормозит монитор
             Ok(mut s) => {
-                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                let _ = handle(&mut s);
+                std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let _ = handle(&mut s);
+                });
             }
             Err(e) => eprintln!("accept: {e}"),
         }
