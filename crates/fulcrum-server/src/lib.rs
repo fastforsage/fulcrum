@@ -16,7 +16,6 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 pub mod analyze;
@@ -26,103 +25,9 @@ pub use engine::{Engine, GenOpts};
 
 // ---------- метрики ----------
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct GpuStats {
-    pub busy_percent: Option<u32>,
-    pub temp_c: Option<f32>,
-    pub power_w: Option<f32>,
-    pub vram_used: Option<u64>,
-    pub vram_total: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SysStats {
-    pub gpu: Option<GpuStats>,
-    pub load1: f32,
-    pub mem_used_kib: u64,
-    pub mem_total_kib: u64,
-    pub uptime_s: f64,
-}
-
-fn read_trim(path: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Первый `/sys/class/drm/cardN` с amdgpu-интерфейсом (без card0-eDP-1).
-fn drm_card() -> Option<PathBuf> {
-    let mut cards: Vec<PathBuf> = std::fs::read_dir("/sys/class/drm")
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            name.starts_with("card") && !name.contains('-')
-        })
-        .collect();
-    cards.sort();
-    cards.into_iter().find(|c| {
-        c.join("device/gpu_busy_percent").exists()
-            || c.join("device/mem_info_vram_total").exists()
-    })
-}
-
-pub fn collect_gpu() -> Option<GpuStats> {
-    let card = drm_card()?;
-    let dev = card.join("device");
-
-    let busy_percent = read_trim(&dev.join("gpu_busy_percent")).and_then(|s| s.parse().ok());
-
-    let mut temp_c = None;
-    let mut power_w = None;
-    if let Ok(hwmon) = std::fs::read_dir(dev.join("hwmon")) {
-        for e in hwmon.flatten() {
-            let h = e.path();
-            if temp_c.is_none() {
-                temp_c = read_trim(&h.join("temp1_input")).and_then(|s| {
-                    s.parse::<f32>().ok().map(|milli| milli / 1000.0)
-                });
-            }
-            if power_w.is_none() {
-                power_w = read_trim(&h.join("power1_average")).and_then(|s| {
-                    s.parse::<f64>().ok().map(|micro| (micro / 1_000_000.0) as f32)
-                });
-            }
-        }
-    }
-
-    let vram_used = read_trim(&dev.join("mem_info_vram_used")).and_then(|s| s.parse().ok());
-    let vram_total = read_trim(&dev.join("mem_info_vram_total")).and_then(|s| s.parse().ok());
-
-    Some(GpuStats { busy_percent, temp_c, power_w, vram_used, vram_total })
-}
-
-pub fn collect_sys() -> SysStats {
-    let load1 = std::fs::read_to_string("/proc/loadavg")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|x| x.parse().ok()))
-        .unwrap_or(0.0);
-
-    let (mut used, mut total) = (0u64, 0u64);
-    if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
-        for line in mi.lines() {
-            if let Some(v) = line.strip_prefix("MemTotal:") {
-                total = v.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
-            } else if let Some(v) = line.strip_prefix("MemAvailable:") {
-                let avail: u64 = v.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
-                used = total.saturating_sub(avail);
-            }
-        }
-    }
-
-    let uptime_s = std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|x| x.parse().ok()))
-        .unwrap_or(0.0);
-
-    SysStats { gpu: collect_gpu(), load1, mem_used_kib: used, mem_total_kib: total, uptime_s }
-}
+// Выбор карты и разбор `/proc` живут в рантайме: этим же пользуется
+// `fulcrum doctor`. Здесь только реэкспорт, чтобы не было двух истин.
+pub use fulcrum_runtime::sysinfo::{collect_gpu, collect_sys, GpuStats, SysStats};
 
 // ---------- JSON (вручную, без serde) ----------
 
@@ -142,7 +47,8 @@ pub fn stats_json(s: &SysStats) -> String {
 pub fn stats_json_with(s: &SysStats, engine: Option<&Engine>) -> String {
     let gpu = match &s.gpu {
         Some(g) => format!(
-            "{{\"busy\":{},\"temp_c\":{},\"power_w\":{},\"vram_used\":{},\"vram_total\":{}}}",
+            "{{\"card\":\"{}\",\"busy\":{},\"temp_c\":{},\"power_w\":{},\"vram_used\":{},\"vram_total\":{}}}",
+            engine::json_escape(&g.card),
             opt_num(g.busy_percent),
             opt_num(g.temp_c),
             opt_num(g.power_w),
@@ -240,6 +146,7 @@ input[type=number]{width:90px}
 <script>
 const F=n=>n==null?"—":n;
 const GiB=b=>b==null?"—":(b/2**30).toFixed(1)+" GiB";
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 function card(k,v,u,bar,cls){return `<div class="c"><div class="k">${k}</div><div class="v">${v}</div><div class="u">${u||""}</div>${bar!=null?`<div class="bar"><i id="${cls}" style="width:${bar}%"></i></div>`:""}</div>`}
 async function tick(){
  try{
@@ -253,10 +160,13 @@ async function tick(){
    h+=card("GPU power",F(g.power_w),"W");
    h+=card("VRAM",GiB(g.vram_used),g.vram_total?"/ "+GiB(g.vram_total):"",
      g.vram_total?100*g.vram_used/g.vram_total:null,"w");
+  if(g.card)h+=card("GPU card",esc(g.card),g.vram_total?GiB(g.vram_total):"какая карта опрашивается",null,"");
   } else h+=card("GPU","нет данных","sysfs amdgpu не найден");
   h+=card("CPU load",s.cpu.load1.toFixed(2),"1 min avg");
   const mp=100*s.cpu.mem_used_kib/s.cpu.mem_total_kib;
   h+=card("RAM",GiB(s.cpu.mem_used_kib*1024),"/ "+GiB(s.cpu.mem_total_kib*1024),mp,"");
+  if(s.cpu.swap_total_kib)h+=card("swap",GiB(s.cpu.swap_used_kib*1024),
+     "/ "+GiB(s.cpu.swap_total_kib*1024),100*s.cpu.swap_used_kib/s.cpu.swap_total_kib,"w");
   const u=s.uptime_s|0;
   h+=card("Uptime",`${u/86400|0}d ${u%86400/3600|0}h ${u%3600/60|0}m`,"");
   if(s.model){
@@ -309,7 +219,6 @@ document.getElementById("tab-an").onclick=()=>show("an");
 // ---- анализ ----
 const anFile=document.getElementById("an-file"),anErr=document.getElementById("an-err"),
       anRes=document.getElementById("an-res"),anGo=document.getElementById("an-go");
-const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const row=(k,v)=>`<div class="row"><span>${esc(k)}</span><span>${v}</span></div>`;
 async function loadModels(){
  anErr.textContent="";
@@ -780,6 +689,7 @@ mod tests {
     fn json_shape() {
         let s = SysStats {
             gpu: Some(GpuStats {
+                card: "card1".to_string(),
                 busy_percent: Some(97),
                 temp_c: Some(64.5),
                 power_w: Some(130.2),
@@ -789,9 +699,12 @@ mod tests {
             load1: 1.25,
             mem_used_kib: 5_000_000,
             mem_total_kib: 16_000_000,
+            swap_used_kib: 0,
+            swap_total_kib: 0,
             uptime_s: 3661.0,
         };
         let j = stats_json(&s);
+        assert!(j.contains("\"card\":\"card1\""), "{j}");
         assert!(j.contains("\"busy\":97"));
         assert!(j.contains("\"temp_c\":64.5"));
         assert!(j.contains("\"load1\":1.25"));
@@ -801,7 +714,7 @@ mod tests {
 
     #[test]
     fn json_null_gpu() {
-        let s = SysStats { gpu: None, load1: 0.0, mem_used_kib: 0, mem_total_kib: 1, uptime_s: 0.0 };
+        let s = SysStats { gpu: None, mem_used_kib: 0, mem_total_kib: 1, ..Default::default() };
         let j = stats_json(&s);
         assert!(j.contains("\"gpu\":null"));
     }

@@ -583,3 +583,21 @@ fn generate_mlock_reports_honestly_and_still_generates() {
     assert!(err.contains("mlock:"), "{err}");
     assert!(stdout(&o).contains("hi"), "{}", stdout(&o));
 }
+
+#[test]
+fn doctor_reports_json_and_survives_a_machine_without_gpu() {
+    // Диагностика обязана досказать до конца даже там, где нет ни карты, ни
+    // ROCm: код возврата может быть 1, но вывод — валидный JSON.
+    let o = run(&["doctor", "--json"]);
+    let j = stdout(&o);
+    assert!(j.trim_start().starts_with('{'), "не JSON: {j}");
+    assert!(j.contains("\"checks\":["), "{j}");
+    for key in ["модели", "GPU", "devices", "HIP", "hsaco", "mlock", "RAM"] {
+        assert!(j.contains(key), "нет проверки {key}: {j}");
+    }
+    assert!(j.contains("\"level\":\"ok\"") || j.contains("\"level\":\"bad\""), "{j}");
+
+    let text = stdout(&run(&["doctor"]));
+    assert!(text.contains("Fulcrum doctor"), "{text}");
+    assert!(text.contains("✅") || text.contains("❌"), "{text}");
+}

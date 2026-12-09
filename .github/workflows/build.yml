@@ -51,6 +51,13 @@ jobs:
           for f in scripts/*.sh scripts/tests/*.sh; do bash -n "$f"; done
           ./scripts/tests/gfx906-up.sh
 
+      # doctor обязан досказать до конца даже там, где нет ни карты, ни ROCm:
+      # код возврата может быть 1, а вывод — валидный JSON
+      - name: doctor на машине без GPU
+        run: |
+          ./target/release/fulcrum doctor --json > /tmp/doctor.json || true
+          python3 -c "import json;d=json.load(open('/tmp/doctor.json'));assert d['checks'],'пусто';print(d['summary'])"
+
       - name: smoke-проверка бинарника
         run: |
           ./target/release/fulcrum --help | grep -q "usage: fulcrum inspect"

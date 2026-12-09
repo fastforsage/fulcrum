@@ -44,6 +44,7 @@ macro_rules! outn {
 
 // модуль объявлен после макросов `out!`/`outn!`: `macro_rules!` виден только
 // тому, что идёт ниже по тексту
+mod doctor;
 mod inspect;
 
 fn main() {
@@ -52,6 +53,17 @@ fn main() {
     let cmd = it.next();
     let arg = it.next();
     let extra = it.next();
+
+    // у doctor нет позиционных аргументов: всё после него — флаги
+    if cmd.as_deref() == Some("doctor") {
+        let mut tail: Vec<String> = arg.into_iter().collect();
+        if let Some(x) = extra {
+            tail.push(x);
+        }
+        tail.extend(it);
+        doctor::run(tail);
+        return;
+    }
 
     match (cmd.as_deref(), arg, extra) {
         (Some("inspect"), Some(path), rest) => {
@@ -103,6 +115,7 @@ fn usage() {
     out!("usage: fulcrum inspect <file.gguf> [--vram-mb N] [--ram-mb N] [--ctx N] [--kv f32|q8_0]");
     out!("                       [--json] [--tensors] [--metadata]");
     out!("                            (раскладка по VRAM/RAM и оценка ток/с без загрузки весов)");
+    out!("       fulcrum doctor [--json]   # что здесь работает: GPU, /dev/kfd, HIP, hsaco, mlock, модели");
     out!("       fulcrum tokenize <file.gguf> <text>");
     out!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
     out!("                        [--backend cpu|hip|auto] [--hsaco gemv.hsaco]");

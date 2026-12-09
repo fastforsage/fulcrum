@@ -4,7 +4,7 @@
 **как** поддерживать тесты в рабочем состоянии. Он же — инструкция для того,
 кто впервые ломает тест и не понимает, «эталон врёт или код».
 
-Сводка на текущий момент: **237 тестов + 1 doctest = 238 проверок**, ещё
+Сводка на текущий момент: **253 теста + 1 doctest = 254 проверки**, ещё
 **5 тестов помечены `#[ignore]`** — они запускаются только на настоящей карте
 (`scripts/gpu-acceptance.sh`). `cargo test --workspace` ≈ 7 секунд,
 внешних зависимостей нет (тестовый каркас `fulcrum-testkit` — тоже только std).
@@ -59,6 +59,8 @@ GPU-путь проверяется на поддельной `libamdhip64.so`, 
 | `crates/fulcrum-tokenizer/tests/edges.rs` | 9 | multibyte, `<0xXX>`-края, `<unk>` вместо байта, спец-токены не матчатся из текста, отказ на BPE |
 | `crates/fulcrum-kernels/src/*` | 29 | GEMM/softmax/attention/RMSNorm/MoE + деквант всех ходовых квантов (K-кванты, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_K`) + инварианты таблиц IQ2_XXS |
 | `crates/fulcrum-kernels/tests/golden_dequant.rs` | 14 | **сверка с ggml**: `Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K`, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0`, IQ2_XXS — по 8 блоков каждого, плюс F16/BF16 и `dequant_row_by_id` |
+| `crates/fulcrum-runtime/src/sysinfo.rs` | 6 | sysfs: выбор дискретной карты (iGPU 512 МиБ не перекрывает MI50), hwmon и `power1_input` как запасной источник, разбор `/proc/meminfo` |
+| `crates/fulcrum-cli/src/doctor.rs` | 9 | `fulcrum doctor`: модели, GPU, `/dev/kfd`, HIP, `.hsaco` с проверкой ISA-строки, лимит `mlock` + проба фиксации 1 МиБ, RAM/своп; JSON и экранирование |
 | `crates/fulcrum-runtime/src/mlock.rs` | 4 | `mlock`: выравнивание диапазонов по страницам, «просили/зафиксировали» без вранья, текст отказа с `ulimits: memlock: -1` |
 | `crates/fulcrum-runtime/src/plan.rs` | 10 | **Планировщик раскладки**: размер эксперта (а не сумма по слоям), KV f32/q8_0, слотов экспертов в бюджете VRAM, `Hybrid/RamOnly/TooBig`, чтение на токен, оценки ток/с (HBM2, PCIe, CPU-ветка), советы, сверка с примером из `docs/MOE.md` |
 | `crates/fulcrum-runtime/tests/plan.rs` | 3 | факты из настоящей шапки GGUF: размер эксперта = три матрицы одного слоя, `AllVram`/`RamOnly` по бюджету, разница KV f32−q8_0 ровно равна KV-части |
