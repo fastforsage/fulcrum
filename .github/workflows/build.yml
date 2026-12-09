@@ -45,6 +45,12 @@ jobs:
       - name: cargo build --release
         run: cargo build --release --locked
 
+      # скрипты развёртывания: синтаксис + поведение gfx906-up.sh на заглушке docker
+      - name: скрипты развёртывания
+        run: |
+          for f in scripts/*.sh scripts/tests/*.sh; do bash -n "$f"; done
+          ./scripts/tests/gfx906-up.sh
+
       - name: smoke-проверка бинарника
         run: |
           ./target/release/fulcrum --help | grep -q "usage: fulcrum inspect"

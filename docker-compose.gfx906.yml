@@ -1,73 +1,83 @@
-# Стек Fulcrum для gfx906 (MI50/MI60), когда ROCm на хосте не годится:
-# библиотеки хоста собраны без gfx906, а нужный ROCm есть только в образе
-# mixa3607/rocm-gfx906. Здесь ROCm лежит ВНУТРИ нашего образа, а ядро gemv
-# собрано под gfx906 на этапе сборки — от хоста нужны только драйвер и /dev/kfd.
+# Fulcrum на MI50/MI60 (gfx906): ROCm внутри образа, от хоста нужны только
+# драйвер amdgpu и /dev/kfd. Всё остальное — здесь.
 #
-# Сначала собрать образ (на хосте, где есть сеть/база):
+# Сборка образа (делается на хосте, ~10–20 минут, база тянется ~15 ГБ):
 #   cd ~/fulcrum && git pull
 #   docker build --target gfx906 -t fulcrum:gfx906 .
-#   docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
-#     fulcrum:gfx906 devices          # должно показать MI50 и версию HIP
+#   docker run --rm --device=/dev/kfd --device=/dev/dri fulcrum:gfx906 devices
+#       ↑ должно напечатать MI50 и версию HIP; если пусто — см. docs/DEPLOY.md §4.3
 #
-# Порядок действий, если хотите обойтись без сборки, — docs/DEPLOY.md §4.
+# Первый запуск — БЕЗ модели, только посмотреть, что за файлы и что влезет.
+# Веб: http://<хост>:8090/ → вкладка «анализ» (читается только шапка GGUF,
+# веса не грузятся, RAM/VRAM почти не тратятся):
+#   docker compose -f docker-compose.gfx906.yml up -d
+#   docker compose -f docker-compose.gfx906.yml exec fulcrum fulcrum inspect /models/*.gguf --ctx 8192
 #
-# ПЕРВЫМ ДЕЛОМ — посмотреть, что за модель (GPU для этого не нужен, читается
-# только шапка, веса не грузятся):
-#   docker exec fulcrum fulcrum inspect /models/<файл>.gguf --ctx 8192
-# Он же скажет, сколько экспертов влезает в VRAM при вашем бюджете — отсюда и
-# берётся `--vram-mb` ниже (свободная VRAM минус ~1 ГиБ на резерв).
+# Запуск с моделью — задать MODEL_FILE (имя файла внутри /models):
+#   MODEL_FILE=qwen3-30b-a3b-q4_k_m.gguf docker compose -f docker-compose.gfx906.yml up -d
+#   (или строкой в .env.gfx906: MODEL_FILE=qwen3-30b-a3b-q4_k_m.gguf)
 #
-# Про MoE: движок считает `qwen3moe`, но пока на CPU — квантованный GEMV в
-# HIP-ядре это H-52 в docs/ROADMAP.md. Плотные модели (llama/qwen3) идут на
-# `--backend hip` уже сейчас.
+# Права на /dev/kfd и /dev/dri: образ работает не от root (USER 10001), поэтому
+# нужны gid групп video/render ХОСТА. Их проще положить в env-файл одной строкой:
+#   cd ~/fulcrum
+#   { echo "VIDEO_GID=$(getent group video | cut -d: -f3)"; \
+#     echo "RENDER_GID=$(getent group render | cut -d: -f3)"; } > .env.gfx906
+#   docker compose --env-file .env.gfx906 -f docker-compose.gfx906.yml up -d
+# (нет группы render — не страшно: подставится 109; если всё равно
+#  «permission denied» на /dev/kfd — добавьте в сервис строку `user: "0:0"`.)
 #
-# Что подставить своё (помечено СЮДА):
-#   1. путь к моделям      → /home/admin/models
-#   2. имя файла модели    → любая GGUF архитектуры llama (1B–7B)
-#   3. id групп video/render → getent group video render | cut -d: -f3
+# Всё настраивается переменными, без правки файла:
+#   MODELS_DIR  — каталог с моделями на хосте (по умолчанию ./models)
+#   MODEL_FILE  — файл модели внутри /models (пусто = монитор + «анализ»)
+#   PORT        — порт на хосте (8090)
+#   THREADS/CTX/VRAM_MB — как у CLI; VRAM_MB берите из `inspect` (свободная VRAM
+#                 минус ~1 ГиБ на резерв) или из вкладки «анализ»
 
 services:
   fulcrum:
     image: fulcrum:gfx906
     container_name: fulcrum
     command:
-      - 'serve'
-      - 0.0.0.0:8090
-      - '--model'
-      - /models/tinyllama-1.1b.Q4_K_M.gguf        # СЮДА: имя файла модели
-      - '--backend'
-      - hip
-      - '--threads'
-      - '8'                                      # деквант идёт на CPU
-      - '--ctx'
-      - '4096'
-      - '--vram-mb'
-      - '8192'
+      - "serve"
+      - "0.0.0.0:8090"
+      - "--backend"
+      - "hip"
+      # эксперты (MoE) фиксируем в RAM: иначе своп и вытеснение page cache
+      # съедают весь смысл кэша. Нужен ulimits.memlock ниже — он уже стоит.
+      - "--mlock"
     environment:
-      # FULCRUM_HIP_LIB и FULCRUM_HSACO уже заданы в образе; HOME тоже (/tmp)
-      - ROCR_VISIBLE_DEVICES=0
-    volumes:
-      - /home/admin/models:/models:ro            # СЮДА: свой путь к моделям
+      # пусто → контейнер остаётся монитором с вкладкой «анализ»
+      FULCRUM_MODEL: ${MODEL_FILE:-}
+      FULCRUM_MODELS_DIR: /models
+      FULCRUM_BACKEND: hip
+      FULCRUM_THREADS: ${THREADS:-8}
+      FULCRUM_CTX: ${CTX:-4096}
+      FULCRUM_VRAM_MB: ${VRAM_MB:-8192}
+      # libamdhip64 и .hsaco уже прописаны в образе (ENV), HOME=/tmp тоже —
+      # ROCm пишет кэш ядер в домашний каталог, а rootfs только для чтения
+      ROCR_VISIBLE_DEVICES: "0"
+      HOME: /tmp
     ports:
-      - "8090:8090"
-    restart: unless-stopped
-    networks:
-      - llm-net
+      - "${PORT:-8090}:8090"
+    volumes:
+      # модели — только чтение (внутри станут /models)
+      - ${MODELS_DIR:-./models}:/models:ro
+      # метрики GPU/VRAM для монитора
+      - /sys/class/drm:/sys/class/drm:ro
     devices:
-      - /dev/kfd:/dev/kfd
-      - /dev/dri:/dev/dri
+      - /dev/kfd
+      - /dev/dri
     group_add:
-      - '983'                                    # СЮДА: id группы video
-      - '987'                                    # СЮДА: id группы render
-    working_dir: /models
-    ipc: host
-    # эксперты в RAM держим через mlock (H-56): без этого лимит 64 КБ и своп
-    # съедят весь выигрыш от кэша
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-109}"
     ulimits:
+      # без этого RLIMIT_MEMLOCK = 64 КиБ и `--mlock` зафиксирует 0 байт
       memlock: -1
+    ipc: host
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    # на хостах с SELinux (Fedora/RHEL) иначе «permission denied» на /dev/kfd
     security_opt:
       - label=disable
-
-networks:
-  llm-net:
-    external: true
