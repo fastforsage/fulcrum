@@ -36,6 +36,7 @@
 | [docs/PLAN.md](docs/PLAN.md) | этапы E0–E5, роли (R1–R6), оценки, матрица ответственности, риски ([схема](docs/plan.png)) |
 | [docs/HIP.md](docs/HIP.md) | GPU-путь: `dlopen`, контракт ядра, запуск на ROCm, чек-лист приёмки на железе |
 | [docs/DEMO.md](docs/DEMO.md) | как поднять демо одной командой (Docker или локально) и что смотреть |
+| [docs/DEPLOY.md](docs/DEPLOY.md) | как развернуть образ на реальном железе: модели, GPU/ROCm, чек-лист приёмки, если не работает |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | бэклог гипотез: «гипотеза → метрика → что опровергнет», статусы и очередь |
 | [docs/TESTING.md](docs/TESTING.md) | пирамида тестов, карта «какой тест что ловит», работа с численными эталонами |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | ветки, коммиты, стиль, обязательные тесты, PR и ревью, релизы |
@@ -306,26 +307,50 @@ cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатат
 
 ## Docker
 
-Образ: **`fastforsage/fulcrum`**. База — `rust:1-alpine` на сборке (musl →
-статический бинарь) и `alpine:3.21` в рантайме: ~8 МБ, non-root (uid 10001),
-есть busybox для `HEALTHCHECK`. Хочется совсем без базового слоя — замените
-последнюю стадию `Dockerfile` на `FROM scratch` (+0.6 МБ, но без shell).
+Образ: **`fastforsage/fulcrum`**. Две цели сборки, и разница между ними не в
+размере, а в возможностях:
+
+| Цель | База | Размер | GPU (`--backend hip`) |
+|---|---|---|---|
+| `runtime` (по умолчанию) | Debian 12, glibc, **динамическая** линковка | ≈ 90 МБ | ✅ `dlopen(libamdhip64.so)` работает |
+| `tiny` | `alpine:3.21`, статический musl | ≈ 9 МБ | ❌ статический бинарь не умеет `dlopen` |
+
+Раньше образ собирался только статическим — и тогда GPU-путь молча выключался
+(библиотеку ROCm статический бинарь не загружает в принципе). Теперь по
+умолчанию динамический образ, а `tiny` остаётся для «просто монитор» на слабом
+железе.
+
+Модель в образ не входит — её монтируют: без `FULCRUM_MODEL` контейнер остаётся
+монитором, с ним поднимается и HTTP-API.
 
 ```bash
+# из файла (без Docker Hub): docker save | gzip → docker load
+docker load -i fulcrum-0.1.0-e5-image.tar.gz
+
 # запуск готового образа (sysfs нужен для метрик GPU, без него gpu=null)
 docker run -d --name fulcrum -p 8090:8090 \
   -v /sys/class/drm:/sys/class/drm:ro \
   -v "$PWD/models:/models:ro" \
-  fastforsage/fulcrum:latest
+  -e FULCRUM_MODEL=/models/model.gguf \
+  fulcrum:0.1.0-e5
 
 # или через compose (read_only rootfs, tmpfs /tmp, healthcheck)
-docker compose up -d
+FULCRUM_MODEL=/models/model.gguf docker compose up -d
 docker compose up -d --build     # собрать локально
 FULCRUM_PORT=9000 docker compose up -d   # другой внешний порт
 
-# сборка вручную
-docker build -t fastforsage/fulcrum:dev .
+# GPU: ROCm с хоста, ядро собрано на хосте (подробно — docs/DEPLOY.md)
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+
+# сборка вручную (нужен демон docker)
+./scripts/build-image.sh --tag fulcrum:dev --save --check
+
+# сборка БЕЗ docker (песочница, CI без Docker-in-Docker) — тот же формат
+cargo build --release --locked && ./scripts/mkimage.py --tag fulcrum:dev
 ```
+
+`HEALTHCHECK` — это `fulcrum health` (встроенная команда: GET на `/health` и код
+возврата), поэтому ни `curl`, ни busybox в образе не нужны.
 
 Модели монтируются в `/models` (WORKDIR образа), дальше — как обычно:
 
@@ -347,6 +372,9 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 Для пуша нужны секреты репозитория `DOCKERHUB_USERNAME` и `DOCKERHUB_TOKEN`
 (токен Docker Hub с правами Read & Write). PR собирается без логина.
+
+Развёртывание на реальном железе (GPU, ROCm, чек-лист приёмки, диагностика) —
+[docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Тесты
 

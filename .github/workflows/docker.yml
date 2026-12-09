@@ -86,4 +86,74 @@ jobs:
             exit 1
           fi
 
+          # dlopen в образе: статический (musl) бинарь этого не умеет, и GPU-путь
+          # молча выключился бы — поэтому проверяем, что поиск libamdhip64 идёт
+          docker run --rm "$image" devices 2>&1 | grep -q 'libamdhip64' \
+            || { echo "в образе нет dlopen-пути (статическая сборка?)" >&2; exit 1; }
+
+          # healthcheck без shell: сам бинарь умеет `health`
+          docker exec fulcrum-smoke /usr/local/bin/fulcrum health \
+            || { echo "health-команда не работает" >&2; exit 1; }
+
           echo "smoke ok: образ живой"
+
+  # Образ, собранный БЕЗ docker build (scripts/mkimage.py): именно такой файл
+  # отдают пользователю, когда на машине нет демона. Здесь он же грузится в
+  # докер раннера и проверяется по API — иначе скрипт жил бы без тестов.
+  nodocker:
+    name: образ без docker build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: кэш cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-image-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: собрать бинарь и демо-модель
+        run: |
+          cargo build --release --locked
+          mkdir -p models
+          cargo run -q --release --locked --example demo_model -- models/demo-tiny.gguf
+
+      - name: собрать образ скриптом (без docker build)
+        run: |
+          ./scripts/mkimage.py --tag fulcrum:ci-nodocker --out /tmp/fulcrum-ci.tar.gz \
+            --list | tail -3
+          ./scripts/mkimage.py --tag fulcrum:ci-nodocker --out /tmp/fulcrum-ci.tar.gz
+
+      - name: docker load + проверки
+        run: |
+          docker load -i /tmp/fulcrum-ci.tar.gz
+          docker image inspect fulcrum:ci-nodocker --format 'size={{.Size}} cmd={{.Config.Cmd}} entry={{.Config.Entrypoint}}'
+          docker run -d --name nd -p 18081:8090 \
+            -v "$PWD/models:/models:ro" \
+            -e FULCRUM_MODEL=/models/demo-tiny.gguf -e FULCRUM_THREADS=2 \
+            fulcrum:ci-nodocker
+          trap 'docker logs nd || true; docker rm -f nd || true' EXIT
+
+          for i in $(seq 1 30); do
+            docker exec nd /usr/local/bin/fulcrum health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec nd /usr/local/bin/fulcrum health
+
+          echo "--- /v1/models"; curl -fsS http://127.0.0.1:18081/v1/models; echo
+          echo "--- /v1/completions"
+          curl -fsS -X POST http://127.0.0.1:18081/v1/completions \
+            -d '{"prompt":"Привет","max_tokens":4,"temperature":0}'; echo
+          echo "--- stats"
+          curl -fsS http://127.0.0.1:18081/api/stats | grep -o '"model":{[^}]*}'
+
+          test "$(curl -fsS http://127.0.0.1:18081/health)" = '{"ok":true}'
+          curl -fsS -X POST http://127.0.0.1:18081/v1/completions \
+            -d '{"prompt":"Привет","max_tokens":2,"temperature":0,"stream":true}' | grep -q '\[DONE\]'
+
+          # в образе есть загрузчик и dlopen: `devices` должен искать libamdhip64.so
+          docker run --rm fulcrum:ci-nodocker devices 2>&1 | grep -q 'libamdhip64'

@@ -1,9 +1,10 @@
-//! Fulcrum CLI: `inspect|tokenize|generate|serve`.
+//! Fulcrum CLI: `inspect|tokenize|generate|serve|health`.
 //!
 //! inspect — шапка, метаданье и таблица тензоров (без чтения данных);
 //! tokenize — SPM-токенизация текста словарём из GGUF;
 //! generate — генерация текста реальной llama-моделью (E3-г);
-//! serve — веб-монитор.
+//! serve — веб-монитор и HTTP-API генерации;
+//! health — проверка жив ли сервер (для HEALTHCHECK в контейнере без shell).
 
 use std::io::Write;
 
@@ -72,6 +73,10 @@ fn main() {
             bench(tail)
         }
         (Some("tensor"), Some(path), Some(name)) => tensor(&path, &name, it.next()),
+        (Some("health") | Some("check"), a, b) => {
+            let url = a.or(b);
+            health(url.as_deref())
+        }
         (Some("serve"), a, b) => {
             let mut tail: Vec<String> = a.into_iter().chain(b).collect();
             tail.extend(it);
@@ -86,7 +91,7 @@ fn main() {
 }
 
 fn usage() {
-    out!("fulcrum — GGUF/токенизатор/llama-рантайм/монитор");
+    out!("fulcrum — GGUF/токенизатор/llama-рантайм/монитор/API");
     out!("usage: fulcrum inspect <file.gguf>");
     out!("       fulcrum tokenize <file.gguf> <text>");
     out!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
@@ -99,6 +104,8 @@ fn usage() {
     out!("                            (замер GEMV: Гфлоп/с на выбранном устройстве)");
     out!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
     out!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
+    out!("       fulcrum health [http://127.0.0.1:8090/health]   (exit 0 — жив)");
+    out!("         окружение: FULCRUM_BIND/MODEL/BACKEND/THREADS/CTX/HSACO/VRAM_MB");
     out!("       fulcrum serve [bind] [--model model.gguf] [--n 32]");
     out!("                        [--backend cpu|hip|auto] [--threads N] [--ctx N]");
     out!("                        [--hsaco gemv.hsaco] [--vram-mb N]");
@@ -116,17 +123,93 @@ fn usage_short() {
     eprintln!("       fulcrum logits <file.gguf> <id,id,...>");
     eprintln!("       fulcrum tensor <file.gguf> <name> [row]");
     eprintln!("       fulcrum serve [bind] [--model FILE] [--backend cpu|hip|auto] [--threads N]");
+    eprintln!("       fulcrum health [url]");
+}
+
+/// `fulcrum health [url]` — GET на `/health` и код возврата.
+///
+/// Нужен, чтобы контейнер мог проверять себя **без shell и без curl**: в образе
+/// нет ни busybox, ни wget, а `HEALTHCHECK` должен быть одной командой.
+fn health(url: Option<&str>) {
+    let fallback = std::env::var("FULCRUM_HEALTH_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8090/health".to_string());
+    let url = url.unwrap_or(fallback.as_str());
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    if url.starts_with("https://") {
+        eprintln!("health: https не поддержан (нет TLS в std) — проверяйте через прокси");
+        std::process::exit(2);
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/health"),
+    };
+    let authority = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:8090")
+    };
+    let path = if path.is_empty() { "/health" } else { path };
+
+    let code = match std::net::TcpStream::connect(&authority) {
+        Ok(mut s) => {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+            let req = format!("GET {path} HTTP/1.0\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+            if s.write_all(req.as_bytes()).is_err() {
+                eprintln!("health: {authority}: не удалось отправить запрос");
+                std::process::exit(1);
+            }
+            let mut buf = [0u8; 64];
+            match std::io::Read::read(&mut s, &mut buf) {
+                Ok(n) if n > 0 => {
+                    let head = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                    out!("{head}");
+                    head
+                }
+                _ => {
+                    eprintln!("health: {authority}: пустой ответ");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("health: {authority}: {e}");
+            std::process::exit(1);
+        }
+    };
+    if code.split_whitespace().nth(1) == Some("200") {
+        std::process::exit(0);
+    }
+    std::process::exit(1);
+}
+
+/// Переменная окружения, если она непустая.
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
 /// `fulcrum serve [bind] [--model …]` — монитор, а с моделью ещё и API.
+///
+/// Значения по умолчанию берутся из окружения — так контейнеру не нужен
+/// shell-скрипт точки входа: `docker run -e FULCRUM_MODEL=/models/m.gguf image`
+/// уже поднимает сервер с моделью. Флаги по-прежнему главнее окружения.
 fn serve(args: Vec<String>) {
-    let mut bind = "0.0.0.0:8090".to_string();
-    let mut model: Option<String> = None;
-    let mut kind = BackendKind::Cpu;
-    let mut threads: Option<usize> = None;
-    let mut vram_mb: Option<usize> = None;
-    let mut hsaco: Option<String> = None;
-    let mut ctx: Option<usize> = None;
+    let mut bind = env_nonempty("FULCRUM_BIND").unwrap_or_else(|| "0.0.0.0:8090".to_string());
+    let mut model: Option<String> = env_nonempty("FULCRUM_MODEL");
+    let mut kind = match env_nonempty("FULCRUM_BACKEND").as_deref() {
+        Some("hip") | Some("gpu") => BackendKind::Hip,
+        Some("auto") => BackendKind::Auto,
+        _ => BackendKind::Cpu,
+    };
+    let mut threads: Option<usize> =
+        env_nonempty("FULCRUM_THREADS").and_then(|v| v.parse().ok());
+    let mut vram_mb: Option<usize> = env_nonempty("FULCRUM_VRAM_MB").and_then(|v| v.parse().ok());
+    let mut hsaco: Option<String> = env_nonempty("FULCRUM_HSACO")
+        .or_else(|| env_nonempty("FULCRUM_HIP_MODULE"));
+    let mut ctx: Option<usize> = env_nonempty("FULCRUM_CTX").and_then(|v| v.parse().ok());
 
     let mut it = args.into_iter();
     while let Some(a) = it.next() {

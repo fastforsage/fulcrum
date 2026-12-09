@@ -425,3 +425,45 @@ fn ppl_is_identical_on_cpu_and_hip_path() {
 fn ppl_is_listed_in_help() {
     assert!(stdout(&run(&["--help"])).contains("fulcrum ppl"));
 }
+
+#[test]
+fn health_checks_a_live_server() {
+    // крошечный «сервер»: один ответ 200 — ровно то, что нужно healthcheck'у
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut s in l.incoming().flatten() {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
+        }
+    });
+
+    let o = run(&["health", &format!("http://{addr}/health")]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    assert!(stdout(&o).contains("200"), "{}", stdout(&o));
+
+    // без схемы и без порта в пути — тоже работает
+    let o = run(&["health", &format!("{addr}")]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+}
+
+#[test]
+fn health_fails_when_nothing_listens() {
+    // порт, который точно закрыт: слушатель создали и сразу отпустили
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let o = run(&["health", &format!("http://{addr}/health")]);
+    assert_eq!(o.status.code(), Some(1), "ожидали exit 1");
+    assert!(stderr(&o).contains("health:"), "{}", stderr(&o));
+}
+
+#[test]
+fn health_rejects_https() {
+    let o = run(&["health", "https://127.0.0.1:8090/health"]);
+    assert_eq!(o.status.code(), Some(2), "ожидали exit 2");
+    assert!(stderr(&o).contains("TLS") || stderr(&o).contains("https"));
+}

@@ -9,6 +9,31 @@
 
 ### Добавлено
 
+- **Образ для реального железа.** `Dockerfile` теперь собирает две цели:
+  `runtime` (Debian 12, **динамическая** glibc — работает `dlopen` для ROCm, то
+  есть GPU) и `tiny` (alpine + статический musl, ~9 МБ, только CPU и монитор).
+  Прежний образ был только статическим, и GPU-путь в нём молча выключался.
+  - `scripts/build-image.sh` — сборка через docker: теги, `docker save` в
+    `.tar.gz`, sha256, smoke-проверка (`--check`), `--target tiny|runtime`.
+  - `scripts/mkimage.py` — сборка образа **без Docker** (песочница, CI без
+    Docker-in-Docker): rootfs из бинаря и его библиотек, упаковка по
+    спецификации `docker save`; `docker load -i` его принимает.
+  - `docker/`-независимая конфигурация: `serve` читает `FULCRUM_MODEL`,
+    `FULCRUM_BIND`, `FULCRUM_BACKEND`, `FULCRUM_THREADS`, `FULCRUM_CTX`,
+    `FULCRUM_HSACO`, `FULCRUM_VRAM_MB` из окружения, поэтому контейнеру не нужен
+    shell-скрипт точки входа (образ работает и как distroless).
+  - `fulcrum health [url]` — встроенный healthcheck: GET на `/health`, exit 0/1
+    (2 — `https`), работает без `curl`/`wget`/busybox; используется в
+    `HEALTHCHECK` и в compose.
+  - `docker-compose.gpu.yml` — оверлей для карты: `/dev/kfd`, `/dev/dri`,
+    `group_add video/render`, ROCm с хоста, `HOME=/tmp` для кэша ядер.
+  - CI: в `docker.yml` добавлена job `nodocker` (собирает образ скриптом, грузит
+    в докер, проверяет `/v1/models`, `/v1/completions`, SSE и `dlopen`), а в
+    PR-smoke — проверка `fulcrum health` и поиска `libamdhip64`.
+  - `docs/DEPLOY.md` — развёртывание на железе: что внутри образа, быстрый
+    старт, GPU/ROCm на MI50, сборка с докером и без, чек-лист приёмки (8 шагов),
+    таблица «если не работает».
+
 - **E5 (прототип): HTTP-API генерации и потоки в GEMV.**
   - `fulcrum serve --model model.gguf [--backend cpu|hip|auto] [--threads N]
     [--ctx N] [--hsaco FILE] [--vram-mb N]` — тот же сервер, но с моделью в

@@ -1,18 +1,30 @@
 # Fulcrum: веб-монитор + движок в одном контейнере.
 #
-#   docker compose up -d          # образ из Docker Hub
-#   docker compose up -d --build  # собрать локально
+#   docker compose up -d                    # образ из Docker Hub (fastforsage/fulcrum)
+#   FULCRUM_IMAGE=fulcrum:dev docker compose up -d   # локально собранный
+#   docker compose up -d --build            # собрать из Dockerfile
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d   # с GPU
+#
+# Модель подключается переменной FULCRUM_MODEL (путь внутри контейнера).
+# Без неё контейнер остаётся монитором: /v1/* отвечают 503.
+#
+#   FULCRUM_MODEL=/models/tinyllama.gguf docker compose up -d
 #
 # GPU-метрики берутся из sysfs amdgpu — поэтому /sys/class/drm монтируется
 # внутрь read-only. Без него карточка GPU будет «нет данных», остальное живёт.
 services:
   fulcrum:
-    image: fastforsage/fulcrum:latest
+    image: ${FULCRUM_IMAGE:-fastforsage/fulcrum:latest}
     # имя фиксированное: по нему demo.sh делает exec/inspect и остановку
     container_name: ${FULCRUM_NAME:-fulcrum-demo}
     build:
       context: .
-    command: ["serve", "0.0.0.0:8090"]
+    # если аргументов нет — `serve` берёт FULCRUM_* из окружения
+    environment:
+      FULCRUM_MODEL: ${FULCRUM_MODEL:-}
+      FULCRUM_BACKEND: ${FULCRUM_BACKEND:-cpu}
+      FULCRUM_THREADS: ${FULCRUM_THREADS:-}
+      FULCRUM_CTX: ${FULCRUM_CTX:-}
     ports:
       # порт снаружи настраивается: FULCRUM_PORT=9000 docker compose up -d
       - "${FULCRUM_PORT:-8090}:8090"
@@ -26,8 +38,9 @@ services:
       - /tmp
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/health"]
+      # сам бинарь умеет `health` — ни curl, ни wget в образе не нужны
+      test: ["CMD", "/usr/local/bin/fulcrum", "health"]
       interval: 30s
-      timeout: 3s
+      timeout: 5s
       start_period: 5s
       retries: 3
