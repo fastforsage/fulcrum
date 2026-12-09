@@ -52,6 +52,7 @@ name = "fulcrum-server"
 version = "0.1.0"
 dependencies = [
  "fulcrum-gguf",
+ "fulcrum-hip",
  "fulcrum-runtime",
  "fulcrum-testkit",
  "fulcrum-tokenizer",

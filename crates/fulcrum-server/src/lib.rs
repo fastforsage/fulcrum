@@ -19,9 +19,11 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
 pub mod analyze;
+pub mod hub;
 pub mod engine;
 
 pub use engine::{Engine, GenOpts};
+pub use hub::{Hub, LoadReq};
 
 // ---------- метрики ----------
 
@@ -88,19 +90,20 @@ pub const PAGE: &str = r#"<!doctype html>
 :root{--bg:#0a0b0d;--card:#111317;--line:#20242c;--text:#e9ecf1;--mut:#8a93a3;--acc:#5b9dff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
-.wrap{max-width:840px;margin:0 auto;padding:26px 20px 60px}
-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
+.wrap{max-width:860px;margin:0 auto;padding:26px 20px 60px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
 .brand{font-size:12.5px;letter-spacing:.18em;color:var(--mut);font-weight:600}
 .brand b{color:var(--text);letter-spacing:.18em}
 .pill{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:var(--mut);border:1px solid var(--line);border-radius:999px;padding:5px 12px;background:var(--card);white-space:nowrap}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--mut)}
 .dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(63,185,80,.16)}
 .dot.bad{background:var(--warn);box-shadow:0 0 0 3px rgba(210,153,34,.16)}
-nav{display:inline-flex;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:3px;margin-bottom:18px}
-nav button{background:none;border:0;color:var(--mut);font:13.5px inherit;padding:6px 14px;border-radius:7px;cursor:pointer}
+nav{display:inline-flex;flex-wrap:wrap;gap:2px;background:var(--card);border:1px solid var(--line);border-radius:11px;padding:3px;margin-bottom:18px}
+nav button{background:none;border:0;color:var(--mut);font:13.5px inherit;padding:6px 13px;border-radius:8px;cursor:pointer}
 nav button.on{background:#1b1f27;color:var(--text)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:14px}
 h2{font-size:14px;font-weight:600;margin:0 0 4px}
+h2+.sub{margin-top:2px}
 .sub{color:var(--mut);font-size:13px;margin:0 0 14px}
 .kv{display:grid;gap:8px}
 .kv>div{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 12px;background:#0c0e12;border:1px solid var(--line);border-radius:10px}
@@ -112,12 +115,15 @@ code,.mono{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-w
 .tabs button{background:none;border:1px solid transparent;color:var(--mut);font:12.5px inherit;padding:4px 10px;border-radius:7px;cursor:pointer}
 .tabs button.on{background:#0c0e12;border-color:var(--line);color:var(--text)}
 pre{margin:0;background:#0c0e12;border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow-x:auto;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#cfd6e1}
-.acts{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}
+.acts{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
 button.pri{background:var(--acc);color:#04101f;border:0;border-radius:9px;padding:8px 16px;font:13.5px inherit;font-weight:600;cursor:pointer}
 button.pri:disabled{background:#2a3240;color:var(--mut);cursor:default}
+button.ghost{background:none;border:1px solid var(--line);color:var(--text);border-radius:9px;padding:8px 14px;font:13.5px inherit;cursor:pointer}
+button.ghost:hover{border-color:#2f3743}
+button.danger{background:none;border:1px solid #4a2226;color:#f0a1a8;border-radius:9px;padding:8px 14px;font:13.5px inherit;cursor:pointer}
+button.danger:hover{border-color:#6b2b30}
 .status{font-size:12.5px;color:var(--mut)}
-.status.ok{color:var(--ok)}
-.status.bad{color:var(--bad)}
+.status.ok{color:var(--ok)}.status.bad{color:var(--bad)}.status.warn{color:var(--warn)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px}
 .t{background:#0c0e12;border:1px solid var(--line);border-radius:11px;padding:11px 13px}
 .t .k{color:var(--mut);font-size:11px;letter-spacing:.07em;text-transform:uppercase}
@@ -125,8 +131,7 @@ button.pri:disabled{background:#2a3240;color:var(--mut);cursor:default}
 .t .u{color:var(--mut);font-size:11.5px;margin-top:1px}
 .bar{height:3px;background:#1b1f27;border-radius:2px;margin-top:9px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--ok);border-radius:2px;transition:width .4s}
-.bar.w i{background:var(--warn)}
-.bar.r i{background:var(--bad)}
+.bar.w i{background:var(--warn)}.bar.r i{background:var(--bad)}
 textarea{width:100%;background:#0c0e12;color:var(--text);border:1px solid var(--line);border-radius:10px;font:13px/1.5 ui-monospace,monospace;padding:10px 12px;resize:vertical}
 .out{white-space:pre-wrap;font:13px/1.55 ui-monospace,monospace;color:#cfd6e1;margin-top:12px;min-height:1.5em}
 .row{display:flex;justify-content:space-between;gap:14px;padding:5px 0;border-bottom:1px solid #171a20;font-size:13.5px}
@@ -141,8 +146,12 @@ textarea{width:100%;background:#0c0e12;color:var(--text);border:1px solid var(--
 label{display:flex;flex-direction:column;gap:4px;color:var(--mut);font-size:11.5px;letter-spacing:.05em;text-transform:uppercase}
 input,select{background:#0c0e12;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 9px;font:13px ui-monospace,monospace}
 input[type=number]{width:104px}
-.hint{color:var(--mut);font-size:12.5px;margin-top:10px}
+select{max-width:320px}
 .err{color:var(--bad);font-size:13px;margin-top:10px}
+.hint{color:var(--mut);font-size:12.5px;margin-top:10px}
+#logbox{height:52vh;overflow:auto;white-space:pre-wrap;word-break:break-word;font:12.5px/1.55 ui-monospace,monospace}
+.big{font-size:30px;font-weight:650;font-variant-numeric:tabular-nums}
+.mini{color:var(--mut);font-size:12px}
 </style>
 <div class="wrap">
 <header>
@@ -150,7 +159,13 @@ input[type=number]{width:104px}
  <div class="pill"><i class="dot" id="dot"></i><span id="state">подключение…</span></div>
 </header>
 
-<nav><button id="tab-mon" class="on">подключение</button><button id="tab-an">анализ модели</button></nav>
+<nav>
+ <button id="tab-mon" class="on">подключение</button>
+ <button id="tab-model">модель</button>
+ <button id="tab-bench">бенчмарк</button>
+ <button id="tab-log">журнал</button>
+ <button id="tab-an">анализ</button>
+</nav>
 
 <div id="view-mon">
  <section class="card">
@@ -184,6 +199,60 @@ input[type=number]{width:104px}
  </section>
 </div>
 
+<div id="view-model" hidden>
+ <section class="card">
+  <h2>Загруженная модель</h2>
+  <p class="sub">Смена модели — без перезапуска: старые запросы доработают на прежней, новые пойдут на новой.</p>
+  <div id="cur-model"></div>
+ </section>
+ <section class="card">
+  <h2>Загрузить другую</h2>
+  <p class="sub">Файлы из каталога моделей (<span class="mono" id="models-dir">…</span>).</p>
+  <div class="fields">
+   <label>файл<select id="m-file"></select></label>
+   <label>ctx<input type="number" id="m-ctx" placeholder="как в модели" min="0"></label>
+   <label>бэкенд<select id="m-backend"><option value="cpu">cpu</option><option value="hip">hip</option><option value="auto">auto</option></select></label>
+   <label>потоков<input type="number" id="m-threads" placeholder="все ядра" min="1" max="32"></label>
+   <label>VRAM, МиБ<input type="number" id="m-vram" placeholder="бюджет"></label>
+  </div>
+  <div class="acts">
+   <button class="pri" id="m-load">Загрузить</button>
+   <button class="ghost" id="m-reload">Обновить список</button>
+   <button class="danger" id="m-unload">Выгрузить</button>
+   <span class="status" id="m-out"></span>
+  </div>
+  <div class="err" id="m-err"></div>
+  <p class="hint">Загрузка синхронная: пока идёт — страница ждёт. Прогресс и итог пишутся в «журнал».</p>
+ </section>
+</div>
+
+<div id="view-bench" hidden>
+ <section class="card">
+  <h2>Замер скорости</h2>
+  <p class="sub">Честный замер на загруженной модели: отдельно время до первого токена и скорость декода после него.</p>
+  <div class="fields">
+   <label>токенов<input type="number" id="b-n" value="128" min="1" max="512"></label>
+   <label style="flex:1">промпт<input id="b-prompt" value="Hello" style="width:100%"></label>
+  </div>
+  <div class="acts"><button class="pri" id="b-go">Замерить</button><span class="status" id="b-out"></span></div>
+  <div class="err" id="b-err"></div>
+ </section>
+ <div id="b-res"></div>
+</div>
+
+<div id="view-log" hidden>
+ <section class="card">
+  <h2>Журнал сервера</h2>
+  <p class="sub">То же, что <span class="mono">docker logs</span>: загрузка и выгрузка модели, запросы, замеры, ошибки.</p>
+  <div class="acts" style="margin:0 0 10px">
+   <button class="ghost" id="l-pause">пауза</button>
+   <button class="ghost" id="l-clear">очистить экран</button>
+   <span class="status" id="l-out"></span>
+  </div>
+  <pre id="logbox"></pre>
+ </section>
+</div>
+
 <div id="view-an" hidden>
  <section class="card">
   <h2>Раскладка по памяти</h2>
@@ -207,7 +276,8 @@ const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",
 const F=n=>n==null?"—":n;
 const GiB=b=>b==null?"—":(b/2**30).toFixed(1)+" GiB";
 const row=(k,v)=>`<div class="row"><span>${esc(k)}</span><span>${v}</span></div>`;
-let info={base:(location.origin+"/v1"),model:"",key:"",need:false};
+let info={base:(location.origin+"/v1"),model:"",key:"",need:false,loaded:false,m:null};
+let logSeq=0,logPaused=false;
 
 // ---- подключение ----
 async function info_load(){
@@ -216,15 +286,17 @@ async function info_load(){
   info.base=j.api_base||location.origin+"/v1";
   info.model=j.model||"";
   info.need=!!j.key_required;
+  info.loaded=!!j.loaded;
+  info.m=j.model_info||null;
   info.key=j.key_required?(j.key_hint||"задан"):"не требуется";
   $("c-url").textContent=info.base;
-  $("c-model").textContent=info.model||"— (сервер без модели)";
+  $("c-model").textContent=info.model||"— (модель не загружена)";
   $("c-key").textContent=info.key;
   $("dot").className="dot "+(j.loaded?"ok":"bad");
   $("state").textContent=j.loaded?(j.model+" · загружена"):"модель не загружена";
-  snippet();
   $("gen").hidden=!(j.loaded&&!j.key_required);
   if(j.loaded&&j.key_required)$("upd").textContent="генерация из браузера выключена: сервер требует ключ";
+  snippet();renderCurrent();
  }catch(e){$("state").textContent="нет связи";$("dot").className="dot bad"}
 }
 let tab="curl";
@@ -233,8 +305,7 @@ function snippet(){
   k=info.need?"Bearer ВАШ_КЛЮЧ":"Bearer none",kv=info.need?"ВАШ_КЛЮЧ":"none";
  if(tab==="py")return $("snippet").textContent=
 `from openai import OpenAI
-c = OpenAI(base_url="${info.base}", api_key="${kv}")`+
-`
+c = OpenAI(base_url="${info.base}", api_key="${kv}")
 r = c.completions.create(model="${m}", prompt="Привет", max_tokens=64)
 print(r.choices[0].text)`;
  if(tab==="js")return $("snippet").textContent=
@@ -300,59 +371,140 @@ async function tick(){
  }catch(e){$("tiles").innerHTML=`<div class="err">нет связи: ${esc(e)}</div>`}
 }
 info_load();tick();
-setInterval(tick,2000);setInterval(info_load,15000);
+setInterval(tick,2000);setInterval(info_load,10000);
 
-// ---- генерация ----
-const out=$("out"),go=$("go");
-go.onclick=async()=>{
- go.disabled=true;out.textContent="";$("go-out").textContent="";
- const q=new URLSearchParams({prompt:$("prompt").value,n:"64",stream:"1"});
- try{
-  const r=await fetch("/api/generate?"+q);
-  if(!r.ok){out.textContent=await r.text();return}
-  const rd=r.body.getReader(),dec=new TextDecoder();let buf="";
-  for(;;){
-   const {value,done}=await rd.read();
-   if(done)break;
-   buf+=dec.decode(value,{stream:true});
-   let i;
-   while((i=buf.indexOf("\n\n"))>=0){
-    const ev=buf.slice(0,i);buf=buf.slice(i+2);
-    if(!ev.startsWith("data: "))continue;
-    const d=ev.slice(6);
-    if(d==="[DONE]")continue;
-    out.textContent+=d;
-   }
-  }
- }catch(e){out.textContent="ошибка запроса: "+e}
- finally{go.disabled=false}
-};
-
-// ---- вкладки ----
-const views={mon:$("view-mon"),an:$("view-an")};
-function show(v){
- for(const k in views)views[k].hidden=(k!==v);
- $("tab-mon").classList.toggle("on",v==="mon");
- $("tab-an").classList.toggle("on",v==="an");
- if(v==="an")loadModels();
+// ---- модель ----
+function renderCurrent(){
+ const m=info.m;
+ if(!m){$("cur-model").innerHTML=`<div class="row bad"><span>сейчас</span><span>модель не загружена — выберите файл ниже</span></div>`;return}
+ $("cur-model").innerHTML=
+  row("модель",`<b>${esc(m.id)}</b>`)+
+  row("формат",`${m.layers} слоёв · d=${m.d_model} · словарь ${m.vocab} · ctx ${m.ctx}`)+
+  row("бэкенд",`${esc(m.backend)} · ${m.threads} поток(ов)`);
 }
-$("tab-mon").onclick=()=>show("mon");
-$("tab-an").onclick=()=>show("an");
-
-// ---- анализ ----
-const anFile=$("an-file"),anErr=$("an-err"),anRes=$("an-res"),anGo=$("an-go");
 async function loadModels(){
- anErr.textContent="";
  try{
   const j=await(await fetch("/api/models")).json();
-  anFile.innerHTML=(j.models||[]).map(m=>`<option value="${esc(m.name)}">${esc(m.name)} — ${GiB(m.bytes)}</option>`).join("");
-  if(!j.models||!j.models.length){anFile.innerHTML='<option value="">—</option>';anErr.textContent=j.hint||"в каталоге нет .gguf"}
- }catch(e){anErr.textContent="нет связи: "+e}
+  $("models-dir").textContent=j.dir||"";
+  const opts=(j.models||[]).map(m=>`<option value="${esc(m.name)}">${esc(m.name)} — ${GiB(m.bytes)}</option>`).join("");
+  $("m-file").innerHTML=opts||'<option value="">— в каталоге нет .gguf</option>';
+  // тот же список — во вкладке анализа
+  $("an-file").innerHTML=opts||'<option value="">—</option>';
+  if(!(j.models||[]).length)$("m-err").textContent=j.hint||"в каталоге нет .gguf";
+ }catch(e){$("m-err").textContent="нет связи: "+e}
 }
+$("m-reload").onclick=loadModels;
+$("m-load").onclick=async()=>{
+ const q=new URLSearchParams();
+ if($("m-file").value)q.set("file",$("m-file").value);
+ const ctx=$("m-ctx").value.trim(),th=$("m-threads").value.trim(),vr=$("m-vram").value.trim();
+ if(ctx)q.set("ctx",ctx);
+ if(th)q.set("threads",th);
+ if(vr)q.set("vram_mb",vr);
+ q.set("backend",$("m-backend").value);
+ const btn=$("m-load"),o=$("m-out");
+ btn.disabled=true;o.className="status";o.textContent="загружаю… (файл читается с диска)";$("m-err").textContent="";
+ const t0=Date.now();
+ try{
+  const r=await fetch("/api/model/load?"+q,{method:"POST"});
+  const j=await r.json();
+  if(!j.ok){o.className="status bad";o.textContent="не загрузилось";$("m-err").textContent=j.error||("HTTP "+r.status);return}
+  const ms=Date.now()-t0;
+  o.className="status ok";o.textContent="готово за "+(ms<1000?`${ms} мс`:`${(ms/1000).toFixed(1)} с`);
+  await info_load();
+  $("b-res").innerHTML="";
+ }catch(e){o.className="status bad";o.textContent="нет ответа: "+e}
+ finally{btn.disabled=false}
+};
+$("m-unload").onclick=async()=>{
+ const o=$("m-out");o.className="status";o.textContent="выгружаю…";
+ try{
+  const j=await(await fetch("/api/model/unload",{method:"POST"})).json();
+  o.className=j.unloaded?"status ok":"status warn";
+  o.textContent=j.unloaded?"модель выгружена (память освобождена)":"выгружать было нечего";
+  $("b-res").innerHTML="";
+  await info_load();
+ }catch(e){o.className="status bad";o.textContent="нет ответа: "+e}
+};
+
+// ---- бенчмарк ----
+$("b-go").onclick=async()=>{
+ const btn=$("b-go"),o=$("b-out"),err=$("b-err");
+ const n=Math.max(1,Math.min(512,parseInt($("b-n").value)||128));
+ const q=new URLSearchParams({n:String(n)});
+ const p=$("b-prompt").value.trim();
+ if(p)q.set("prompt",p);
+ btn.disabled=true;o.className="status";o.textContent="считаю…";err.textContent="";$("b-res").innerHTML="";
+ try{
+  const r=await fetch("/api/bench?"+q);
+  const j=await r.json();
+  if(!j.ok){o.className="status bad";o.textContent="не получилось";err.textContent=j.error||("HTTP "+r.status);return}
+  o.className="status ok";o.textContent="готово";
+  $("b-res").innerHTML=`<section class="card">
+   <h2>Результат</h2>
+   <p class="sub">Замер на этой машине только что, а не оценка по полосе памяти.</p>
+   <div class="grid">
+    <div class="t"><div class="k">скорость ответа</div><div class="v">${j.tokens_per_sec.toFixed(1)}</div><div class="u">токенов в секунду</div></div>
+    <div class="t"><div class="k">первый токен</div><div class="v">${Math.round(j.ttft_ms)}</div><div class="u">мс (обработка промпта)</div></div>
+    <div class="t"><div class="k">промпт</div><div class="v">${j.prompt_tokens_per_sec.toFixed(0)}</div><div class="u">ток/с на промпте</div></div>
+    <div class="t"><div class="k">токенов</div><div class="v">${j.tokens}</div><div class="u">за ${(j.elapsed_ms/1000).toFixed(1)} с</div></div>
+   </div>
+   <div style="margin-top:14px">
+    ${row("модель",esc(j.model))}
+    ${row("бэкенд",`${esc(j.backend)} · ${j.threads} поток(ов)`)}
+    ${row("промпт",`${j.prompt_tokens} токенов`)}
+    ${row("символов в ответе",j.chars)}
+    ${row("почему остановилось",esc(j.reason==="length"?"дошли до лимита токенов":j.reason))}
+   </div>
+   <p class="hint">Для сравнения: MI50 на Qwen3-27B Q4_K_S давала ~21 ток/с — это ориентир «хорошо» для 16 ГБ VRAM.</p>
+  </section>`;
+ }catch(e){o.className="status bad";o.textContent="нет ответа: "+e}
+ finally{btn.disabled=false}
+};
+
+// ---- журнал ----
+async function pollLog(){
+ if(logPaused)return;
+ try{
+  const j=await(await fetch("/api/log?since="+logSeq)).json();
+  if(j.next<logSeq){logSeq=0;$("logbox").textContent=""}
+  if(j.lines&&j.lines.length){
+   const box=$("logbox");
+   const atBottom=box.scrollTop+box.clientHeight>=box.scrollHeight-30;
+   box.textContent+=(box.textContent?"\n":"")+j.lines.join("\n");
+   if(box.textContent.length>200000)box.textContent=box.textContent.slice(-150000);
+   if(atBottom)box.scrollTop=box.scrollHeight;
+  }
+  if(typeof j.next==="number")logSeq=j.next;
+  $("l-out").className="status";$("l-out").textContent=j.lines&&j.lines.length?`+${j.lines.length} строк`:"";
+ }catch(e){$("l-out").className="status bad";$("l-out").textContent="нет связи: "+e}
+}
+$("l-pause").onclick=()=>{
+ logPaused=!logPaused;
+ $("l-pause").textContent=logPaused?"продолжить":"пауза";
+ $("l-pause").className=logPaused?"pri":"ghost";
+ if(!logPaused)pollLog();
+};
+$("l-clear").onclick=()=>{$("logbox").textContent=""};
+setInterval(()=>{if(!$("view-log").hidden)pollLog()},1000);
+
+// ---- вкладки ----
+const views={mon:$("view-mon"),model:$("view-model"),bench:$("view-bench"),log:$("view-log"),an:$("view-an")};
+function show(v){
+ for(const k in views)views[k].hidden=(k!==v);
+ for(const k in views)$("tab-"+k).classList.toggle("on",k===v);
+ if(v==="model"||v==="an")loadModels();
+ if(v==="log")pollLog();
+}
+for(const k in views)$("tab-"+k).onclick=()=>show(k);
+
+// ---- анализ ----
+const anErr=$("an-err"),anRes=$("an-res"),anGo=$("an-go");
 $("an-reload").onclick=loadModels;
 anGo.onclick=async()=>{
  const q=new URLSearchParams();
- if(anFile.value)q.set("file",anFile.value);
+ const file=$("an-file").value;
+ if(file)q.set("file",file);
  const ctx=$("an-ctx").value.trim(),vram=$("an-vram").value.trim(),ram=$("an-ram").value.trim();
  if(ctx)q.set("ctx",ctx);if(vram)q.set("vram_mb",vram);if(ram)q.set("ram_mb",ram);
  q.set("kv",$("an-kv").value);
@@ -381,7 +533,7 @@ anGo.onclick=async()=>{
    row("байт на токен",(j.bytes_per_token/1048576).toFixed(1)+" МиБ")+
    `</div>`;
   const tps=x=>x==null?"—":`${x.toFixed(1)} ток/с`;
-  h+=`<div class="card"><h2>Скорость</h2><p class="sub">Оценка по полосе памяти, не замер.</p>`+
+  h+=`<div class="card"><h2>Скорость</h2><p class="sub">Оценка по полосе памяти, не замер — для замера есть вкладка «бенчмарк».</p>`+
    row("при этой раскладке",`<b>${tps(j.tps_plan)}</b>`)+
    row("если всё в VRAM",tps(j.tps_all_vram))+
    row("если промахи считать на CPU",tps(j.tps_cpu_branch))+
@@ -393,6 +545,32 @@ anGo.onclick=async()=>{
   anRes.innerHTML=h;
  }catch(e){anRes.textContent="";anErr.textContent="ошибка запроса: "+e}
  finally{anGo.disabled=false}
+};
+
+// ---- генерация ----
+const out=$("out"),go=$("go");
+go.onclick=async()=>{
+ go.disabled=true;out.textContent="";$("go-out").textContent="";
+ const q=new URLSearchParams({prompt:$("prompt").value,n:"64",stream:"1"});
+ try{
+  const r=await fetch("/api/generate?"+q);
+  if(!r.ok){out.textContent=await r.text();return}
+  const rd=r.body.getReader(),dec=new TextDecoder();let buf="";
+  for(;;){
+   const {value,done}=await rd.read();
+   if(done)break;
+   buf+=dec.decode(value,{stream:true});
+   let i;
+   while((i=buf.indexOf("\n\n"))>=0){
+    const ev=buf.slice(0,i);buf=buf.slice(i+2);
+    if(!ev.startsWith("data: "))continue;
+    const d=ev.slice(6);
+    if(d==="[DONE]")continue;
+    out.textContent+=d;
+   }
+  }
+ }catch(e){out.textContent="ошибка запроса: "+e}
+ finally{go.disabled=false}
 };
 </script>
 
@@ -620,10 +798,12 @@ fn base_url(host: &str, bind: &str) -> String {
 }
 
 /// `/api/info`: всё, что нужно, чтобы подключить клиент, — одним JSON.
-fn info_json(req: &Request, engine: Option<&Engine>, key: Option<&str>) -> String {
+fn info_json(req: &Request, hub: &Hub, key: Option<&str>) -> String {
+    let engine = hub.engine();
+    let engine = engine.as_deref();
     let base = base_url(&req.host, "localhost:8080");
     format!(
-        "{{\"base_url\":\"{}\",\"api_base\":\"{}/v1\",\"model\":{},\"loaded\":{},\"key_required\":{},\"key_hint\":\"{}\",\"endpoints\":[\"/v1/models\",\"/v1/completions\",\"/api/stats\",\"/health\"]}}",
+        "{{\"base_url\":\"{}\",\"api_base\":\"{}/v1\",\"model\":{},\"loaded\":{},\"model_info\":{},\"key_required\":{},\"key_hint\":\"{}\",\"endpoints\":[\"/v1/models\",\"/v1/completions\",\"/api/stats\",\"/api/log\",\"/api/bench\",\"/health\"]}}",
         engine::json_escape(&base),
         engine::json_escape(&base),
         match engine {
@@ -631,6 +811,7 @@ fn info_json(req: &Request, engine: Option<&Engine>, key: Option<&str>) -> Strin
             None => "null".to_string(),
         },
         engine.is_some(),
+        hub.model_json(),
         key.is_some(),
         match key {
             Some(k) => engine::json_escape(&mask_key(k)),
@@ -652,17 +833,19 @@ fn mask_key(k: &str) -> String {
 }
 
 /// Обработка соединения с моделью (или без неё).
-pub fn handle_with(stream: &mut TcpStream, engine: Option<&Engine>) -> io::Result<()> {
+pub fn handle_with(stream: &mut TcpStream, engine: Option<Arc<Engine>>) -> io::Result<()> {
+    let hub = Hub::new(engine, analyze::models_dir());
     let key = api_key();
-    handle_with_key(stream, engine, key.as_deref())
+    handle_hub(stream, &hub, key.as_deref())
 }
 
-/// То же, но ключ передан явно (так тесты не трогают переменные окружения).
-pub fn handle_with_key(
-    stream: &mut TcpStream,
-    engine: Option<&Engine>,
-    key: Option<&str>,
-) -> io::Result<()> {
+/// То же, но состояние и ключ переданы явно (так тесты не трогают окружение).
+pub fn handle_with_key(stream: &mut TcpStream, hub: &Hub, key: Option<&str>) -> io::Result<()> {
+    handle_hub(stream, hub, key)
+}
+
+/// Роутер: единственное место, где решается «что на какой путь».
+pub fn handle_hub(stream: &mut TcpStream, hub: &Hub, key: Option<&str>) -> io::Result<()> {
     let req = match read_request(stream) {
         Ok(r) => r,
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -678,14 +861,50 @@ pub fn handle_with_key(
         }
     }
 
+    let engine = hub.engine();
+    let engine = engine.as_deref();
+
     match (req.method.as_str(), req.path.as_str()) {
         (_, "/api/info") => respond(
             stream,
             "200 OK",
             "application/json; charset=utf-8",
-            &info_json(&req, engine, key),
+            &info_json(&req, hub, key),
         ),
         (_, "/api/selftest") => selftest(stream, engine, key),
+        (_, "/api/log") => {
+            let q = parse_query(&req.query);
+            let since = q
+                .iter()
+                .find(|(k, _)| k == "since")
+                .and_then(|(_, v)| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let (next, lines) = hub.log.since(since);
+            let body = format!(
+                "{{\"next\":{next},\"lines\":[{}]}}",
+                lines
+                    .iter()
+                    .map(|l| format!("\"{}\"", engine::json_escape(l)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            respond(stream, "200 OK", "application/json; charset=utf-8", &body)
+        }
+        (_, "/api/model") => {
+            let body = format!(
+                "{{\"model\":{},\"dir\":\"{}\"}}",
+                hub.model_json(),
+                engine::json_escape(&analyze::models_dir().display().to_string())
+            );
+            respond(stream, "200 OK", "application/json; charset=utf-8", &body)
+        }
+        ("POST", "/api/model/load") => model_load(stream, hub, &req),
+        ("POST", "/api/model/unload") => {
+            let had = hub.unload();
+            let body = format!("{{\"ok\":true,\"unloaded\":{},\"model\":{}}}", had, hub.model_json());
+            respond(stream, "200 OK", "application/json; charset=utf-8", &body)
+        }
+        (_, "/api/bench") => bench(stream, hub, engine, &req),
         (_, "/") | (_, "/index.html") => {
             respond(stream, "200 OK", "text/html; charset=utf-8", PAGE)
         }
@@ -700,7 +919,7 @@ pub fn handle_with_key(
             stream,
             "200 OK",
             "application/json; charset=utf-8",
-            &analyze::models_json(&analyze::models_dir()),
+            &analyze::models_json(hub.models_dir()),
         ),
         (_, "/api/plan") => {
             let q = parse_query(&req.query);
@@ -732,7 +951,7 @@ pub fn handle_with_key(
             None => no_model(stream),
         },
         ("POST", "/v1/completions") => match engine {
-            Some(e) => completions(stream, e, &req.body),
+            Some(e) => completions(stream, e, hub, &req.body),
             None => no_model(stream),
         },
         (_, "/api/generate") => match engine {
@@ -741,6 +960,114 @@ pub fn handle_with_key(
         },
         _ => respond(stream, "404 Not Found", "text/plain; charset=utf-8", "404"),
     }
+}
+
+/// `POST /api/model/load?file=…&ctx=…&backend=…&threads=…&vram_mb=…`
+///
+/// Модель грузится синхронно: 26 ГБ с диска — это секунды, а ответ сразу
+/// говорит, что получилось (и то же самое остаётся в журнале).
+fn model_load(stream: &mut TcpStream, hub: &Hub, req: &Request) -> io::Result<()> {
+    let r = LoadReq::from_query(&parse_query(&req.query));
+    let started = std::time::Instant::now();
+    match hub.load(&r) {
+        Ok(e) => {
+            let body = format!(
+                "{{\"ok\":true,\"model\":{},\"seconds\":{:.2}}}",
+                hub.model_json(),
+                started.elapsed().as_secs_f32()
+            );
+            let _ = e;
+            respond(stream, "200 OK", "application/json; charset=utf-8", &body)
+        }
+        Err(msg) => {
+            let body = format!(
+                "{{\"ok\":false,\"error\":\"{}\"}}",
+                engine::json_escape(&msg)
+            );
+            respond(stream, "400 Bad Request", "application/json; charset=utf-8", &body)
+        }
+    }
+}
+
+/// `GET /api/bench?n=128&prompt=…` — честный замер на загруженной модели.
+///
+/// Считаем то, что важно для чата: сколько ждать **первый** токен (обработка
+/// промпта) и с какой скоростью идёт декод после него. Ток/с «в среднем»
+/// смешивает эти две величины и потому врёт.
+fn bench(stream: &mut TcpStream, hub: &Hub, engine: Option<&Engine>, req: &Request) -> io::Result<()> {
+    let Some(engine) = engine else {
+        return respond(
+            stream,
+            "503 Service Unavailable",
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"модель не загружена\"}",
+        );
+    };
+    let q = parse_query(&req.query);
+    let num = |k: &str| {
+        q.iter()
+            .find(|(key, _)| key == k)
+            .and_then(|(_, v)| v.parse::<usize>().ok())
+    };
+    let n = num("n").unwrap_or(128).clamp(1, 512);
+    let prompt = q
+        .iter()
+        .find(|(k, _)| k == "prompt")
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.trim().is_empty())
+        // короткий промпт: меряем декод, а не «сколько влезет в контекст»
+        .unwrap_or_else(|| "Hello".to_string());
+
+    let started = std::time::Instant::now();
+    let mut ttft: Option<std::time::Duration> = None;
+    let mut chars = 0usize;
+    let opts = GenOpts {
+        max_tokens: n,
+        temperature: 0.0,
+        seed: 42,
+    };
+    let res = engine.generate(&prompt, &opts, |piece| {
+        if ttft.is_none() {
+            ttft = Some(started.elapsed());
+        }
+        chars += piece.chars().count();
+        true
+    });
+    let total = started.elapsed();
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => {
+            hub.log.push(format!("замер не удался: {e}"));
+            let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", engine::json_escape(&e));
+            return respond(stream, "400 Bad Request", "application/json; charset=utf-8", &body);
+        }
+    };
+    let ttft = ttft.unwrap_or(total);
+    let decode = total.saturating_sub(ttft).as_secs_f32().max(1e-4);
+    let tps = res.completion_tokens as f32 / decode;
+    let prompt_tps = res.prompt_tokens as f32 / ttft.as_secs_f32().max(1e-4);
+    hub.log.push(format!(
+        "замер: {} токенов за {:.1} с · {:.1} ток/с · первый токен {:.0} мс",
+        res.completion_tokens,
+        total.as_secs_f32(),
+        tps,
+        ttft.as_secs_f32() * 1000.0
+    ));
+    let body = format!(
+        "{{\"ok\":true,\"model\":\"{}\",\"backend\":\"{}\",\"threads\":{},\"tokens\":{},\"prompt_tokens\":{},\"tokens_per_sec\":{:.2},\"prompt_tokens_per_sec\":{:.2},\"ttft_ms\":{:.0},\"elapsed_ms\":{:.0},\"chars\":{},\"reason\":\"{}\"}}",
+        engine::json_escape(&engine.id),
+        engine::json_escape(&engine.info.backend),
+        engine.info.threads,
+        res.completion_tokens,
+        res.prompt_tokens,
+        tps,
+        prompt_tps,
+        ttft.as_secs_f32() * 1000.0,
+        total.as_secs_f32() * 1000.0,
+        chars,
+        engine::json_escape(&res.reason)
+    );
+    respond(stream, "200 OK", "application/json; charset=utf-8", &body)
 }
 
 /// Что подставить, если `vram_mb`/`ram_mb` не передали: свободная память
@@ -811,7 +1138,7 @@ fn sse_chunk(stream: &mut TcpStream, payload: &str) -> io::Result<()> {
 }
 
 /// `POST /v1/completions` — OpenAI-совместимый минимум.
-fn completions(stream: &mut TcpStream, engine: &Engine, body: &str) -> io::Result<()> {
+fn completions(stream: &mut TcpStream, engine: &Engine, hub: &Hub, body: &str) -> io::Result<()> {
     let prompt = engine::json_str(body, "prompt").unwrap_or_default();
     let o = GenOpts {
         max_tokens: engine::json_num(body, "max_tokens")
@@ -835,6 +1162,15 @@ fn completions(stream: &mut TcpStream, engine: &Engine, body: &str) -> io::Resul
                 engine::json_escape(&e)
             )),
         };
+        hub.log.push(format!(
+            "запрос: промпт {} ток · ответ {} ток · {}",
+            res.prompt_tokens,
+            res.completion_tokens,
+            match engine.last_tokens_per_sec() {
+                Some(t) => format!("{t:.1} ток/с"),
+                None => "—".to_string(),
+            }
+        ));
         let body = format!(
             "{{\"id\":\"cmpl-{}\",\"object\":\"text_completion\",\"model\":\"{}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
             res.prompt_tokens + res.completion_tokens,
@@ -859,6 +1195,10 @@ fn completions(stream: &mut TcpStream, engine: &Engine, body: &str) -> io::Resul
     });
     match res {
         Ok(r) => {
+            hub.log.push(format!(
+                "запрос (поток): промпт {} ток · ответ {} ток",
+                r.prompt_tokens, r.completion_tokens
+            ));
             let last = format!(
                 "{{\"object\":\"text_completion\",\"choices\":[{{\"text\":\"\",\"index\":0,\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                 r.reason,
@@ -932,26 +1272,37 @@ fn generate_simple(stream: &mut TcpStream, engine: &Engine, req: &Request) -> io
     Ok(())
 }
 
-/// Слушать `bind`. `engine = None` — только монитор.
+/// Слушать `bind`. `engine = None` — стартуем без модели (её можно загрузить
+/// со страницы или через `POST /api/model/load`).
 pub fn serve(bind: &str, engine: Option<Arc<Engine>>) -> io::Result<()> {
+    serve_hub(bind, Hub::new(engine, analyze::models_dir()))
+}
+
+/// То же, но состоянием управляет вызывающий (тесты и встраивание).
+pub fn serve_hub(bind: &str, hub: Arc<Hub>) -> io::Result<()> {
     let listener = TcpListener::bind(bind)?;
     if let Some(port) = listener.local_addr().ok().map(|a| a.port()) {
         LISTEN_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
     }
-    match &engine {
-        Some(e) => eprintln!("fulcrum → http://{bind}/  ({}), API: /v1/completions", e.describe()),
-        None => eprintln!("fulcrum monitor → http://{bind}/  (без модели: только метрики)"),
+    let key = api_key();
+    hub.log.push(match hub.engine() {
+        Some(e) => format!("сервер на http://{bind}/ · модель {e:?}"),
+        None => format!("сервер на http://{bind}/ · без модели (загрузить можно со страницы)"),
+    });
+    if key.is_some() {
+        hub.log.push("/v1/* требует ключ из FULCRUM_API_KEY".to_string());
     }
     for stream in listener.incoming() {
         match stream {
             // поток на соединение: зависший клиент не тормозит монитор
             Ok(mut s) => {
-                let engine = engine.clone();
+                let hub = hub.clone();
+                let key = key.clone();
                 std::thread::spawn(move || {
                     let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                     // генерация может длиться дольше таймаута чтения: пишем без него
                     let _ = s.set_write_timeout(None);
-                    let _ = handle_with(&mut s, engine.as_deref());
+                    let _ = handle_hub(&mut s, &hub, key.as_deref());
                 });
             }
             Err(e) => eprintln!("accept: {e}"),
@@ -1005,7 +1356,7 @@ mod tests {
         // одна страница, без внешних ресурсов — быстрая загрузка.
         // Блок «куда подключаться» со сниппетами cURL/Python/JS добавил ~8 КБ,
         // но CDN, шрифтов и картинок по-прежнему нет: только свои HTML/CSS/JS.
-        assert!(PAGE.len() < 24 * 1024, "страница тяжелее 24 КБ: {}", PAGE.len());
+        assert!(PAGE.len() < 40 * 1024, "страница тяжелее 40 КБ: {}", PAGE.len());
         assert!(PAGE.contains("/api/stats"));
         assert!(PAGE.contains("/api/models") && PAGE.contains("/api/plan"));
         // главный вопрос новичка — «куда и с каким ключом»: ответ на странице
@@ -1013,6 +1364,10 @@ mod tests {
         assert!(PAGE.contains("base URL") && PAGE.contains("API-ключ"));
         assert!(PAGE.contains("id=\"view-an\""), "нет вкладки анализа");
         assert!(!PAGE.contains("http://") && !PAGE.contains("https://"), "внешние ссылки");
+        // загрузка модели, журнал и замер — всё со страницы
+        for id in ["view-model", "view-bench", "view-log", "/api/model/load", "/api/bench", "/api/log"] {
+            assert!(PAGE.contains(id), "на странице нет {id}");
+        }
     }
 
     #[test]
@@ -1022,7 +1377,8 @@ mod tests {
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let mut s = s;
-                let _ = handle_with_key(&mut s, None, Some("secret-key-123"));
+                let hub = Hub::new(None, analyze::models_dir());
+                let _ = handle_with_key(&mut s, &hub, Some("secret-key-123"));
             }
         });
         let mut s = TcpStream::connect(addr).unwrap();
@@ -1046,7 +1402,8 @@ mod tests {
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let mut s = s;
-                let _ = handle_with_key(&mut s, None, Some("k1"));
+                let hub = Hub::new(None, analyze::models_dir());
+                let _ = handle_with_key(&mut s, &hub, Some("k1"));
             }
         });
         let get = |req: &str| -> String {
