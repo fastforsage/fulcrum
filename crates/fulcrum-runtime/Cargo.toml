@@ -1,0 +1,9 @@
+[package]
+name = "fulcrum-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fulcrum E3: CPU-рантайм — первый forward с KV-cache"
+
+[dependencies]
+fulcrum-kernels = { path = "../fulcrum-kernels" }

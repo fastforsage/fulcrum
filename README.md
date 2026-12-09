@@ -1,1 +1,116 @@
-# fulcrum
+# Fulcrum — установка и запуск
+
+Собственный инференс-движок для AMD `gfx906` (MI50/MI60/Radeon VII):
+Rust + ассемблер, план и этапы — [PLAN-fulcrum.md](https://github.com/fastforsage/restrata/blob/main/docs/PLAN-fulcrum.md)
+(в репозитории `restrata`, откуда перенесён код).
+Лицензия MIT. Внешних библиотек и крейтов нет — только Rust std.
+
+> **Статус (E0–E3в в main):** ридер GGUF, токенизатор, CPU-ядра,
+> рантайм с KV-cache, веб-монитор. **Генерации текста пока нет** —
+> следующие этапы: E3-г (прогон реальной модели) и E4 (GPU/HIP).
+
+## Требования
+
+| Что | Нужно |
+|---|---|
+| Rust | stable **1.73+** (`rustc`, `cargo`) — [rustup](https://rustup.rs) ставит последний stable |
+| ОС | Linux (монитору нужен `/sys` и `/proc`; само ядро кроссплатформенное) |
+| GPU | не обязателен. Для монитора — amdgpu-драйвер (любая карта с `gpu_busy_percent`) |
+| ROCm | **не нужен** до этапа E4 (там появится `dlopen(libamdhip64.so)`) |
+
+Проверка тулчейна:
+
+```bash
+rustc --version   # rustc1.73.0+
+cargo --version
+```
+
+Нет — установить:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+```
+
+## Сборка
+
+Из корня репозитория:
+
+```bash
+cargo build --release
+```
+
+Бинарник: `target/release/fulcrum`.
+
+(Путь к `/target/` добавлен в `.gitignore` — артефакты в Git не попадают.)
+
+## Запуск
+
+```bash
+BIN=target/release/fulcrum
+
+# метаданные GGUF (шапка, словарь, тензоры)
+$BIN inspect /models/ornith-35b-Q4_K.gguf
+
+# токенизация (SPM-словарь из GGUF)
+$BIN tokenize /models/ornith-35b-Q4_K.gguf "Привет, мир"
+
+# веб-монитор (см. ниже) — порт по умолчанию 8090
+$BIN serve                 # слушает 0.0.0.0:8090
+$BIN serve 0.0.0.0:9000    # свой порт
+```
+
+## Веб-монитор
+
+`fulcrum serve` → **`http://<хост>:8090/`** — одна лёгкая страница
+(<8 КБ, обновление раз в секунду):
+
+| Карточка | Источник |
+|---|---|
+| GPU load / temp / power | sysfs amdgpu: `gpu_busy_percent`, hwmon `temp1_input`, `power1_average` |
+| VRAM used/total | `mem_info_vram_used` / `mem_info_vram_total` |
+| CPU load | `/proc/loadavg` (1 min) |
+| RAM | `/proc/meminfo` (MemTotal − MemAvailable) |
+| Uptime | `/proc/uptime` |
+
+JSON API — `GET /api/stats`, health — `GET /health`.
+
+Если GPU-карточка показывает «нет данных»:
+
+```bash
+cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатать число
+# cardN подбирается автоматически (card0, card1, … без card0-eDP-1)
+```
+
+## Тесты
+
+```bash
+cargo test
+```
+
+Те же тесты можно гонять в CI (job `cargo test`) при каждом PR.
+
+## Структура
+
+```text
+.
+├── Cargo.toml                 # workspace
+├── .github/workflows/         # CI: cargo test + build
+└── crates/
+    ├── fulcrum-gguf/          # читатель GGUF v3
+    ├── fulcrum-tokenizer/     # SPM-токенизатор (BPE — E1.1)
+    ├── fulcrum-kernels/       # GEMM/attention/softmax/rms/MoE (CPU, f32)
+    ├── fulcrum-runtime/       # forward + KV-cache (мини-GPT, синтетвеса)
+    ├── fulcrum-server/        # веб-монитор (std TCP HTTP)
+    └── fulcrum-cli/           # бинарь `fulcrum`
+```
+
+## Troubleshooting
+
+| Симптом | Причина/решение |
+|---|---|
+| `error: no target specified` / нет `Cargo.toml` | инструкция выполняется из корня репозитория (там, где `Cargo.toml`) |
+| `can't find crate for 'core'` | Rust не установлен или не в `PATH` → `source "$HOME/.cargo/env"` |
+| `permission denied` на `serve` | порт <1024 → `fulcrum serve 0.0.0.0:8090` |
+| Страница монитора пуста | сервер не запущен или firewall; curl-проверка: `curl http://127.0.0.1:8090/health` |
+| Нет GPU-метрик | см. sysfs-проверку выше; на виртуалках/без драйвера amdgpu — ожидаемо `"gpu":null` |

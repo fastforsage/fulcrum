@@ -1,0 +1,8 @@
+[package]
+name = "fulcrum-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fulcrum E3-в: лёгкий веб-монитор (sysfs GPU/CPU, std-only TCP HTTP)"
+
+[dependencies]
