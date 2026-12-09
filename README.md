@@ -21,7 +21,7 @@ Rust + ассемблер, план и этапы — [PLAN-fulcrum.md](https://
 Проверка тулчейна:
 
 ```bash
-rustc --version   # rustc1.73.0+
+rustc --version   # rustc 1.73.0+
 cargo --version
 ```
 
@@ -88,7 +88,7 @@ cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатат
 cargo test
 ```
 
-Те же тесты можно гонять в CI (job `cargo test`) при каждом PR.
+Те же тесты гоняются в CI на каждый PR и пуш в `main` (`.github/workflows/build.yml`).
 
 ## Структура
 
