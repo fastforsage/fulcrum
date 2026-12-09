@@ -100,7 +100,7 @@ fn f16_and_bf16_match_reference_scalar() {
 
 #[test]
 fn dequant_row_by_id_covers_every_format_and_rejects_the_rest() {
-    // 10/12/13/16 — Q2_K, Q4_K, Q5_K, IQ2_XXS; 0/1/30 — F32/F16/BF16
+    // 10/12/13/14/16 — Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS; 0/1/30 — F32/F16/BF16
     for (id, block) in [
         (0u32, 4 * QK),
         (1, 2 * QK),
@@ -108,6 +108,7 @@ fn dequant_row_by_id_covers_every_format_and_rejects_the_rest() {
         (10, 84),
         (12, 144),
         (13, 176),
+        (14, 210),
         (16, 66),
     ] {
         let row = vec![0u8; block];
@@ -116,8 +117,8 @@ fn dequant_row_by_id_covers_every_format_and_rejects_the_rest() {
             .unwrap_or_else(|e| panic!("dtype {id} должен поддерживаться: {e}"));
         assert!(y.iter().all(|v| v.is_finite()), "dtype {id}: не числа");
     }
-    // неподдерживаемые (Q3_K=11, Q6_K=14, Q8_0=8, IQ2_XS=17) — явная ошибка
-    for id in [11u32, 14, 8, 17, 999] {
+    // неподдерживаемые (Q3_K=11, Q8_0=8, IQ2_XS=17) — явная ошибка
+    for id in [11u32, 8, 17, 999] {
         let mut y = vec![0f32; QK];
         assert!(
             dequant_row_by_id(id, &[0u8; 4096], &mut y).is_err(),

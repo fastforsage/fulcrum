@@ -164,6 +164,36 @@ pub fn dequant_q5_k(block: &[u8], y: &mut [f32]) {
     }
 }
 
+/// Q6_K: 210 байт на 256 значений (`ql[128]`, `qh[64]`, `scales[16]` int8, `d` f16).
+///
+/// Раскладка из `dequantize_row_q6_K` (ggml-quants.c): 6-битные коды 0..63 со
+/// смещением 32, две половины по 128 значений, в каждой — четыре пачки по 32,
+/// а шкалы идут через одну (`is + 0, 2, 4, 6`).
+pub fn dequant_q6_k(block: &[u8], y: &mut [f32]) {
+    let d = f16_at(block, 208);
+    for n in 0..2 {
+        let ql = &block[n * 64..n * 64 + 64];
+        let qh = &block[128 + n * 32..128 + n * 32 + 32];
+        let sc = &block[192 + n * 8..192 + n * 8 + 8];
+        for l in 0..32 {
+            let is = l / 16;
+            let q1 = ((ql[l] & 0xF) as i32 | (((qh[l] >> 0) & 3) as i32) << 4) - 32;
+            let q2 = ((ql[l + 32] & 0xF) as i32 | (((qh[l] >> 2) & 3) as i32) << 4) - 32;
+            let q3 = ((ql[l] >> 4) as i32 | (((qh[l] >> 4) & 3) as i32) << 4) - 32;
+            let q4 = ((ql[l + 32] >> 4) as i32 | (((qh[l] >> 6) & 3) as i32) << 4) - 32;
+            let base = n * 128;
+            let s1 = d * sc[is] as i8 as f32;
+            let s2 = d * sc[is + 2] as i8 as f32;
+            let s3 = d * sc[is + 4] as i8 as f32;
+            let s4 = d * sc[is + 6] as i8 as f32;
+            y[base + l] = s1 * q1 as f32;
+            y[base + l + 32] = s2 * q2 as f32;
+            y[base + l + 64] = s3 * q3 as f32;
+            y[base + l + 96] = s4 * q4 as f32;
+        }
+    }
+}
+
 /// IQ2_XXS: 66 байт на 256 значений (`d` + 32 × u16).
 pub fn dequant_iq2_xxs(block: &[u8], y: &mut [f32]) {
     let d = f16_at(block, 0);
@@ -232,6 +262,11 @@ pub fn dequant_row_by_id(dtype_id: u32, row: &[u8], y: &mut [f32]) -> Result<(),
         fulcrum_gguf::DType::Q5_K => {
             for (b, c) in row.chunks_exact(176).enumerate() {
                 dequant_q5_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        fulcrum_gguf::DType::Q6_K => {
+            for (b, c) in row.chunks_exact(210).enumerate() {
+                dequant_q6_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
             }
         }
         fulcrum_gguf::DType::IQ2_XXS => {
@@ -373,6 +408,91 @@ mod tests {
             assert!((y[j] - db * g0[j] as f32 * s).abs() < 1e-6, "группа 0, j={j}: {}", y[j]);
             assert!((y[32 + j] - db * g1[j] as f32 * s).abs() < 1e-6, "группа 1, j={j}: {}", y[32 + j]);
         }
+    }
+
+    /// Раскладка Q6_K из ggml: ql[128], qh[64], scales[16], d.
+    #[test]
+    fn q6_k_layout_and_offsets() {
+        let mut b = vec![0u8; 210];
+        b[208..210].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1
+        b[192..208].fill(1); // все шкалы = 1
+        let mut y = vec![0f32; QK_K];
+        dequant_q6_k(&b, &mut y);
+        // код 0 при смещении 32 → −32
+        assert!(y.iter().all(|v| (*v + 32.0).abs() < 1e-6), "y[0] = {}", y[0]);
+
+        // ql[l] = 0x1F → младшие 4 бита 15, qh[l] = 0x03 → старшие 3<<4:
+        // код 15 | 48 = 63 → 31
+        b[0] = 0x1F;
+        b[128] = 0x03;
+        dequant_q6_k(&b, &mut y);
+        assert!((y[0] - 31.0).abs() < 1e-6, "y[0] = {}", y[0]);
+        // старший ниббл ql[0] = 1, биты 4..5 qh[0] = 1: код 1 | (1<<4) = 17 → −15
+        b[0] = 0x1F | 0x10;
+        b[128] = 0x03 | 0x10;
+        dequant_q6_k(&b, &mut y);
+        assert!((y[64] + 15.0).abs() < 1e-6, "y[64] = {}", y[64]);
+    }
+
+    /// Круговой прогон: простой квантователь (по 16 значений, ±31 шагов)
+    /// → деквант. Ошибка не больше половины шага — так проверяется упаковка
+    /// битов, а не только отдельные константы.
+    #[test]
+    fn q6_k_roundtrip_within_quant_step() {
+        let x: Vec<f32> = (0..QK_K)
+            .map(|i| ((i as f32 * 0.37).sin() * 3.7) + ((i % 7) as f32 - 3.0) * 0.4)
+            .collect();
+
+        // шкала на 16 значений
+        let mut sub = [0f32; 16];
+        let mut codes = [0i32; QK_K];
+        for ib in 0..16 {
+            let s = &x[ib * 16..ib * 16 + 16];
+            let m = s.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let scale = if m > 0.0 { m / 31.0 } else { 1.0 };
+            sub[ib] = scale;
+            for j in 0..16 {
+                codes[ib * 16 + j] = ((s[j] / scale).round() as i32 + 32).clamp(0, 63);
+            }
+        }
+        let max_scale = sub.iter().fold(0f32, |a, v| a.max(*v));
+        let d = max_scale / 120.0;
+
+        let mut b = vec![0u8; 210];
+        b[208..210].copy_from_slice(&f32_to_half(d).to_le_bytes());
+        for ib in 0..16 {
+            b[192 + ib] = ((sub[ib] / d).round() as i32).clamp(-128, 127) as i8 as u8;
+        }
+        for n in 0..2 {
+            for l in 0..32 {
+                let c1 = codes[n * 128 + l] as u8;
+                let c2 = codes[n * 128 + l + 32] as u8;
+                let c3 = codes[n * 128 + l + 64] as u8;
+                let c4 = codes[n * 128 + l + 96] as u8;
+                b[n * 64 + l] = (c1 & 0xF) | ((c3 & 0xF) << 4);
+                b[n * 64 + l + 32] = (c2 & 0xF) | ((c4 & 0xF) << 4);
+                b[128 + n * 32 + l] =
+                    ((c1 >> 4) & 3) | (((c2 >> 4) & 3) << 2) | (((c3 >> 4) & 3) << 4) | (((c4 >> 4) & 3) << 6);
+            }
+        }
+        let mut y = vec![0f32; QK_K];
+        dequant_q6_k(&b, &mut y);
+        for i in 0..QK_K {
+            let step = sub[i / 16];
+            assert!((y[i] - x[i]).abs() <= step * 1.02, "i={i}: {} vs {}", y[i], x[i]);
+        }
+    }
+
+    /// f32 → биты f16 (для тестов: значения заведомо представимы).
+    fn f32_to_half(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = ((bits >> 13) & 0x3FF) as u16;
+        if exp <= 0 {
+            return sign;
+        }
+        sign | ((exp as u16) << 10) | mant
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-173%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-187%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -12,7 +12,9 @@
 - **Цель:** AMD `gfx906` (MI50 / MI60 / Radeon VII), 35B-модели в 2–5 битах.
 - **Сейчас:** CPU-форвард реальных весов — TinyLlama 1.1B в IQ2_XXS (2.06 bpw,
   322 МБ) генерирует осмысленный текст; GGUF, SPM-токенизатор, деквант на лету,
-  KV-cache, веб-монитор, Docker-образ.
+  KV-cache, веб-монитор, Docker-образ. Плюс **MoE**: `qwen3moe` (Qwen3-30B-A3B
+  и файнтюны) с маршрутизацией top-k, QK-нормами и `mmap` — см.
+  [docs/MOE.md](docs/MOE.md).
 - **Дальше:** E4 — GPU/HIP-ядра gfx906 (`trait Backend`, `dlopen(libamdhip64.so)`).
 
 Внешних библиотек и крейтов нет — только Rust std (`[dependencies]` пуст во всех
@@ -37,6 +39,7 @@
 | [docs/HIP.md](docs/HIP.md) | GPU-путь: `dlopen`, контракт ядра, запуск на ROCm, чек-лист приёмки на железе |
 | [docs/DEMO.md](docs/DEMO.md) | как поднять демо одной командой (Docker или локально) и что смотреть |
 | [docs/DEPLOY.md](docs/DEPLOY.md) | как развернуть образ на реальном железе: модели, GPU/ROCm, чек-лист приёмки, если не работает |
+| [docs/MOE.md](docs/MOE.md) | MoE-модели (`qwen3moe`): маршрутизация, QK-нормы, память/скорость, что не поддержано |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | бэклог гипотез: «гипотеза → метрика → что опровергнет», статусы и очередь |
 | [docs/TESTING.md](docs/TESTING.md) | пирамида тестов, карта «какой тест что ловит», работа с численными эталонами |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | ветки, коммиты, стиль, обязательные тесты, PR и ревью, релизы |
@@ -211,10 +214,11 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 | `Q2_K` | 84 | `token_embd`, `ffn_down` в 2-битных моделях |
 | `Q4_K` | 144 | `attn_v`, часть матриц 4-битных моделей |
 | `Q5_K` | 176 | `output.weight` в 2-битных смешанных моделях |
+| `Q6_K` | 210 | `output.weight` и часть `ffn_down` в `Q4_K_M`/`Q5_K_M` |
 | `IQ2_XXS` | 66 | `attn_q/k`, `ffn_gate/up` в i-quant моделях |
 
-`Q3_K`, `Q6_K`, `Q8_0`, `IQ2_XS`, `IQ3_XXS` пока не подключены —
-на таких файлах `inspect` покажет тип, а `generate`/`logits` вернут ошибку.
+`Q3_K`, `Q8_0`, `IQ4_XS`, `IQ2_XS`, `IQ3_XXS` пока не подключены — на таких
+файлах `inspect` перечислит их поимённо, а `generate`/`logits` вернут ошибку.
 
 Проверка корректности (методика E3-г): деквант каждой строки сверяется
 побайтово с `ggml` из llama.cpp (`dequantize_row_*`), а логиты — с
@@ -398,7 +402,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**174 проверки** (173 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
+**188 проверок** (187 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`

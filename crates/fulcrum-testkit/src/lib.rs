@@ -15,6 +15,7 @@ pub const GGUF_VERSION: u32 = 3;
 pub const DT_F32: u32 = 0;
 pub const DT_F16: u32 = 1;
 pub const DT_Q2_K: u32 = 10;
+pub const DT_Q3_K: u32 = 11;
 pub const DT_Q4_K: u32 = 12;
 pub const DT_Q5_K: u32 = 13;
 pub const DT_IQ2_XXS: u32 = 16;
@@ -68,6 +69,7 @@ pub fn tensor_bytes(dtype: u32, dims: &[u64]) -> usize {
         DT_F32 => (1, 32),
         DT_F16 => (1, 16),
         DT_Q2_K => (256, 84 * 8),
+        DT_Q3_K => (256, 110 * 8),
         DT_Q4_K => (256, 144 * 8),
         DT_Q5_K => (256, 176 * 8),
         DT_IQ2_XXS => (256, 66 * 8),
@@ -367,6 +369,222 @@ impl Synth {
                 .tensor_f32(&p("ffn_gate.weight"), &[d as u64, ff as u64], &lcg_f32(d * ff, 500 + s))
                 .tensor_f32(&p("ffn_up.weight"), &[d as u64, ff as u64], &lcg_f32(d * ff, 600 + s))
                 .tensor_f32(&p("ffn_down.weight"), &[ff as u64, d as u64], &lcg_f32(d * ff, 700 + s));
+        }
+        b
+    }
+}
+
+/// Параметры синтетической MoE-модели (`qwen3moe`) для тестов.
+///
+/// Отдельно от [`Synth`], потому что у Qwen3-MoE два отличия от llama:
+/// эксперты вместо плотной FFN и `head_dim`, который не равен `d_model/n_heads`.
+#[derive(Debug, Clone, Copy)]
+pub struct SynthMoe {
+    pub base: Synth,
+    pub n_expert: usize,
+    pub n_used: usize,
+    pub d_ff_exp: u64,
+    /// `attention.key_length`; `None` — как у llama (`d_model/n_heads`).
+    pub head_dim: Option<u64>,
+    /// Добавить `attn_q_norm`/`attn_k_norm` (Qwen3).
+    pub qk_norm: bool,
+}
+
+impl SynthMoe {
+    /// 1 слой, 4 эксперта (2 активируются), `head_dim` вдвое меньше обычного.
+    pub fn tiny() -> SynthMoe {
+        SynthMoe {
+            base: Synth { d_model: 256, n_layers: 1, n_heads: 4, n_kv: 2, d_ff: 64, n_vocab: 64, ctx: 32 },
+            n_expert: 4,
+            n_used: 2,
+            d_ff_exp: 64,
+            head_dim: Some(32),
+            qk_norm: true,
+        }
+    }
+
+    fn hd(&self) -> usize {
+        self.head_dim.unwrap_or(self.base.d_model / self.base.n_heads) as usize
+    }
+
+    fn meta(&self, b: GgufBuilder) -> GgufBuilder {
+        let d = self.base.d_model;
+        let b = b
+            .meta("general.architecture", MetaVal::Str("qwen3moe".into()))
+            .meta("qwen3moe.embedding_length", MetaVal::U32(d as u32))
+            .meta("qwen3moe.block_count", MetaVal::U32(self.base.n_layers as u32))
+            .meta("qwen3moe.attention.head_count", MetaVal::U32(self.base.n_heads as u32))
+            .meta("qwen3moe.attention.head_count_kv", MetaVal::U32(self.base.n_kv as u32))
+            .meta("qwen3moe.attention.layer_norm_rms_epsilon", MetaVal::F32(1e-5))
+            .meta("qwen3moe.rope.freq_base", MetaVal::F32(10000.0))
+            .meta("qwen3moe.context_length", MetaVal::U32(self.base.ctx as u32))
+            .meta("qwen3moe.expert_count", MetaVal::U32(self.n_expert as u32))
+            .meta("qwen3moe.expert_used_count", MetaVal::U32(self.n_used as u32))
+            .meta("qwen3moe.expert_feed_forward_length", MetaVal::U32(self.d_ff_exp as u32))
+            .meta("qwen3moe.expert_weights_scale", MetaVal::F32(1.0))
+            .meta("qwen3moe.expert_weights_norm", MetaVal::Bool(true));
+        if let Some(hd) = self.head_dim {
+            b.meta("qwen3moe.attention.key_length", MetaVal::U32(hd as u32))
+        } else {
+            b
+        }
+    }
+
+    /// GGUF с `qwen3moe`: внимание как у [`Synth::gguf`] (те же зёрна),
+    /// FFN заменена экспертами.
+    ///
+    /// Зёрна для экспертных матриц те же 500/600/700, что у плотной FFN llama —
+    /// поэтому модель с `n_expert = 1` обязана совпасть с плотной до бита.
+    pub fn gguf(&self) -> GgufBuilder {
+        let d = self.base.d_model as usize;
+        let vocab = self.base.n_vocab as usize;
+        let hd = self.hd();
+        let n_kv = self.base.n_kv as usize;
+        let ff = self.d_ff_exp as usize;
+        let toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        let mut b = self
+            .meta(GgufBuilder::new())
+            .meta("tokenizer.ggml.model", MetaVal::Str("llama".into()))
+            .meta("tokenizer.ggml.tokens", MetaVal::StrArray(toks))
+            .meta("tokenizer.ggml.unknown_token_id", MetaVal::U32(0))
+            .meta("tokenizer.ggml.bos_token_id", MetaVal::U32(1))
+            .meta("tokenizer.ggml.eos_token_id", MetaVal::U32(2))
+            .tensor_f32("token_embd.weight", &[d as u64, vocab as u64], &lcg_f32(d * vocab, 11))
+            .tensor_f32("output_norm.weight", &[d as u64], &norms(d));
+
+        for i in 0..self.base.n_layers {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let s = i;
+            b = b
+                .tensor_f32(&p("attn_norm.weight"), &[d as u64], &norms(d))
+                .tensor_f32(&p("ffn_norm.weight"), &[d as u64], &norms(d))
+                .tensor_f32(
+                    &p("attn_q.weight"),
+                    &[d as u64, (self.base.n_heads as usize * hd) as u64],
+                    &lcg_f32(d * self.base.n_heads as usize * hd, 100 + s),
+                )
+                .tensor_f32(
+                    &p("attn_k.weight"),
+                    &[d as u64, (n_kv * hd) as u64],
+                    &lcg_f32(d * n_kv * hd, 200 + s),
+                )
+                .tensor_f32(
+                    &p("attn_v.weight"),
+                    &[d as u64, (n_kv * hd) as u64],
+                    &lcg_f32(d * n_kv * hd, 300 + s),
+                )
+                .tensor_f32(
+                    &p("attn_output.weight"),
+                    &[(self.base.n_heads as usize * hd) as u64, d as u64],
+                    &lcg_f32(d * self.base.n_heads as usize * hd, 400 + s),
+                )
+                .tensor_f32(
+                    &p("ffn_gate_inp.weight"),
+                    &[d as u64, self.n_expert as u64],
+                    &lcg_f32(d * self.n_expert, 900 + s),
+                )
+                .tensor_f32(
+                    &p("ffn_gate_exps.weight"),
+                    &[d as u64, ff as u64, self.n_expert as u64],
+                    &lcg_f32(d * ff * self.n_expert, 500 + s),
+                )
+                .tensor_f32(
+                    &p("ffn_up_exps.weight"),
+                    &[d as u64, ff as u64, self.n_expert as u64],
+                    &lcg_f32(d * ff * self.n_expert, 600 + s),
+                )
+                .tensor_f32(
+                    &p("ffn_down_exps.weight"),
+                    &[ff as u64, d as u64, self.n_expert as u64],
+                    &lcg_f32(d * ff * self.n_expert, 700 + s),
+                );
+            if self.qk_norm {
+                b = b
+                    .tensor_f32(&p("attn_q_norm.weight"), &[hd as u64], &norms(hd))
+                    .tensor_f32(&p("attn_k_norm.weight"), &[hd as u64], &norms(hd));
+            }
+        }
+        b
+    }
+}
+
+impl SynthMoe {
+    /// MoE-модель, у которой матрицы экспертов лежат в k-кванте (`Q4_K`, `Q6_K`, …).
+    ///
+    /// Так выглядят реальные 30B-A3B: внимание/нормы в f32-подобных типах, а
+    /// эксперты — квантованные, причём **трёхмерные**. Проверяет, что движок
+    /// правильно считает смещения экспертов внутри такого тензора.
+    pub fn gguf_experts_quantized(&self, dtype: u32) -> GgufBuilder {
+        assert_eq!(self.base.d_model % 256, 0, "d_model должен быть кратен 256");
+        assert_eq!(self.d_ff_exp % 256, 0, "d_ff_exp должен быть кратен 256");
+        let d = self.base.d_model as usize;
+        let vocab = self.base.n_vocab as usize;
+        let hd = self.hd();
+        let n_kv = self.base.n_kv as usize;
+        let ff = self.d_ff_exp as usize;
+        let toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        let zero = |dims: &[u64]| vec![0u8; tensor_bytes(dtype, dims)];
+        let mut b = self
+            .meta(GgufBuilder::new())
+            .meta("tokenizer.ggml.model", MetaVal::Str("llama".into()))
+            .meta("tokenizer.ggml.tokens", MetaVal::StrArray(toks))
+            .tensor_f32("token_embd.weight", &[d as u64, vocab as u64], &lcg_f32(d * vocab, 11))
+            .tensor_f32("output_norm.weight", &[d as u64], &norms(d));
+
+        for i in 0..self.base.n_layers {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let s = i;
+            b = b
+                .tensor_f32(&p("attn_norm.weight"), &[d as u64], &norms(d))
+                .tensor_f32(&p("ffn_norm.weight"), &[d as u64], &norms(d))
+                .tensor_f32(
+                    &p("attn_q.weight"),
+                    &[d as u64, (self.base.n_heads as usize * hd) as u64],
+                    &lcg_f32(d * self.base.n_heads as usize * hd, 100 + s),
+                )
+                .tensor_f32(
+                    &p("attn_k.weight"),
+                    &[d as u64, (n_kv * hd) as u64],
+                    &lcg_f32(d * n_kv * hd, 200 + s),
+                )
+                .tensor_f32(
+                    &p("attn_v.weight"),
+                    &[d as u64, (n_kv * hd) as u64],
+                    &lcg_f32(d * n_kv * hd, 300 + s),
+                )
+                .tensor_f32(
+                    &p("attn_output.weight"),
+                    &[(self.base.n_heads as usize * hd) as u64, d as u64],
+                    &lcg_f32(d * self.base.n_heads as usize * hd, 400 + s),
+                )
+                .tensor_f32(
+                    &p("ffn_gate_inp.weight"),
+                    &[d as u64, self.n_expert as u64],
+                    &lcg_f32(d * self.n_expert, 900 + s),
+                )
+                .tensor_raw(
+                    &p("ffn_gate_exps.weight"),
+                    &[d as u64, ff as u64, self.n_expert as u64],
+                    dtype,
+                    zero(&[d as u64, ff as u64, self.n_expert as u64]),
+                )
+                .tensor_raw(
+                    &p("ffn_up_exps.weight"),
+                    &[d as u64, ff as u64, self.n_expert as u64],
+                    dtype,
+                    zero(&[d as u64, ff as u64, self.n_expert as u64]),
+                )
+                .tensor_raw(
+                    &p("ffn_down_exps.weight"),
+                    &[ff as u64, d as u64, self.n_expert as u64],
+                    dtype,
+                    zero(&[ff as u64, d as u64, self.n_expert as u64]),
+                );
+            if self.qk_norm {
+                b = b
+                    .tensor_f32(&p("attn_q_norm.weight"), &[hd as u64], &norms(hd))
+                    .tensor_f32(&p("attn_k_norm.weight"), &[hd as u64], &norms(hd));
+            }
         }
         b
     }

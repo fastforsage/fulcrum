@@ -275,6 +275,8 @@ fn inspect(path: &str) {
         out!("  {k} = {}", v.display());
     }
 
+    engine_summary(&g);
+
     out!("\n== tensors ==");
     out!("  {:<40} {:<18} {:<6} {}", "name", "shape", "dtype", "bytes");
     for t in &g.tensors {
@@ -284,6 +286,109 @@ fn inspect(path: &str) {
         let nbytes = t.nbytes().map(|n| n.to_string()).unwrap_or_else(|| "quant".to_string());
         out!("  {:<40} {:<18} {:<6} {}", trunc(&t.name, 40), trunc(&shape, 18), dt, nbytes);
     }
+}
+
+/// Что движок умеет с этой моделью: архитектура, MoE-параметры, форматы.
+///
+/// Раньше `generate` на незнакомой архитектуре просто отказывал, и приходилось
+/// гадать, что в файле лежит. Здесь ответ до запуска: поддерживается или нет,
+/// сколько экспертов, какие форматы весов и сколько всё это займёт.
+fn engine_summary(g: &GgufFile) {
+    let arch = g.str_meta("general.architecture").unwrap_or("?");
+    let known = matches!(arch, "llama" | "qwen3" | "qwen3moe");
+    out!("\n== движок ==");
+    if known {
+        out!("архитектура:  {arch} — поддерживается");
+    } else {
+        out!("архитектура:  {arch} — НЕ поддерживается (умеем: llama, qwen3, qwen3moe)");
+    }
+
+    let num = |k: &str| -> Option<u64> {
+        match g.metadata.get(&format!("{arch}.{k}")) {
+            Some(fulcrum_gguf::Value::U32(v)) => Some(*v as u64),
+            Some(fulcrum_gguf::Value::U64(v)) => Some(*v),
+            Some(fulcrum_gguf::Value::I32(v)) if *v > 0 => Some(*v as u64),
+            _ => None,
+        }
+    };
+    let flt = |k: &str| -> Option<f32> {
+        match g.metadata.get(&format!("{arch}.{k}")) {
+            Some(fulcrum_gguf::Value::F32(v)) => Some(*v),
+            Some(fulcrum_gguf::Value::F64(v)) => Some(*v as f32),
+            _ => None,
+        }
+    };
+
+    let line = |label: &str, val: String| out!("{:<15}{val}", format!("{label}:"));
+    if let (Some(n), Some(used)) = (num("expert_count"), num("expert_used_count")) {
+        let ff = num("expert_feed_forward_length").unwrap_or(0);
+        line(
+            "тип",
+            format!("MoE — экспертов {n}, на токен {used}, ширина эксперта {ff}"),
+        );
+        if let Some(sc) = flt("expert_weights_scale") {
+            line("вес", format!("expert_weights_scale = {sc}"));
+        }
+    } else if known {
+        line("тип", "плотная (FFN на каждом слое)".to_string());
+    }
+    if let Some(h) = num("attention.head_count") {
+        let kv = num("attention.head_count_kv").unwrap_or(h);
+        let hd = g
+            .tensors
+            .iter()
+            .find(|t| t.name == "blk.0.attn_q.weight")
+            .and_then(|t| t.dims.get(1))
+            .map(|d| *d / h)
+            .unwrap_or(0);
+        line("головы", format!("{h} (kv {kv}), head_dim {hd}"));
+    }
+    if let Some(d) = num("embedding_length") {
+        line(
+            "модель",
+            format!(
+                "d_model {d}, слоёв {}, контекст {}",
+                num("block_count").unwrap_or(0),
+                num("context_length").unwrap_or(0)
+            ),
+        );
+    }
+
+    // форматы весов: что CPU-путь умеет деквантовать, а что нет
+    let mut dtypes: Vec<(String, usize)> = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
+    let mut bytes: u128 = 0;
+    for t in &g.tensors {
+        bytes += t.nbytes().unwrap_or(0) as u128;
+        let name = t
+            .dtype_enum()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|| format!("?({})", t.dtype));
+        match dtypes.iter_mut().find(|(n, _)| *n == name) {
+            Some(e) => e.1 += 1,
+            None => dtypes.push((name.clone(), 1)),
+        }
+        if let Some(dt) = t.dtype_enum() {
+            if !fulcrum_runtime::backend::dequant_supported(dt) && !unsupported.contains(&name) {
+                unsupported.push(name);
+            }
+        }
+    }
+    dtypes.sort_by(|a, b| b.1.cmp(&a.1));
+    let list: Vec<String> = dtypes.iter().map(|(n, c)| format!("{n}×{c}")).collect();
+    line("форматы", list.join(", "));
+    if unsupported.is_empty() {
+        line("квант", "все форматы поддержаны".to_string());
+    } else {
+        line(
+            "квант",
+            format!(
+                "НЕ поддержаны: {} — пересохраните модель в Q4_K_M/Q5_K_M (эти читаются)",
+                unsupported.join(", ")
+            ),
+        );
+    }
+    line("вес", format!("{:.2} ГиБ весов", bytes as f64 / (1u128 << 30) as f64));
 }
 
 /// Какой бэкенд просили.
@@ -762,6 +867,14 @@ fn generate(path: &str, args: Vec<String>) {
         model.threads().max(1),
         load_s
     );
+    if model.cfg.is_moe() {
+        eprintln!(
+            "смешивание экспертов: {} в слое, активируется {} на токен, ширина эксперта {}",
+            model.cfg.n_expert,
+            model.cfg.n_expert_used,
+            model.cfg.d_ff_exp
+        );
+    }
     eprintln!("промпт: {:?} → {} токенов", prompt, ids.len());
 
     outn!("{prompt}");

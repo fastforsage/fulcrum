@@ -61,6 +61,35 @@ fn inspect_prints_header_and_tensor_table() {
 }
 
 #[test]
+fn inspect_says_whether_engine_handles_moe() {
+    // MoE-модель: движок обязан сказать это до запуска генерации
+    let path = fulcrum_testkit::SynthMoe::tiny().gguf().write("cli-inspect-moe");
+    let o = run(&["inspect", path.to_str().unwrap()]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("qwen3moe — поддерживается"), "{out}");
+    assert!(out.contains("MoE — экспертов 4, на токен 2"), "{out}");
+    assert!(out.contains("head_dim 32"), "{out}");
+    assert!(out.contains("все форматы поддержаны"), "{out}");
+}
+
+#[test]
+fn inspect_reports_unsupported_architecture_and_quant() {
+    // архитектура, которую движок не знает, и формат, который не деквантуется
+    let path = fulcrum_testkit::GgufBuilder::new()
+        .meta("general.architecture", fulcrum_testkit::MetaVal::Str("deepseek2".into()))
+        .meta("deepseek2.expert_count", fulcrum_testkit::MetaVal::U32(64))
+        .meta("deepseek2.expert_used_count", fulcrum_testkit::MetaVal::U32(6))
+        .tensor_f32("token_embd.weight", &[256, 8], &vec![0.0f32; 2048])
+        .write("cli-inspect-unknown");
+    let o = run(&["inspect", path.to_str().unwrap()]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("deepseek2 — НЕ поддерживается"), "{out}");
+    assert!(out.contains("умеем: llama, qwen3, qwen3moe"), "{out}");
+}
+
+#[test]
 fn inspect_missing_file_exits_one() {
     let o = run(&["inspect", "/nonexistent/model.gguf"]);
     assert_eq!(o.status.code(), Some(1));

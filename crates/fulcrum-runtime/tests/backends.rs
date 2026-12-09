@@ -150,7 +150,7 @@ fn hip_backend_handles_q4k_weights() {
 
 #[test]
 fn unsupported_dtype_is_rejected_by_both_backends() {
-    // Q6_K не поддержан нигде (декванта нет): обе загрузки обязаны отказать
+    // Q3_K не поддержан нигде (декванта нет): обе загрузки обязаны отказать
     // **до** первого токена, с именем формата и подсказкой.
     let spec = Synth {
         d_model: 256,
@@ -161,11 +161,11 @@ fn unsupported_dtype_is_rejected_by_both_backends() {
         n_vocab: 64,
         ctx: 32,
     };
-    let path = spec.gguf_quantized(DT_Q6_K).write("unsupported-q6k");
+    let path = spec.gguf_quantized(DT_Q3_K).write("unsupported-q3k");
 
     match LlamaModel::load(&path) {
-        Ok(_) => panic!("CPU не должен грузить Q6_K"),
-        Err(e) => assert!(e.contains("q6_k"), "{e}"),
+        Ok(_) => panic!("CPU не должен грузить Q3_K"),
+        Err(e) => assert!(e.contains("q3_k"), "{e}"),
     }
 
     let Some(lib) = fulcrum_testkit::build_hip_stub() else {
@@ -175,9 +175,9 @@ fn unsupported_dtype_is_rejected_by_both_backends() {
     let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
     let backend = HipBackend::open_with_hip(hip, b"stub").unwrap();
     match LlamaModel::load_with_backend(&path, Box::new(backend)) {
-        Ok(_) => panic!("HIP не должен грузить Q6_K"),
+        Ok(_) => panic!("HIP не должен грузить Q3_K"),
         Err(e) => {
-            assert!(e.contains("q6_k"), "{e}");
+            assert!(e.contains("q3_k"), "{e}");
             assert!(e.contains("--backend cpu"), "{e}");
         },
     }
