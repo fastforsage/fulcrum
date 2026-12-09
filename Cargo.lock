@@ -10,18 +10,23 @@ dependencies = [
  "fulcrum-kernels",
  "fulcrum-runtime",
  "fulcrum-server",
+ "fulcrum-testkit",
  "fulcrum-tokenizer",
 ]
 
 [[package]]
 name = "fulcrum-gguf"
 version = "0.1.0"
+dependencies = [
+ "fulcrum-testkit",
+]
 
 [[package]]
 name = "fulcrum-kernels"
 version = "0.1.0"
 dependencies = [
  "fulcrum-gguf",
+ "fulcrum-testkit",
 ]
 
 [[package]]
@@ -30,10 +35,18 @@ version = "0.1.0"
 dependencies = [
  "fulcrum-gguf",
  "fulcrum-kernels",
+ "fulcrum-testkit",
 ]
 
 [[package]]
 name = "fulcrum-server"
+version = "0.1.0"
+dependencies = [
+ "fulcrum-testkit",
+]
+
+[[package]]
+name = "fulcrum-testkit"
 version = "0.1.0"
 
 [[package]]
@@ -41,4 +54,5 @@ name = "fulcrum-tokenizer"
 version = "0.1.0"
 dependencies = [
  "fulcrum-gguf",
+ "fulcrum-testkit",
 ]

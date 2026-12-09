@@ -115,11 +115,6 @@ impl KvCache {
         }
     }
 
-    fn layer_range(&self, li: usize) -> std::ops::Range<usize> {
-        let start = li * self.max_ctx * self.d_model;
-        start..start + self.max_ctx * self.d_model
-    }
-
     fn append(&mut self, li: usize, pos: usize, k: &[f32], v: &[f32]) {
         let d = self.d_model;
         let base = li * self.max_ctx * self.d_model + pos * d;
@@ -161,7 +156,6 @@ fn forward_layer(
 ) {
     let d = cfg.d_model;
     let dh = cfg.d_head();
-    let nh = cfg.n_heads;
 
     // --- attention block ---
     let mut h = x.to_vec();

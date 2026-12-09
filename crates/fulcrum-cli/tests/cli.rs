@@ -1,0 +1,150 @@
+//! Сквозные тесты CLI: запускаем собранный бинарник на синтетической модели.
+//!
+//! Проверяются код возврата, текстовые форматы вывода и отказы — то, чем
+//! пользуются скрипты и CI, и что нельзя проверить юнит-тестами функций.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use fulcrum_testkit::Synth;
+
+const BIN: &str = env!("CARGO_BIN_EXE_fulcrum");
+
+/// Синтетическая модель, один раз собираемая на тест.
+fn model(tag: &str) -> PathBuf {
+    Synth::tiny().gguf().write(tag)
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .output()
+        .expect("не удалось запустить бинарник fulcrum")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn help_exits_zero_and_lists_commands() {
+    let o = run(&["--help"]);
+    assert!(o.status.success(), "код возврата: {:?}", o.status.code());
+    let out = stdout(&o);
+    for cmd in ["inspect", "tokenize", "generate", "logits", "tensor", "serve"] {
+        assert!(out.contains(cmd), "в подсказке нет команды {cmd}:\n{out}");
+    }
+}
+
+#[test]
+fn unknown_command_exits_with_usage_error() {
+    let o = run(&["frobnicate", "x"]);
+    assert_eq!(o.status.code(), Some(2), "ожидали exit 2");
+    assert!(stderr(&o).contains("usage:"));
+}
+
+#[test]
+fn inspect_prints_header_and_tensor_table() {
+    let path = model("cli-inspect");
+    let o = run(&["inspect", path.to_str().unwrap()]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("gguf version: 3"), "{out}");
+    assert!(out.contains("tensors:      20"), "{out}");
+    assert!(out.contains("token_embd.weight"), "{out}");
+    assert!(out.contains("blk.1.ffn_down.weight"), "{out}");
+    assert!(out.contains("general.architecture = llama"), "{out}");
+}
+
+#[test]
+fn inspect_missing_file_exits_one() {
+    let o = run(&["inspect", "/nonexistent/model.gguf"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("ошибка"));
+}
+
+#[test]
+fn tokenize_prints_ids_and_tokens() {
+    let path = model("cli-tokenize");
+    let o = run(&["tokenize", path.to_str().unwrap(), "t3 t17"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("vocab:    64"), "{out}");
+    assert!(out.contains("bos/eos:  Some(1) / Some(2)"), "{out}");
+    assert!(out.contains("ids:"), "{out}");
+    assert!(out.contains("decode:"), "{out}");
+}
+
+#[test]
+fn logits_prints_first8_and_top5() {
+    let path = model("cli-logits");
+    let o = run(&["logits", path.to_str().unwrap(), "3,17,42"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("ids: 3,17,42"), "{out}");
+    assert!(out.contains("first8:"), "{out}");
+    assert!(out.contains("top5:"), "{out}");
+    // ровно 5 элементов в top5
+    let top = out.lines().find(|l| l.starts_with("top5:")).unwrap();
+    assert_eq!(top.matches('[').count(), 5, "в top5 не 5 записей: {top}");
+}
+
+#[test]
+fn logits_without_ids_exits_two() {
+    let path = model("cli-logits-bad");
+    // запятые без чисел → пустой список id
+    let o = run(&["logits", path.to_str().unwrap(), ",,,"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("нужен список id"));
+}
+
+#[test]
+fn tensor_prints_row_stats() {
+    let path = model("cli-tensor");
+    let o = run(&["tensor", path.to_str().unwrap(), "token_embd.weight", "5"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("dtype f32"), "имя dtype печатается строчными: {out}");
+    assert!(out.contains("rows 64"), "{out}");
+    assert!(out.contains("mean "), "{out}");
+}
+
+#[test]
+fn tensor_unknown_name_exits_one() {
+    let path = model("cli-tensor-missing");
+    let o = run(&["tensor", path.to_str().unwrap(), "нет.такого"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("нет тензора"));
+}
+
+#[test]
+fn generate_runs_on_synthetic_model() {
+    // жадная генерация 4 токенов: главное — не падаем и печатаем промпт
+    let path = model("cli-generate");
+    let o = run(&[
+        "generate",
+        path.to_str().unwrap(),
+        "t5",
+        "--n",
+        "4",
+        "--greedy",
+    ]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("t5"), "в выводе нет промпта: {out:?}");
+    assert!(stderr(&o).contains("модель: 2 слоёв"), "{}", stderr(&o));
+}
+
+#[test]
+fn generate_is_reproducible_with_fixed_seed() {
+    let path = model("cli-generate-seed");
+    let args = ["generate", path.to_str().unwrap(), "t7", "--n", "6", "--seed", "1234", "--temp", "0.9"];
+    let a = run(&args);
+    let b = run(&args);
+    assert!(a.status.success(), "stderr: {}", stderr(&a));
+    assert_eq!(stdout(&a), stdout(&b), "при фиксированном seed вывод обязан совпадать");
+}

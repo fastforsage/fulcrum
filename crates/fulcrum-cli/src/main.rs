@@ -387,3 +387,72 @@ fn tokenize(path: &str, text: &str) {
     );
     println!("decode:   {:?}", tok.decode(&ids));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(args: &[&str]) -> GenOpts {
+        parse_gen_opts(args.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn gen_defaults() {
+        let o = opts(&[]);
+        assert_eq!(o.n, 32);
+        assert_eq!(o.temp, 0.8);
+        assert_eq!(o.seed, 42);
+        assert_eq!(o.ctx, 0);
+        assert!(!o.show_ids);
+        assert_eq!(o.prompt, "");
+    }
+
+    #[test]
+    fn gen_flags_long_and_short() {
+        let o = opts(&["Hello", "world", "--n", "8", "-t", "0.25", "--seed", "7", "--ctx", "512"]);
+        assert_eq!(o.n, 8);
+        assert_eq!(o.temp, 0.25);
+        assert_eq!(o.seed, 7);
+        assert_eq!(o.ctx, 512);
+        assert_eq!(o.prompt, "Hello world", "слова промпта должны склеиваться через пробел");
+    }
+
+    #[test]
+    fn greedy_overrides_temperature_and_flags_are_order_independent() {
+        // --greedy после --temp: температура обнуляется
+        let o = opts(&["--temp", "1.5", "--greedy"]);
+        assert_eq!(o.temp, 0.0);
+        // --temp после --greedy: явное значение главнее
+        let o = opts(&["--greedy", "--temp", "0.7"]);
+        assert_eq!(o.temp, 0.7);
+    }
+
+    #[test]
+    fn bad_or_missing_values_fall_back_to_defaults() {
+        // нечисловое значение и флаг в конце строки не паникуют
+        let o = opts(&["--n", "abc", "--seed"]);
+        assert_eq!(o.n, 32);
+        assert_eq!(o.seed, 42);
+        assert_eq!(o.temp, 0.8);
+        // промпт при этом пуст: мусорные значения съедены флагами
+        assert_eq!(o.prompt, "");
+    }
+
+    #[test]
+    fn show_ids_flag() {
+        assert!(opts(&["--show-ids"]).show_ids);
+        assert!(opts(&["--show-ids", "prompt"]).show_ids);
+    }
+
+    #[test]
+    fn trunc_keeps_short_and_cuts_long_by_chars() {
+        assert_eq!(trunc("abc", 10), "abc");
+        assert_eq!(trunc("abcdef", 6), "abcdef");
+        // ровно лимит символов, а не байт
+        assert_eq!(trunc("Привет", 6), "Привет");
+        let cut = trunc("Приветствие", 6);
+        assert_eq!(cut.chars().count(), 6);
+        assert!(cut.ends_with('…'));
+        assert_eq!(cut, "Приве…");
+    }
+}

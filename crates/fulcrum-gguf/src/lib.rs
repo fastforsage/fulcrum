@@ -26,6 +26,7 @@ pub const DEFAULT_ALIGNMENT: u64 = 32;
 /// Типы данных GGUF (значения — по спецификации).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
+#[allow(non_camel_case_types)] // имена обязаны совпадать с ggml: Q4_K, IQ2_XXS
 pub enum DType {
     F32 = 0,
     F16 = 1,
