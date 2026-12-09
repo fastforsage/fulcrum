@@ -129,8 +129,9 @@ pub fn dequant_q5_k(block: &[u8], y: &mut [f32]) {
     let d = f16_at(block, 0);
     let dmin = f16_at(block, 2);
     let scales = &block[4..16];
-    let ql = &block[16..144];
-    let qh = &block[144..176];
+    // раскладка ggml: qh[32] идёт ДО qs[128]
+    let qh = &block[16..48];
+    let ql = &block[48..176];
 
     let mut is = 0;
     let mut qo = 0;
@@ -169,7 +170,8 @@ pub fn dequant_iq2_xxs(block: &[u8], y: &mut [f32]) {
     let qs = &block[2..66];
 
     for ib32 in 0..8 {
-        let aux = &qs[4 * ib32..4 * ib32 + 8];
+        // qs — это uint16_t[32], поэтому шаг группы 4*u16 = 8 байт
+        let aux = &qs[8 * ib32..8 * ib32 + 8];
         let aux0 = u32::from_le_bytes([aux[0], aux[1], aux[2], aux[3]]);
         let aux1 = u32::from_le_bytes([aux[4], aux[5], aux[6], aux[7]]);
         let aux8 = aux0.to_le_bytes();
@@ -200,6 +202,37 @@ pub fn dequant_f16(src: &[u8], y: &mut [f32]) {
     for (i, v) in y.iter_mut().enumerate() {
         *v = f16_at(src, i * 2);
     }
+}
+
+/// Деквант одной строки произвольным типом (обёртка для CLI и тестов).
+pub fn dequant_row_by_id(dtype_id: u32, row: &[u8], y: &mut [f32]) -> Result<(), String> {
+    let dt = fulcrum_gguf::DType::from_u32(dtype_id).ok_or("неизвестный dtype")?;
+    match dt {
+        fulcrum_gguf::DType::F32 => copy_f32(row, y),
+        fulcrum_gguf::DType::F16 | fulcrum_gguf::DType::BF16 => dequant_f16(row, y),
+        fulcrum_gguf::DType::Q2_K => {
+            for (b, c) in row.chunks_exact(84).enumerate() {
+                dequant_q2_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        fulcrum_gguf::DType::Q4_K => {
+            for (b, c) in row.chunks_exact(144).enumerate() {
+                dequant_q4_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        fulcrum_gguf::DType::Q5_K => {
+            for (b, c) in row.chunks_exact(176).enumerate() {
+                dequant_q5_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        fulcrum_gguf::DType::IQ2_XXS => {
+            for (b, c) in row.chunks_exact(66).enumerate() {
+                dequant_iq2_xxs(c, &mut y[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        other => return Err(format!("{} не поддержан", other.name())),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -267,9 +300,58 @@ mod tests {
         let mut y = vec![0f32; QK_K];
         dequant_q5_k(&b, &mut y);
         assert!(y.iter().all(|v| *v == 0.0));
-        b[144..176].fill(0xFF); // qh: все старшие биты
+        b[16..48].fill(0xFF); // qh: все старшие биты (в ggml qh идёт ДО qs)
         dequant_q5_k(&b, &mut y);
         assert!(y.iter().all(|v| (*v - 16.0).abs() < 1e-6), "{}", y[0]);
+    }
+
+    /// Раскладка Q5_K из ggml: d, dmin, scales[12], qh[32], qs[128].
+    /// Раньше qh/qs были перепутаны — на реальной модели это давало мусор.
+    #[test]
+    fn q5_k_layout_qh_before_qs() {
+        let mut b = vec![0u8; 176];
+        b[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1, dmin = 0
+        // scales (12 байт, block[4..16]): все sc = 1, min = 0
+        b[4..8].fill(0x01);
+        b[8..12].fill(0x00);
+        b[12..16].fill(0x01);
+        // qs: оба ниббла = 1 → все значения 1
+        b[48..176].fill(0x11);
+        let mut y = vec![0f32; QK_K];
+        dequant_q5_k(&b, &mut y);
+        if let Some((i, v)) = y.iter().enumerate().find(|(_, v)| (**v - 1.0).abs() > 1e-6) {
+            panic!("без qh: элемент {i} = {v}");
+        }
+
+        // qh: бит 4 = 5-й бит значений 64..95 (вторая итерация, u1 = 4)
+        b[16..48].fill(0x04);
+        dequant_q5_k(&b, &mut y);
+        assert!((y[64] - 17.0).abs() < 1e-6, "y[64] = {}", y[64]);
+        assert!((y[96] - 1.0).abs() < 1e-6, "y[96] = {}", y[96]);
+        assert!((y[0] - 1.0).abs() < 1e-6, "y[0] = {}", y[0]);
+        assert!((y[128] - 1.0).abs() < 1e-6, "y[128] = {}", y[128]);
+    }
+
+    /// Группы IQ2_XXS идут с шагом 8 байт (qs — это uint16_t[32]).
+    /// Раньше шаг был 4 байта, из-за чего половина весов читалась мусором.
+    #[test]
+    fn iq2_xxs_group_stride_is_8_bytes() {
+        let mut b = vec![0u8; 66];
+        b[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1
+        // группа 0 → индекс сетки 0, все старшие биты сброшены
+        // группа 1 → индекс сетки 1 (в aux8[0] второй группы = байт 2+8)
+        b[2 + 8] = 1;
+        let mut y = vec![0f32; QK_K];
+        dequant_iq2_xxs(&b, &mut y);
+        let g0 = iq2xxs::IQ2XXS_GRID[0].to_le_bytes();
+        let g1 = iq2xxs::IQ2XXS_GRID[1].to_le_bytes();
+        let db = 1.0 * 0.5 * 0.25;
+        for j in 0..8 {
+            let signs = iq2xxs::KSIGNS_IQ2XS[0];
+            let s = if signs & iq2xxs::KMASK_IQ2XS[j] != 0 { -1.0 } else { 1.0 };
+            assert!((y[j] - db * g0[j] as f32 * s).abs() < 1e-6, "группа 0, j={j}: {}", y[j]);
+            assert!((y[32 + j] - db * g1[j] as f32 * s).abs() < 1e-6, "группа 1, j={j}: {}", y[32 + j]);
+        }
     }
 
     #[test]

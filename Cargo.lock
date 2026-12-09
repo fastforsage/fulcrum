@@ -7,6 +7,7 @@ name = "fulcrum-cli"
 version = "0.1.0"
 dependencies = [
  "fulcrum-gguf",
+ "fulcrum-kernels",
  "fulcrum-runtime",
  "fulcrum-server",
  "fulcrum-tokenizer",
@@ -19,6 +20,9 @@ version = "0.1.0"
 [[package]]
 name = "fulcrum-kernels"
 version = "0.1.0"
+dependencies = [
+ "fulcrum-gguf",
+]
 
 [[package]]
 name = "fulcrum-runtime"

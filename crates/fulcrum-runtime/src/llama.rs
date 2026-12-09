@@ -269,10 +269,8 @@ impl LlamaModel {
             let start = w.abs_offset + r * w.row_bytes;
             let row = &self.data[start..start + w.row_bytes];
             let vals = &mut buf[..w.in_dim];
-            if let Err(e) = dequant_row(w.dtype, row, vals) {
-                if std::env::var_os("FULCRUM_DEBUG").is_some() {
-                    eprintln!("[gemv] {}: {e}", w.name);
-                }
+            // dtype проверяется при загрузке, сюда ошибка попасть не должна
+            if dequant_row(w.dtype, row, vals).is_err() {
                 *out = f32::NAN;
                 continue;
             }
@@ -284,24 +282,16 @@ impl LlamaModel {
         }
     }
 
-    fn embed_row(&self, token: u32, out: &mut [f32]) {
-        let w = &self.tok_embd;
-        let start = w.abs_offset + token as usize * w.row_bytes;
-        let row = &self.data[start..start + w.row_bytes];
-        if std::env::var_os("FULCRUM_DEBUG").is_some() {
-            eprintln!(
-                "[dbg] embed token={token} start={start} row_bytes={} in={} dtype={} head={:02x?}",
-                w.row_bytes, w.in_dim, w.dtype.name(), &row[..8]
-            );
-        }
-        if let Err(e) = dequant_row(w.dtype, row, out) {
-            if std::env::var_os("FULCRUM_DEBUG").is_some() {
-                eprintln!("[embed] {e}");
-            }
+    /// Строка эмбеддингов токена.
+    fn embed_row(&mut self, token: u32, out: &mut [f32]) {
+        let start = self.tok_embd.abs_offset + token as usize * self.tok_embd.row_bytes;
+        let row = &self.data[start..start + self.tok_embd.row_bytes];
+        if dequant_row(self.tok_embd.dtype, row, out).is_err() {
+            out.iter_mut().for_each(|v| *v = f32::NAN);
         }
     }
 
-    /// Один токен на позиции `pos` → логиты.
+    /// Один токен в позиции `pos`: полный прямой проход, возвращает логиты.
     pub fn forward(&mut self, token: u32, pos: usize) -> Vec<f32> {
         let cfg = self.cfg.clone();
         let d = cfg.d_model;
@@ -322,31 +312,20 @@ impl LlamaModel {
         let mut act = vec![0f32; cfg.d_ff];
         let mut down = vec![0f32; d];
         let mut scores = vec![0f32; pos + 1];
+        let mut logits = vec![0f32; cfg.n_vocab];
 
         for li in 0..cfg.n_layers {
             let layer = &self.layers[li];
-            let dbg = std::env::var_os("FULCRUM_DEBUG").is_some();
+
             rms_norm(&x, &layer.attn_norm, cfg.eps, &mut h);
             self.gemv(&layer.wq, &h, &mut q);
             self.gemv(&layer.wk, &h, &mut k);
             self.gemv(&layer.wv, &h, &mut v);
 
-            if dbg && li == 0 {
-                let stat = |v: &[f32], n: &str| {
-                    let nan = v.iter().filter(|z| !z.is_finite()).count();
-                    let mx = v.iter().cloned().filter(|z| z.is_finite()).fold(0f32, |a, b| a.max(b.abs()));
-                    eprintln!("[dbg] {n}: nan={nan} maxabs={mx:.5} first={:?}", &v[..3.min(v.len())]);
-                };
-                stat(&x, "x(embed)");
-                stat(&h, "h(norm)");
-                stat(&q, "q");
-                stat(&k, "k");
-                stat(&v, "v");
-            }
             rope(&mut q, cfg.n_heads, dh, cfg.rope_dim, pos, cfg.rope_base);
             rope(&mut k, n_kv, dh, cfg.rope_dim, pos, cfg.rope_base);
 
-            // KV-cache
+            // KV-cache: [n_layers][ctx][n_kv_heads*d_head]
             let base = li * cfg.ctx * n_kv * dh + pos * n_kv * dh;
             self.k[base..base + n_kv * dh].copy_from_slice(&k);
             self.v[base..base + n_kv * dh].copy_from_slice(&v);
@@ -375,9 +354,6 @@ impl LlamaModel {
                 }
             }
 
-            if dbg && attn.iter().any(|z| !z.is_finite()) {
-                eprintln!("[dbg] слой {li}: NaN в attention");
-            }
             self.gemv(&layer.wo, &attn, &mut proj);
             for i in 0..d {
                 x[i] += proj[i];
@@ -397,7 +373,6 @@ impl LlamaModel {
         }
 
         rms_norm(&x, &self.output_norm, cfg.eps, &mut h);
-        let mut logits = vec![0f32; cfg.n_vocab];
         self.gemv(&self.output, &h, &mut logits);
         self.pos = pos + 1;
         logits
