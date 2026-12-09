@@ -4,9 +4,23 @@
 как включить GPU (MI50/gfx906 и другие карты ROCm) и что проверить, чтобы не
 принять «контейнер запустился» за «движок работает».
 
-Готовый файл: **`fulcrum-0.1.0-e5-image.tar.gz`** (3.0 МБ, тег `fulcrum:0.1.0-e5`),
-sha256 — в `fulcrum-0.1.0-e5-image.tar.gz.sha256`. Загружается как
-`docker load -i fulcrum-0.1.0-e5-image.tar.gz`.
+Образ в Docker Hub: **`fastforsage/fulcrum`** (собирается и пушится
+GitHub Actions на каждый пуш в `main`). Альтернатива без сети — файл:
+`fulcrum-0.1.0-e5-image.tar.gz` (3.0 МБ, тег `fulcrum:0.1.0-e5`), sha256 рядом;
+загружается `docker load -i …`.
+
+| Тег в Docker Hub | Что это | Когда обновляется |
+|---|---|---|
+| `latest`, `0.1.0` | цель `runtime` — Debian 12, **GPU работает** | пуш в `main` |
+| `sha-<короткий>` | тот же образ, прибитый к коммиту | каждый пуш |
+| `main` | ветка `main` | пуш в `main` |
+| `tiny`, `tiny-0.1.0` | alpine + musl static, ~9 МБ, **без GPU** | пуш в `main` |
+| `pr-<N>` | сборка PR (не публикуется) | pull request |
+
+`latest` собирается именно из цели `runtime`: раньше CI брал последнюю стадию
+`Dockerfile` (а это `tiny`), и в Docker Hub уезжал образ, в котором GPU не может
+работать в принципе — теперь `target: runtime` указан явно, а `tiny` публикуется
+под своим тегом.
 
 Быстрые ссылки: [образ и что внутри](#1-образ-и-что-внутри), [быстрый старт](#2-быстрый-старт-60-секунд),
 [GPU](#4-gpu-на-реальном-железе-mi50gfx906), [своя сборка](#5-собрать-образ-самому),
@@ -65,8 +79,9 @@ sha256 — в `fulcrum-0.1.0-e5-image.tar.gz.sha256`. Загружается к�
 ## 2. Быстрый старт (60 секунд)
 
 ```bash
-# 1. загрузить образ из файла (или docker pull fastforsage/fulcrum:latest)
-docker load -i fulcrum-0.1.0-e5-image.tar.gz
+# 1. взять образ: из Docker Hub (обычный путь) или из файла (без сети)
+docker pull fastforsage/fulcrum:latest
+# docker load -i fulcrum-0.1.0-e5-image.tar.gz
 
 # 2. положить модель рядом
 mkdir -p models && cp /путь/к/tinyllama-1.1b.Q4_K_M.gguf models/
@@ -102,8 +117,81 @@ stdout.
 
 ---
 
+## 2а. Стек для dockhand / Portainer
+
+Готовый файл — [`docker-compose.dockhand.yml`](../docker-compose.dockhand.yml)
+(в нём же комментарии «что подставить своё»). Минимум, что нужно поменять: путь
+к моделям, имя `.gguf`, id групп `video`/`render` и путь к ROCm.
+
+```yaml
+services:
+  fulcrum:
+    image: fastforsage/fulcrum:latest
+    container_name: fulcrum
+    command:
+      - 'serve'
+      - 0.0.0.0:8090
+      - '--model'
+      - /models/tinyllama-1.1b.Q4_K_M.gguf
+      - '--backend'
+      - hip
+      - '--hsaco'
+      - /models/gemv_f32.hsaco
+      - '--threads'
+      - '8'
+      - '--ctx'
+      - '4096'
+      - '--vram-mb'
+      - '8192'
+    environment:
+      - FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so
+      - HOME=/tmp
+    volumes:
+      - /home/admin/fulcrum/models:/models:ro
+      - /opt/rocm:/opt/rocm:ro
+    ports:
+      - "8090:8090"
+    restart: unless-stopped
+    networks:
+      - llm-net
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - '983'
+      - '987'
+    working_dir: /models
+    ipc: host
+    security_opt:
+      - label=disable
+
+networks:
+  llm-net:
+    external: true
+```
+
+id групп на конкретной машине:
+
+```bash
+getent group video render | cut -d: -f1,3      # → video:983 render:987
+```
+
+Без карты уберите `--backend hip`, `--hsaco`, `devices`, `group_add` и строку с
+`/opt/rocm` — сервер поднимется на CPU (тогда `--threads` = `nproc`).
+
+`HEALTHCHECK` уже встроен в образ (`fulcrum health`), поэтому в стеке он не
+нужен; если порт внутри меняли — задайте `FULCRUM_HEALTH_URL`.
+
+---
+
 ## 3. Что важно знать про ресурсы
 
+- **Какие модели поддерживаются.** GGUF архитектуры *llama* (Llama 2/3,
+  TinyLlama, Mistral-подобные), кванты `F32/F16/BF16/Q2_K/Q4_K/Q5_K/IQ2_XXS`.
+  MoE-модели (Gemma-A4B, Mixtral) и архитектура `gemma` пока **не** поддержаны:
+  файл отвергается при загрузке с внятной ошибкой. GPU-путь держит веса плотным
+  `f32` в VRAM, поэтому 26B в 32 ГБ не влезет: на gfx906 — 1B–7B в
+  `Q4_K`/`Q5_K`/`IQ2_XXS`. Это ограничение движка, а не образа.
 - **Модель читается в RAM целиком** (mmap пока нет — это гипотеза H-22 в
   [ROADMAP.md](ROADMAP.md)). Для 7B Q4_K нужно ≈ 4 ГБ RSS сверх прочего. Если
   памяти впритык, контейнер убьёт OOM-killer, и это будет выглядеть как «молча

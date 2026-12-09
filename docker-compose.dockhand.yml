@@ -1,0 +1,68 @@
+# Стек Fulcrum для dockhand / Portainer (и просто `docker stack`/`compose`).
+#
+# Рассчитан на машину с AMD-картой (gfx906: MI50/MI60): ROCm и ядро gemv — с
+# хоста, движок грузит `libamdhip64.so` через dlopen. Без карты уберите
+# `--backend hip`, `--hsaco`, `devices`, `group_add` — сервер поднимется на CPU.
+#
+# Что подставить своё (помечено СЮДА):
+#   1. путь к моделям            → /home/admin/fulcrum/models
+#   2. имя файла модели          → tinyllama-1.1b.Q4_K_M.gguf (любая llama-арх.)
+#   3. id групп video/render     → getent group video render | cut -d: -f3
+#   4. путь к ROCm               → /opt/rocm (обычно так и есть)
+#
+# Перед первым запуском, НА ХОСТЕ (в контейнере компилятора HIP нет):
+#   git clone https://github.com/fastforsage/fulcrum && cd fulcrum
+#   ./scripts/build-hip.sh                       # → target/hip/gemv_f32.hsaco
+#   cp target/hip/gemv_f32.hsaco /home/admin/fulcrum/models/
+#
+# Важно про модели: движок читает GGUF архитектуры llama (Llama 2/3, TinyLlama,
+# Mistral-подобные). MoE-модели (Gemma-A4B, Mixtral) и gemma-архитектура пока НЕ
+# поддержаны — такой файл отвергнется при загрузке с внятной ошибкой, а не
+# посчитается в NaN. GPU-путь держит веса плотным f32 в VRAM, поэтому 26B в
+# 32 ГБ не влезет: на gfx906 берите 1B–7B в Q4_K/Q5_K/IQ2_XXS.
+
+services:
+  fulcrum:
+    image: fastforsage/fulcrum:latest
+    container_name: fulcrum
+    command:
+      - 'serve'
+      - 0.0.0.0:8090
+      - '--model'
+      - /models/tinyllama-1.1b.Q4_K_M.gguf        # СЮДА: имя файла модели
+      - '--backend'
+      - hip
+      - '--hsaco'
+      - /models/gemv_f32.hsaco
+      - '--threads'
+      - '8'                                      # потоки CPU (деквант идёт на CPU)
+      - '--ctx'
+      - '4096'
+      - '--vram-mb'
+      - '8192'                                   # бюджет кэша весов в VRAM
+    environment:
+      - FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so
+      # ROCm пишет кэш ядер в $HOME; при read_only rootfs или без дома это ломается
+      - HOME=/tmp
+    volumes:
+      - /home/admin/fulcrum/models:/models:ro    # СЮДА: свой путь к моделям
+      - /opt/rocm:/opt/rocm:ro                   # ROCm с хоста, та же версия, что у драйвера
+    ports:
+      - "8090:8090"
+    restart: unless-stopped
+    networks:
+      - llm-net
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - '983'                                    # СЮДА: id группы video
+      - '987'                                    # СЮДА: id группы render
+    working_dir: /models
+    ipc: host
+    security_opt:
+      - label=disable
+
+networks:
+  llm-net:
+    external: true

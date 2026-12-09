@@ -9,6 +9,21 @@
 
 ### Добавлено
 
+- **Публикация образа в Docker Hub приведена в порядок.**
+  - CI собирал *последнюю* стадию `Dockerfile`, а это `tiny` (alpine, без
+    `dlopen`) — в Docker Hub уезжал образ, где GPU-путь выключен в принципе.
+    Теперь `target: runtime` указан явно, а `tiny` собирается отдельной job и
+    публикуется под тегами `tiny`, `tiny-0.1.0`, `sha-*-tiny`.
+  - Тег версии берётся из `Cargo.toml` (`0.1.0`) — один источник правды; кроме
+    него `latest`, `main`, `sha-<короткий>`, `pr-<N>`.
+  - `load: true` для всех сборок: smoke-проверка гоняется и на `main`, и
+    проверяет ровно тот образ, который только что уехал в Docker Hub.
+  - Новый стек `docker-compose.dockhand.yml` для dockhand/Portainer: GPU,
+    ROCm с хоста, `/dev/kfd`+`/dev/dri`, `group_add`, внешняя сеть `llm-net`,
+    `ipc: host`, `security_opt: label=disable`. В `docs/DEPLOY.md` — таблица
+    тегов и раздел «какие модели поддерживаются» (только llama-архитектура;
+    MoE/gemma и 26B в 32 ГБ — нет).
+
 - **Образ для реального железа.** `Dockerfile` теперь собирает две цели:
   `runtime` (Debian 12, **динамическая** glibc — работает `dlopen` для ROCm, то
   есть GPU) и `tiny` (alpine + статический musl, ~9 МБ, только CPU и монитор).

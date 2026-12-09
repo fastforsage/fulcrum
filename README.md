@@ -363,12 +363,18 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 Теги (`.github/workflows/docker.yml`):
 
-| Тег | Когда |
-|---|---|
-| `latest` | пуш в `main` |
-| `sha-<короткий>` | каждый пуш/PR |
-| `pr-<N>` | pull request (только сборка, без пуша) |
-| `1.2.3`, `1.2` | git-тег `v1.2.3` |
+| Тег | Что | Когда |
+|---|---|---|
+| `latest`, `0.1.0` | цель `runtime` (Debian 12, **GPU работает**) | пуш в `main` |
+| `main`, `sha-<короткий>` | тот же образ по ветке/коммиту | каждый пуш |
+| `tiny`, `tiny-0.1.0` | alpine + musl static, ~9 МБ, **без GPU** | пуш в `main` |
+| `pr-<N>` | pull request (только сборка, без пуша) | PR |
+| `1.2.3`, `1.2` | git-тег `v1.2.3` | тег |
+
+`latest` собирается из цели `runtime` (`target:` в workflow) — иначе CI брал бы
+последнюю стадию `Dockerfile`, а это `tiny`, где `dlopen` (и значит GPU) не
+работает. Готовый стек для dockhand/Portainer —
+[`docker-compose.dockhand.yml`](docker-compose.dockhand.yml).
 
 Для пуша нужны секреты репозитория `DOCKERHUB_USERNAME` и `DOCKERHUB_TOKEN`
 (токен Docker Hub с правами Read & Write). PR собирается без логина.
