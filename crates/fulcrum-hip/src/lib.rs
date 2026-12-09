@@ -67,12 +67,24 @@ impl fmt::Display for Error {
             Error::OpenFailed { lib, reason } => {
                 // dlerror говорит правду, но не подсказывает, что делать. Три
                 // самых частых случая на железе — с готовым рецептом.
-                let hint = if reason.contains("GLIBC_") || reason.contains("version `") {
+                let hint = if reason.contains("нет зависимости") {
+                    " — этой библиотеки нет ни в /opt/rocm, ни в системе образа: она из \
+                     хост-дистрибутива. Либо смонтируйте её \
+                     (`-v /usr/lib64/libfmt.so.12:/usr/lib64/libfmt.so.12:ro`, путь \
+                     подскажет `ldd` на хосте), либо соберите образ с ROCm внутри: \
+                     `docker build --target gfx906`"
+                } else if reason.contains("GLIBC_") || reason.contains("version `") {
                     " — ROCm собран под другую glibc: соберите образ на базе своей ROCm \
                      (`docker build --target gfx906`) или поставьте ROCm под вашу систему"
                 } else if reason.contains("cannot open shared object file") {
-                    " — не хватает зависимостей ROCm: добавьте LD_LIBRARY_PATH=/opt/rocm/lib \
-                     и проверьте, что /opt/rocm смонтирован целиком"
+                    if std::env::var("LD_LIBRARY_PATH").map_or(false, |v| v.contains("/opt/rocm")) {
+                        " — LD_LIBRARY_PATH уже указывает на /opt/rocm, значит зависимости \
+                         там нет: она из системы хоста. Смонтируйте её или соберите образ \
+                         с ROCm внутри (`docker build --target gfx906`)"
+                    } else {
+                        " — не хватает зависимостей ROCm: добавьте LD_LIBRARY_PATH=/opt/rocm/lib \
+                         и проверьте, что /opt/rocm смонтирован целиком"
+                    }
                 } else if reason.contains("битый симлинк") {
                     " — проверьте, что внутри смонтированного каталога лежит файл \
                      libamdhip64.so.<версия> (docker cp копирует симлинки как есть)"
@@ -244,6 +256,58 @@ fn is_missing_self(reason: &str, target: &str) -> bool {
     (named == target || named.ends_with(target)) && reason.contains("No such file")
 }
 
+/// Куда ROCm складывает библиотеки: раскладка менялась от версии к версии,
+/// а часть зависимостей (например `libfmt`) в одних сборках лежит в системе.
+const ROCM_LIB_DIRS: &[&str] = &[
+    "lib",
+    "lib64",
+    "lib/llvm/lib",
+    "lib/rocm_sysdeps/lib",
+    "lib/host-math/lib",
+    "lib/rocm-libraries",
+];
+
+/// Имя отсутствующей **зависимости** из `dlerror`, если сообщение про неё.
+///
+/// `libfmt.so.12: cannot open shared object file: No such file or directory`
+/// → `libfmt.so.12`. Про сам файл (`…/libamdhip64.so: cannot open …`) и про
+/// glibc (`version `GLIBC_2.38' not found`) — `None`: это не зависимость.
+fn missing_dep(reason: &str) -> Option<String> {
+    if reason.contains("version `") || reason.contains("нет зависимости") {
+        return None;
+    }
+    let named = reason.split(':').next()?.trim();
+    if named.starts_with("lib") && named.contains(".so") && !named.contains('/') {
+        return Some(named.to_string());
+    }
+    None
+}
+
+/// Найти файл зависимости: рядом с библиотекой, в каталогах ROCm и в системе.
+/// Найдём — загрузим сами: `dlopen` учитывает уже загруженные библиотеки.
+fn find_dep(dep: &str, lib_path: &str) -> Option<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(parent) = std::path::Path::new(lib_path).parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    for d in ROCM_LIB_DIRS {
+        dirs.push(std::path::Path::new("/opt/rocm").join(d));
+    }
+    for d in ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib64", "/lib"] {
+        dirs.push(std::path::PathBuf::from(d));
+    }
+    dirs.into_iter().map(|d| d.join(dep)).find(|p| p.exists())
+}
+
+/// Загрузить зависимость глобально, чтобы следующая попытка открыть
+/// `libamdhip64.so` нашла её уже загруженной. Хэндл намеренно не закрываем.
+fn open_global(path: &std::path::Path) -> bool {
+    let Ok(c) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return false;
+    };
+    !unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) }.is_null()
+}
+
 /// «Ценность» ошибки для выбора лучшего сообщения: чем больше, тем полезнее.
 fn e_rank(e: &Error) -> u8 {
     match e {
@@ -305,9 +369,37 @@ impl Hip {
             }
         }
 
-        let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+        let mut handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+        let mut reason = String::new();
+        // Не хватает зависимости (типичный случай — ROCm с хоста, которой нужен
+        // libfmt из хост-дистрибутива, а в образе его нет)? Ищем файл сами и
+        // подгружаем глобально; до четырёх шагов — зависимости бывают цепочкой.
+        for _ in 0..4 {
+            if !handle.is_null() {
+                break;
+            }
+            reason = unsafe { dl_error() }.unwrap_or_else(|| "dlopen вернул NULL".to_string());
+            let Some(dep) = missing_dep(&reason) else { break };
+            match find_dep(&dep, path) {
+                Some(found) => {
+                    open_global(&found);
+                    handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+                }
+                None => {
+                    reason = format!(
+                        "нет зависимости {dep} — {reason}; искали рядом с библиотекой, \
+                         в /opt/rocm/{{lib,lib64,lib/llvm/lib,…}} и в /usr/lib*"
+                    );
+                    break;
+                }
+            }
+        }
         if handle.is_null() {
-            let reason = unsafe { dl_error() }.unwrap_or_else(|| "dlopen вернул NULL".to_string());
+            let reason = if reason.is_empty() {
+                unsafe { dl_error() }.unwrap_or_else(|| "dlopen вернул NULL".to_string())
+            } else {
+                reason
+            };
             // имя без «/» ищем через загрузчик: «нет файла» — только если
             // dlerror называет именно его, а не отсутствующую зависимость
             let self_missing = !path.contains('/') && is_missing_self(&reason, path);
@@ -871,6 +963,52 @@ mod diag_tests {
         };
         let msg = e.to_string();
         assert!(msg.contains("LD_LIBRARY_PATH"), "{msg}");
+    }
+
+    #[test]
+    fn missing_dep_is_parsed_from_dlerror() {
+        // ровно этот текст пришёл с железа: ROCm с хоста требует libfmt
+        assert_eq!(
+            missing_dep("libfmt.so.12: cannot open shared object file: No such file or directory"),
+            Some("libfmt.so.12".to_string())
+        );
+        // «нет самого файла» разбирается так же, но вызывающий отбрасывает имя,
+        // которое совпадает с запрошенной библиотекой (см. `ends_with` в load_lib)
+        assert_eq!(
+            missing_dep("libamdhip64.so: cannot open shared object file: No such file"),
+            Some("libamdhip64.so".to_string())
+        );
+        // про glibc — не зависимость
+        assert_eq!(missing_dep("libc.so.6: version `GLIBC_2.38' not found"), None);
+        // путь вместо имени — это не «нет зависимости»
+        assert_eq!(missing_dep("/opt/rocm/lib/libfoo.so.1: cannot open shared object file"), None);
+    }
+
+    #[test]
+    fn dependency_next_to_library_is_found() {
+        let dir = fulcrum_testkit::temp_path("hip-dep");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dep = dir.join("libfmt.so.12");
+        std::fs::write(&dep, b"not a real lib").unwrap();
+        let lib = dir.join("libamdhip64.so.7");
+
+        let found = find_dep("libfmt.so.12", lib.to_str().unwrap()).expect("рядом лежит");
+        assert_eq!(found, dep);
+        assert!(find_dep("libnope.so.99", lib.to_str().unwrap()).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn absent_dependency_points_to_image_with_rocm() {
+        let e = Error::OpenFailed {
+            lib: "/opt/rocm/lib/libamdhip64.so.7".into(),
+            reason: "нет зависимости libfmt.so.12 — libfmt.so.12: cannot open shared object file"
+                .into(),
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("libfmt.so.12"), "{msg}");
+        assert!(msg.contains("хост-дистрибутива"), "{msg}");
+        assert!(msg.contains("gfx906"), "ожидали рецепт: {msg}");
     }
 
     #[test]
