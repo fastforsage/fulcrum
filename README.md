@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-108%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-109%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -31,6 +31,7 @@
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | как устроен движок: крейты, путь токена, KV-cache, деквант на лету, точки расширения под GPU ([схема](docs/architecture.png)) |
 | [docs/PLAN.md](docs/PLAN.md) | этапы E0–E5, роли (R1–R6), оценки, матрица ответственности, риски ([схема](docs/plan.png)) |
+| [docs/DEMO.md](docs/DEMO.md) | как поднять демо одной командой (Docker или локально) и что смотреть |
 | [docs/TESTING.md](docs/TESTING.md) | пирамида тестов, карта «какой тест что ловит», работа с численными эталонами |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | ветки, коммиты, стиль, обязательные тесты, PR и ревью, релизы |
 | [SECURITY.md](SECURITY.md) | модель угроз, как сообщить об уязвимости, сроки, hardening |
@@ -57,7 +58,17 @@
 
 ## Быстрый старт
 
-Всё одной командой из корня репозитория:
+**Посмотреть демо сразу** (модель скачивать не нужно — соберётся на месте):
+
+```bash
+./scripts/demo.sh          # Docker, а если его нет — локально; монитор на :8090
+./scripts/demo.sh --stop   # остановить
+```
+
+Подробности, что видно на экране и как гонять `generate` в контейнере —
+[docs/DEMO.md](docs/DEMO.md).
+
+Дальше — сборка и установка одной командой из корня репозитория:
 
 ```bash
 ./install.sh            # поставит Rust (если нет) → соберёт → прогонит тесты
@@ -200,6 +211,7 @@ docker run -d --name fulcrum -p 8090:8090 \
 # или через compose (read_only rootfs, tmpfs /tmp, healthcheck)
 docker compose up -d
 docker compose up -d --build     # собрать локально
+FULCRUM_PORT=9000 docker compose up -d   # другой внешний порт
 
 # сборка вручную
 docker build -t fastforsage/fulcrum:dev .
@@ -228,7 +240,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**108 проверок** (107 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
+**109 проверок** (108 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 4 секунды, внешних зависимостей нет.
 
 ```bash
@@ -267,6 +279,7 @@ llama.cpp на реальной модели — [docs/TESTING.md §6](docs/TEST
 ├── Cargo.toml                 # workspace (MSRV 1.73, без внешних крейтов)
 ├── Cargo.lock                 # зафиксированные версии (deps нет, но lock в git)
 ├── rust-toolchain.toml        # единый тулчейн для локальной сборки и CI
+├── scripts/demo.sh            # демо: модель → контейнер/процесс → health → подсказки
 ├── CONTRIBUTING.md            # правила участия, стиль, тесты, релизы
 ├── SECURITY.md                # модель угроз и раскрытие уязвимостей
 ├── CHANGELOG.md               # история версий

@@ -322,10 +322,18 @@ impl Synth {
 
     /// GGUF-файл со всеми тензорами llama-архитектуры и SPM-словарём `t0…tN`.
     pub fn gguf(&self) -> GgufBuilder {
+        let toks: Vec<String> = (0..self.n_vocab).map(|i| format!("t{i}")).collect();
+        self.gguf_with_tokens(toks)
+    }
+
+    /// То же, но с собственным словарём (`tokens.len()` должен совпадать с `n_vocab`).
+    ///
+    /// Нужно для демо-модели: веса синтетические, а токены — настоящие слова,
+    /// поэтому вывод выглядит как текст, а не как `t12t40t7`.
+    pub fn gguf_with_tokens(&self, toks: Vec<String>) -> GgufBuilder {
         let (d, ff, vocab) = (self.d_model as usize, self.d_ff as usize, self.n_vocab as usize);
         let dh = d / self.n_heads as usize;
-
-        let toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        assert_eq!(toks.len(), vocab, "testkit: словарь не совпадает с n_vocab");
         let mut b = GgufBuilder::new()
             .llama_config(d as u64, self.n_layers, self.n_heads, self.n_kv, ff as u64, self.n_vocab, self.ctx)
             .meta("tokenizer.ggml.model", MetaVal::Str("llama".into()))

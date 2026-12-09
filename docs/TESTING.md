@@ -4,7 +4,7 @@
 **как** поддерживать тесты в рабочем состоянии. Он же — инструкция для того,
 кто впервые ломает тест и не понимает, «эталон врёт или код».
 
-Сводка на текущий момент: **107 тестов + 1 doctest = 108 проверок**,
+Сводка на текущий момент: **108 тестов + 1 doctest = 109 проверок**,
 `cargo test --workspace` ≈ 4 секунды,
 внешних зависимостей нет (тестовый каркас `fulcrum-testkit` — тоже только std).
 
@@ -14,7 +14,7 @@
 
 ```
         ┌───────────────────────────────┐
-        │ сквозные (CLI, HTTP, Docker)  │  17 тестов, секунды
+        │ сквозные (CLI, HTTP, Docker)  │  18 тестов, секунды
         ├───────────────────────────────┤
         │ регрессионные («золотые»)     │  11 тестов, детерминированные
         ├───────────────────────────────┤
@@ -55,7 +55,7 @@
 | `crates/fulcrum-server/src/lib.rs` | 4 | JSON-схема метрик, «страница лёгкая» |
 | `crates/fulcrum-server/tests/http_edges.rs` | 6 | query-строка, 404, POST, пустой запрос, Content-Length = тело |
 | `crates/fulcrum-cli/src/main.rs` | 6 | разбор `--n/--temp/--seed/--ctx/--greedy`, `trunc` по символам |
-| `crates/fulcrum-cli/tests/cli.rs` | 11 | `--help`, exit 2 на неизвестной команде, `inspect/tokenize/logits/tensor/generate`, воспроизводимость с `--seed` |
+| `crates/fulcrum-cli/tests/cli.rs` | 12 | `--help`, exit 2 на неизвестной команде, `inspect/tokenize/logits/tensor/generate`, воспроизводимость с `--seed`, отсутствие паники на закрытом пайпе |
 | `crates/fulcrum-cli/tests/golden_forward.rs` | 4 | **«золотые» выводы** CLI на синтетической модели |
 | `crates/fulcrum-testkit/src/lib.rs` | 0 + doctest | каркас; пример в документации `GgufBuilder` — единственный doctest проекта |
 
@@ -192,7 +192,7 @@ llama-cli -m model.gguf -st -no-warmup --ids 1,9038,2501 -n 0 ...
 | многопоточность / SIMD | кода ещё нет | эталонные тесты те же, допуск CPU↔CPU ≤1e-3 |
 | GPU-ядра gfx906 | нет карты в CI | оффлайн-стенд, эталон логитов F32-модели |
 | BPE-токенизатор | не реализован | тест на словаре GPT-2 рядом с реализацией |
-| Docker-образ | проверяется отдельным workflow (`docker.yml`) | smoke: `/health` в контейнере |
+| Docker-образ | smoke в `docker.yml` на каждый PR: запуск контейнера, `/health`, `/api/stats`, страница, `inspect` на отсутствующем файле | демо-проверка «пользователь видит» — [DEMO.md](DEMO.md) |
 
 ---
 

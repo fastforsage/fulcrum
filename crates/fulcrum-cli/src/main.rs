@@ -11,6 +11,34 @@ use fulcrum_gguf::GgufFile;
 use fulcrum_runtime::llama::LlamaModel;
 use fulcrum_tokenizer::Tokenizer;
 
+/// Печать в stdout, которая не паникует на закрытом пайпе.
+///
+/// `fulcrum inspect model.gguf | head` — нормальный сценарий, а `println!`
+/// в Rust паникует при `EPIPE` («failed printing to stdout: Broken pipe»).
+/// Здесь ошибка записи трактуется как конец вывода: молча выходим с кодом 0,
+/// как это делает любой unix-фильтр.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        let mut so = std::io::stdout().lock();
+        if std::io::Write::write_fmt(&mut so, format_args!($($arg)*))
+            .and_then(|_| std::io::Write::write_all(&mut so, b"\n"))
+            .is_err()
+        {
+            std::process::exit(0);
+        }
+    }};
+}
+
+/// То же, но без перевода строки — для потокового вывода генерации.
+macro_rules! outn {
+    ($($arg:tt)*) => {{
+        let mut so = std::io::stdout().lock();
+        if std::io::Write::write_fmt(&mut so, format_args!($($arg)*)).is_err() {
+            std::process::exit(0);
+        }
+    }};
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut it = args.into_iter();
@@ -35,13 +63,13 @@ fn main() {
 }
 
 fn usage() {
-    println!("fulcrum — GGUF/токенизатор/llama-рантайм/монитор");
-    println!("usage: fulcrum inspect <file.gguf>");
-    println!("       fulcrum tokenize <file.gguf> <text>");
-    println!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
-    println!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
-    println!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
-    println!("       fulcrum serve [bind]        (default 0.0.0.0:8090)");
+    out!("fulcrum — GGUF/токенизатор/llama-рантайм/монитор");
+    out!("usage: fulcrum inspect <file.gguf>");
+    out!("       fulcrum tokenize <file.gguf> <text>");
+    out!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
+    out!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
+    out!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
+    out!("       fulcrum serve [bind]        (default 0.0.0.0:8090)");
 }
 
 fn usage_short() {
@@ -69,29 +97,29 @@ fn inspect(path: &str) {
         }
     };
 
-    println!("file:         {path}");
-    println!("gguf version: {}", g.version);
-    println!("alignment:    {}", g.alignment);
-    println!("data offset:  {}", g.data_offset);
-    println!("tensors:      {}", g.tensors.len());
-    println!("metadata:     {}", g.metadata.len());
+    out!("file:         {path}");
+    out!("gguf version: {}", g.version);
+    out!("alignment:    {}", g.alignment);
+    out!("data offset:  {}", g.data_offset);
+    out!("tensors:      {}", g.tensors.len());
+    out!("metadata:     {}", g.metadata.len());
 
-    println!("\n== metadata ==");
+    out!("\n== metadata ==");
     let mut keys: Vec<&String> = g.metadata.keys().collect();
     keys.sort();
     for k in keys {
         let v = &g.metadata[k];
-        println!("  {k} = {}", v.display());
+        out!("  {k} = {}", v.display());
     }
 
-    println!("\n== tensors ==");
-    println!("  {:<40} {:<18} {:<6} {}", "name", "shape", "dtype", "bytes");
+    out!("\n== tensors ==");
+    out!("  {:<40} {:<18} {:<6} {}", "name", "shape", "dtype", "bytes");
     for t in &g.tensors {
         let shape: Vec<String> = t.dims.iter().map(|d| d.to_string()).collect();
         let shape = format!("[{}]", shape.join(", "));
         let dt = t.dtype_enum().map(|d| d.name().to_string()).unwrap_or_else(|| format!("?({})", t.dtype));
         let nbytes = t.nbytes().map(|n| n.to_string()).unwrap_or_else(|| "quant".to_string());
-        println!("  {:<40} {:<18} {:<6} {}", trunc(&t.name, 40), trunc(&shape, 18), dt, nbytes);
+        out!("  {:<40} {:<18} {:<6} {}", trunc(&t.name, 40), trunc(&shape, 18), dt, nbytes);
     }
 }
 
@@ -189,7 +217,7 @@ fn generate(path: &str, first: Option<String>, tail: Vec<String>) {
     );
     eprintln!("промпт: {:?} → {} токенов", prompt, ids.len());
 
-    print!("{prompt}");
+    outn!("{prompt}");
     std::io::stdout().flush().ok();
 
     if o.show_ids {
@@ -207,7 +235,7 @@ fn generate(path: &str, first: Option<String>, tail: Vec<String>) {
     }
 
     let generated = generate_loop(&mut model, &tok, &mut ids, &o);
-    println!();
+    out!("");
     eprintln!("сгенерировано: {} токенов", generated);
 }
 
@@ -237,7 +265,7 @@ fn generate_loop(
         if o.show_ids {
             eprintln!("  id={next} token={:?}", tok.token_str(next).unwrap_or("?"));
         }
-        print!("{}", tok.decode(&[next]));
+        outn!("{}", tok.decode(&[next]));
         std::io::stdout().flush().ok();
         produced += 1;
         ids.push(next);
@@ -249,6 +277,9 @@ fn generate_loop(
         logits = model.forward(next, pos);
         pos += 1;
     }
+
+    // перевод строки: иначе служебная сводка (stderr) прилипает к тексту (stdout)
+    out!("");
 
     let dt = start.elapsed().as_secs_f32();
     if dt > 0.0 && produced > 0 {
@@ -285,15 +316,15 @@ fn tensor(path: &str, name: &str, row: Option<String>) {
         eprintln!("dequant: {e}");
         std::process::exit(1);
     }
-    println!("name {} dtype {} dims {:?} rows {}", t.name, dtype.name(), t.dims, n_out);
-    println!(
+    out!("name {} dtype {} dims {:?} rows {}", t.name, dtype.name(), t.dims, n_out);
+    out!(
         "first8: {}",
         vals.iter().take(8).map(|v| format!("{v:.7}")).collect::<Vec<_>>().join(" ")
     );
     let n = vals.len() as f64;
     let mean = vals.iter().map(|v| *v as f64).sum::<f64>() / n;
     let var = vals.iter().map(|v| (*v as f64 - mean).powi(2)).sum::<f64>() / n;
-    println!("mean {mean:.8} std {:.8}", var.sqrt());
+    out!("mean {mean:.8} std {:.8}", var.sqrt());
 }
 
 /// Отладка: логиты после прогона заданных token-id (сверка с эталоном).
@@ -329,8 +360,8 @@ fn logits(path: &str, ids: &str) {
         }
     };
     let lg = model.eval_tokens(&toks);
-    println!("ids: {}", toks.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
-    println!(
+    out!("ids: {}", toks.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    out!(
         "first8: {}",
         lg.iter().take(8).map(|v| format!("{v:.6}")).collect::<Vec<_>>().join(" ")
     );
@@ -341,7 +372,7 @@ fn logits(path: &str, ids: &str) {
         .take(5)
         .map(|(i, v)| format!("[{i}]={v:.6} {:?}", tok.token_str(*i as u32).unwrap_or("?")))
         .collect();
-    println!("top5: {}", items.join("  "));
+    out!("top5: {}", items.join("  "));
 }
 
 fn trunc(s: &str, max: usize) -> String {
@@ -375,17 +406,17 @@ fn tokenize(path: &str, text: &str) {
         }
     };
 
-    println!("vocab:    {} (type spm)", tok.vocab_size());
-    println!("bos/eos:  {:?} / {:?}", tok.bos_id, tok.eos_id);
-    println!("ids:      {}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
-    println!(
+    out!("vocab:    {} (type spm)", tok.vocab_size());
+    out!("bos/eos:  {:?} / {:?}", tok.bos_id, tok.eos_id);
+    out!("ids:      {}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+    out!(
         "tokens:   [{}]",
         ids.iter()
             .map(|&i| format!("{:?}", tok.token_str(i).unwrap_or("?")))
             .collect::<Vec<_>>()
             .join(", ")
     );
-    println!("decode:   {:?}", tok.decode(&ids));
+    out!("decode:   {:?}", tok.decode(&ids));
 }
 
 #[cfg(test)]

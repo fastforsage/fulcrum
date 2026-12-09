@@ -37,6 +37,11 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked --all-targets
 
+      # --all-targets не включает doctest, а пример в документации GgufBuilder
+      # компилируется и выполняется — пусть это тоже проверяется
+      - name: doctest
+        run: cargo test --workspace --locked --doc
+
       - name: cargo build --release
         run: cargo build --release --locked
 

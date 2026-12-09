@@ -9,7 +9,7 @@
 
 ### Добавлено
 
-- **Тесты: 38 → 108** (107 тестов + doctest). Юнит-тесты на непокрытые модули и отдельный слой
+- **Тесты: 38 → 109** (108 тестов + doctest). Юнит-тесты на непокрытые модули и отдельный слой
   регрессионных проверок.
   - `crates/fulcrum-runtime/tests/forward.rs` — 12 тестов прямого прохода:
     разбор конфига, tied-output, детерминизм, KV-cache против полного
@@ -26,6 +26,10 @@
     синтетической модели, обновление через `FULCRUM_BLESS=1`.
   - `crates/fulcrum-server/tests/http_edges.rs` — query-строка, 404, POST,
     пустой запрос, `Content-Length` = тело.
+  - `broken_pipe_is_not_a_panic` — `fulcrum inspect | head` не падает на `EPIPE`.
+- Демо без скачивания весов: `scripts/demo.sh` (Docker или локально),
+  `cargo run --example demo_model` → демо-модель 311 КБ, `docs/DEMO.md`
+  со сценариями и диагностикой; smoke-проверка образа в CI.
 - Крейт `fulcrum-testkit` (dev-only, std): `GgufBuilder`, `Synth::tiny()`,
   детерминированные генераторы, f16-утилиты, временные файлы.
 - Документация: `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`,
@@ -36,6 +40,10 @@
 
 ### Изменено
 
+- CLI-вывод не паникует на закрытом пайпе (`out!`/`outn!` вместо `println!`),
+  после текста генерации печатается перевод строки — сводка не прилипает.
+- `docker-compose.yml`: `FULCRUM_PORT`/`FULCRUM_NAME` для порта и имени
+  контейнера; порт по умолчанию 8090.
 - В `Cargo.toml` объявлен MSRV `rust-version = "1.73"`, крейты наследуют
   `repository` и `rust-version` из workspace.
 - Убраны предупреждения сборки: `#[allow(non_camel_case_types)]` для `DType`
