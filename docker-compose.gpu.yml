@@ -1,0 +1,33 @@
+# GPU-оверлей для docker compose (MI50/gfx906 и любые карты ROCm).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#
+# Почему ROCm монтируется с хоста, а не ставится в образ: `libamdhip64.so`
+# проверяет версию драйвера и ядра (`amdgpu`), и «своя» ROCm из образа чаще
+# всего не совпадает с хостом. Движок грузит её через `dlopen`, поэтому ему
+# достаточно, чтобы библиотека была доступна и её зависимости были в образе
+# (libstdc++, libelf, libnuma, libdrm — они уже есть в цели `runtime`).
+#
+# Перед первым запуском соберите ядро на хосте (нужен ROCm/hipcc):
+#   ./scripts/build-hip.sh          # → target/hip/gemv_f32.hsaco
+# и положите .hsaco рядом с моделью (./models), чтобы он был виден в контейнере.
+services:
+  fulcrum:
+    environment:
+      FULCRUM_BACKEND: ${FULCRUM_BACKEND:-hip}
+      FULCRUM_HIP_LIB: ${FULCRUM_HIP_LIB:-/opt/rocm/lib/libamdhip64.so}
+      FULCRUM_HSACO: ${FULCRUM_HSACO:-/models/gemv_f32.hsaco}
+      FULCRUM_VRAM_MB: ${FULCRUM_VRAM_MB:-4096}
+      HOME: /tmp
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - video
+      - render
+    volumes:
+      - /sys/class/drm:/sys/class/drm:ro
+      - ${ROCm_PATH:-/opt/rocm}:/opt/rocm:ro
+      - ./models:/models:ro
+    # ROCm кладёт кэш ядер в $HOME; при read_only rootfs это ломается на первом
+    # запуске, поэтому HOME=/tmp (он tmpfs в основном compose-файле)

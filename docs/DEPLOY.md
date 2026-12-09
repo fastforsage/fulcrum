@@ -1,0 +1,287 @@
+# Развернуть Fulcrum на реальном железе
+
+Документ — про контейнер: как загрузить готовый образ, как поднять его с моделью,
+как включить GPU (MI50/gfx906 и другие карты ROCm) и что проверить, чтобы не
+принять «контейнер запустился» за «движок работает».
+
+Готовый файл: **`fulcrum-0.1.0-e5-image.tar.gz`** (3.0 МБ, тег `fulcrum:0.1.0-e5`),
+sha256 — в `fulcrum-0.1.0-e5-image.tar.gz.sha256`. Загружается как
+`docker load -i fulcrum-0.1.0-e5-image.tar.gz`.
+
+Быстрые ссылки: [образ и что внутри](#1-образ-и-что-внутри), [быстрый старт](#2-быстрый-старт-60-секунд),
+[GPU](#4-gpu-на-реальном-железе-mi50gfx906), [своя сборка](#5-собрать-образ-самому),
+[приёмка](#6-чек-лист-приёмки-после-развёртывания), [если не работает](#7-если-не-работает).
+
+---
+
+## 1. Образ и что внутри
+
+Есть две цели сборки, и это не «большой/маленький», а **разные возможности**:
+
+| Тег / цель | База | Размер | CPU | Веб-монитор | HTTP-API | **GPU (`--backend hip`)** |
+|---|---|---|---|---|---|---|
+| `fulcrum:<версия>` (`--target runtime`, по умолчанию) | Debian 12, glibc | ≈ 90 МБ (файл из `mkimage.py` — 3 МБ) | ✅ | ✅ | ✅ | ✅ `dlopen` работает |
+| `fulcrum:tiny` (`--target tiny`) | alpine, musl static | ≈ 9 МБ | ✅ | ✅ | ✅ | ❌ нет `dlopen` в статическом бинаре |
+
+Причина в третьей колонке: GPU-путь грузит `libamdhip64.so` **через `dlopen`**, а
+статически слинкованный бинарь (musl/scratch) этого не умеет вообще — библиотека
+не найдётся, как её ни монтируй. Поэтому «самый маленький образ» и «образ с GPU» —
+это два разных образа, и по умолчанию собирается тот, что с GPU.
+
+В `runtime` лежит ровно то, что нужно:
+
+| Путь | Зачем |
+|---|---|
+| `/usr/local/bin/fulcrum` | бинарь (тот же, что `cargo build --release`) |
+| `/lib/x86_64-linux-gnu/libc.so.6`, `libm.so.6`, `libgcc_s.so.1`, `/lib64/ld-linux-x86-64.so.2` | то, на что ссылается бинарь (`ldd`) |
+| `libstdc++.so.6`, `libelf.so.1`, `libnuma.so.1`, `libdrm.so.2` | зависимости `libamdhip64.so`, которую монтируют с хоста |
+| `/etc/passwd`, `/etc/group` | пользователь `fulcrum` (uid 10001) |
+| `/models` | рабочая директория; сюда монтируют модели (read-only) |
+
+Модель **не входит** в образ: 1B-модель — это сотни мегабайт, 7B — гигабайты.
+
+Файл, собранный `scripts/mkimage.py` (distroless-стиль) содержит ровно этот набор
+и весит **3.0 МБ**; образ из `docker build` (там ещё apt-пакеты Debian) — ≈ 90 МБ.
+Функционально они равны, кроме одного: в файле нет `libdrm.so.2` (её не было на
+сборочной машине), поэтому для ROCm, которой она нужна, смонтируйте её с хоста
+(§7) или соберите образ через `docker build`.
+
+Все настройки задаются переменными окружения (флаги командной строки главнее):
+
+| Переменная | Что делает | По умолчанию |
+|---|---|---|
+| `FULCRUM_MODEL` | путь к `.gguf` внутри контейнера; включает HTTP-API | не задана → только монитор |
+| `FULCRUM_BIND` | адрес сервера | `0.0.0.0:8090` |
+| `FULCRUM_BACKEND` | `cpu` \| `hip` \| `auto` | `cpu` |
+| `FULCRUM_THREADS` | потоков CPU (1…32) | все ядра |
+| `FULCRUM_CTX` | ограничить контекст | из модели |
+| `FULCRUM_HIP_LIB` | путь к `libamdhip64.so` | `/opt/rocm/lib/…`, `libamdhip64.so*` |
+| `FULCRUM_HSACO` | путь к собранному ядру `gemv` | — |
+| `FULCRUM_VRAM_MB` | бюджет VRAM под кэш весов | 4096 |
+| `FULCRUM_HEALTH_URL` | что проверяет `HEALTHCHECK` | `http://127.0.0.1:8090/health` |
+
+---
+
+## 2. Быстрый старт (60 секунд)
+
+```bash
+# 1. загрузить образ из файла (или docker pull fastforsage/fulcrum:latest)
+docker load -i fulcrum-0.1.0-e5-image.tar.gz
+
+# 2. положить модель рядом
+mkdir -p models && cp /путь/к/tinyllama-1.1b.Q4_K_M.gguf models/
+
+# 3. только монитор — без модели
+docker run --rm -p 8090:8090 \
+  -v /sys/class/drm:/sys/class/drm:ro \
+  fulcrum:0.1.0-e5
+# → http://<хост>:8090/  (карточки GPU/CPU, форма генерации скрыта, /v1/* → 503)
+
+# 4. с моделью — монитор + HTTP-API
+docker run --rm -p 8090:8090 \
+  -v /sys/class/drm:/sys/class/drm:ro \
+  -v "$PWD/models:/models:ro" \
+  -e FULCRUM_MODEL=/models/tinyllama-1.1b.Q4_K_M.gguf \
+  -e FULCRUM_THREADS=4 \
+  fulcrum:0.1.0-e5
+```
+
+Проверка (в соседнем терминале):
+
+```bash
+curl -s localhost:8090/health                      # {"ok":true}
+curl -s localhost:8090/v1/models                   # {"object":"list",...}
+curl -s -X POST localhost:8090/v1/completions \
+     -d '{"prompt":"Hello","max_tokens":16,"temperature":0}'
+curl -N -X POST localhost:8090/v1/completions \
+     -d '{"prompt":"Hello","max_tokens":16,"stream":true}'   # SSE, кадр на токен
+```
+
+Остановка — `Ctrl-C` (или `docker stop`): контейнер ничего не пишет на диск, кроме
+stdout.
+
+---
+
+## 3. Что важно знать про ресурсы
+
+- **Модель читается в RAM целиком** (mmap пока нет — это гипотеза H-22 в
+  [ROADMAP.md](ROADMAP.md)). Для 7B Q4_K нужно ≈ 4 ГБ RSS сверх прочего. Если
+  памяти впритык, контейнер убьёт OOM-killer, и это будет выглядеть как «молча
+  упал», а не как ошибка загрузки.
+- **Один запрос за раз.** `Engine` держит модель под мьютексом: параллельные
+  клиенты стоят в очереди. Это честно для одного пользователя и записано
+  гипотезами H-11/H-12 (KV-кэш по префиксу, очередь) в [ROADMAP.md](ROADMAP.md).
+- **Тело запроса ≤ 1 МиБ**, `max_tokens` зажимается в 1…4096, промпт длиннее
+  `ctx` → `400`. Аутентификации нет — наружу только за reverse-proxy
+  ([SECURITY.md](../SECURITY.md)).
+- **Монитор** читает `/sys/class/drm` и `/proc`; без монтирования `/sys/class/drm`
+  карточка GPU покажет «нет данных», всё остальное будет работать.
+
+---
+
+## 4. GPU на реальном железе (MI50/gfx906)
+
+Что нужно на хосте:
+
+1. Драйвер `amdgpu` и работающая ROCm (`rocminfo` видит карту, `hipcc` есть).
+2. Права на `/dev/kfd` и `/dev/dri` (обычно группа `video`/`render`).
+3. Собранное ядро `gemv` под вашу карту — **на хосте**, не в контейнере:
+
+```bash
+./scripts/build-hip.sh                     # → target/hip/gemv_f32.hsaco
+cp target/hip/gemv_f32.hsaco models/
+```
+
+Запуск:
+
+```bash
+docker run --rm -p 8090:8090 \
+  --device=/dev/kfd --device=/dev/dri \
+  --group-add video --group-add render \
+  -v /opt/rocm:/opt/rocm:ro \
+  -v /sys/class/drm:/sys/class/drm:ro \
+  -v "$PWD/models:/models:ro" \
+  -e FULCRUM_MODEL=/models/model-f32.gguf \
+  -e FULCRUM_BACKEND=hip \
+  -e FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so \
+  -e FULCRUM_HSACO=/models/gemv_f32.hsaco \
+  -e FULCRUM_VRAM_MB=8192 \
+  -e HOME=/tmp \
+  fulcrum:0.1.0-e5
+```
+
+Через compose — то же самое одной строкой:
+
+```bash
+FULCRUM_MODEL=/models/model-f32.gguf \
+  docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+```
+
+Почему ROCm монтируется, а не ставится в образ: `libamdhip64.so` проверяет версию
+драйвера и ядра `amdgpu`, и своя копия ROCm в образе чаще всего расходится с
+хостом. Движку достаточно, чтобы библиотека была видна и её зависимости были
+внутри (они там есть, см. §1). `HOME=/tmp` нужен потому, что ROCm пишет кэш ядер
+в домашний каталог, а `read_only` rootfs его не даст.
+
+**Важно про кванты на GPU.** GPU-путь сейчас принимает `F32` и квантованные
+матрицы (Q2_K/Q4_K/Q5_K/IQ2_XXS/F16/BF16) — деквант идёт на CPU, ядро считает
+плотный f32. Модель с неподдержанным форматом отвергается при загрузке с именем
+тензора, а не считается молча в NaN.
+
+**Честно:** в песочнице, где готовился образ, карты нет (нет ни `/dev/kfd`, ни
+ROCm), поэтому GPU-путь проверен только на поддельной `libamdhip64.so`. В образе
+проверено ровно то, что нужно для GPU и что можно проверить без карты: `dlopen`
+работает (см. `devices` в §6). Числа ток/с на вашей карте — это первый замер,
+которого у проекта ещё не было; запишите их в `docs/PLAN.md`/`docs/HIP.md §8`.
+
+---
+
+## 5. Собрать образ самому
+
+Двумя способами — с докером и без.
+
+**С докером (обычный путь, нужен демон и сеть):**
+
+```bash
+./scripts/build-image.sh --tag fulcrum:0.1.0-e5 --save --check
+#   --save    → fulcrum-0.1.0-e5-image.tar.gz + .sha256
+#   --check   → smoke: /health, /api/stats, страница, dlopen-путь, отказ на битом пути
+#   --target tiny → alpine-вариант без GPU
+```
+
+**Без докера** (песочница, CI без Docker-in-Docker, машина без прав):
+
+```bash
+cargo build --release --locked
+./scripts/mkimage.py --tag fulcrum:0.1.0-e5 --out fulcrum-0.1.0-e5-image.tar.gz
+# скрипт печатает sha256 и раскладку слоя; --list показывает содержимое
+```
+
+`mkimage.py` кладёт в слой тот же rootfs, что и `--target runtime` (бинарь +
+библиотеки из `ldd` + зависимости для `dlopen` ROCm), и пакует его по
+спецификации `docker save`. Разница с `docker build`: нет apt-пакетов сверх
+перечисленных, поэтому **если на вашем хосте ROCm требует `libdrm.so.2`, а в
+слое его нет — соберите образ через `docker build`** (там `libdrm2` ставится
+явно) или смонтируйте библиотеку с хоста (§7).
+
+---
+
+## 6. Чек-лист приёмки после развёртывания
+
+Прогоняйте по порядку: каждая строка ловит свой класс поломок.
+
+```bash
+C=fulcrum-$RANDOM
+docker run -d --name $C -p 8090:8090 -v "$PWD/models:/models:ro" \
+  -e FULCRUM_MODEL=/models/tinyllama-1.1b.Q4_K_M.gguf fulcrum:0.1.0-e5
+
+# 1) контейнер живой и healthcheck зелёный (сам себе, без shell)
+docker exec $C /usr/local/bin/fulcrum health          # HTTP/1.1 200 OK, exit 0
+sleep 35 && docker inspect -f '{{.State.Health.Status}}' $C   # healthy
+
+# 2) версия и команды на месте
+docker exec $C fulcrum --help | head -3
+
+# 3) API отвечает и модель видна
+curl -s localhost:8090/v1/models
+curl -s -X POST localhost:8090/v1/completions \
+     -d '{"prompt":"Hello","max_tokens":8,"temperature":0}'
+
+# 4) детерминизм: два одинаковых запроса дают один текст
+A=$(curl -s -X POST localhost:8090/v1/completions -d '{"prompt":"Hello","max_tokens":8,"temperature":0}')
+B=$(curl -s -X POST localhost:8090/v1/completions -d '{"prompt":"Hello","max_tokens":8,"temperature":0}')
+[ "$A" = "$B" ] && echo "детерминизм ok"
+
+# 5) поток: кадр на токен и [DONE]
+curl -N -s -X POST localhost:8090/v1/completions \
+     -d '{"prompt":"Hello","max_tokens":8,"stream":true}' | tail -2
+
+# 6) скорость (ток/с последнего запроса) и потоки
+curl -s localhost:8090/api/stats | tr ',' '\n' | grep -E 'model|tokens_per_sec|threads'
+
+# 7) GPU: видит ли движок библиотеку и карту (в образе — dlopen)
+docker run --rm -v /opt/rocm:/opt/rocm:ro --device=/dev/kfd --device=/dev/dri \
+  -e FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so fulcrum:0.1.0-e5 devices
+
+# 8) качество: PPL на фиксированном тексте (число должно совпасть с записанным)
+printf 'The quick brown fox jumps over the lazy dog.\n' | \
+  docker exec -i $C fulcrum ppl /models/tinyllama-1.1b.Q4_K_M.gguf @/dev/stdin
+```
+
+Ожидаемые числа для контроля (CPU, 2 ядра, TinyLlama 1.1B IQ2_XXS):
+`bench --size 2048` ≈ 4.7 мс / 1.8 Гфлоп/с; генерация ≈ **0.5 ток/с**; эталон
+PPL на `tests/data/ppl-sample.txt` — **568.9945**. На другом железе числа
+скорости будут другими — важно, что PPL совпадает, а `bench` растёт с потоками.
+
+---
+
+## 7. Если не работает
+
+| Симптом | Причина | Что делать |
+|---|---|---|
+| `docker load`: `invalid tar header` / `unrecognized image format` | файл обрезан или это не `docker save`-архив | сверить `sha256sum -c fulcrum-*.sha256`; пересобрать `./scripts/build-image.sh --save` |
+| `libamdhip64.so: cannot open shared object file` | не смонтирован `/opt/rocm` или не задан путь | `-v /opt/rocm:/opt/rocm:ro -e FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so` |
+| `error while loading shared libraries: libdrm.so.2` | в минимальном слое нет `libdrm` (см. §5) | собрать через `docker build` (там `libdrm2`) или `-v /usr/lib/x86_64-linux-gnu/libdrm.so.2:/usr/lib/x86_64-linux-gnu/libdrm.so.2:ro` |
+| `devices` печатает «GPU-путь выключен» даже с ROCm | образ собран как `tiny` (musl static) | взять цель `runtime` — статический бинарь не умеет `dlopen` |
+| `hipErrorNoBinaryForGpu` / «ядро не найдено» | `.hsaco` собран под другую архитектуру | пересобрать `./scripts/build-hip.sh` на этой машине и смонтировать новый файл |
+| контейнер `unhealthy`, но сервер отвечает | `FULCRUM_BIND`/порт не совпадает с `FULCRUM_HEALTH_URL` | задать `-e FULCRUM_HEALTH_URL=http://127.0.0.1:<порт>/health` |
+| `503 модель не загружена` | не задан `FULCRUM_MODEL` (или файл не виден) | `-e FULCRUM_MODEL=/models/x.gguf`, проверить `-v "$PWD/models:/models:ro"` |
+| `Permission denied` на модели | файл недоступен uid 10001 | `chmod 644 models/*.gguf` или `--user $(id -u):$(id -g)` |
+| `Permission denied` на `/dev/kfd` | нет прав на устройство | `--group-add video --group-add render`; проверить `ls -l /dev/kfd` |
+| OOM-killer убивает контейнер | модель не влезает в RAM (mmap пока нет) | взять квант поменьше (`Q4_K` вместо `F16`), увеличить память |
+| `read_only` + ROCm: «cannot create cache» | ROCm пишет в `$HOME` | `-e HOME=/tmp` и `--tmpfs /tmp` |
+| очень медленно (<0.1 ток/с) | не заданы потоки / модель огромная для CPU | `-e FULCRUM_THREADS=$(nproc)`, проверить `bench` |
+
+Если ничего не помогло — приложите к issue вывод `docker logs`, `fulcrum devices`
+и `curl /api/stats`: этого обычно хватает, чтобы понять, на каком слое сломалось.
+
+---
+
+## 8. Что дальше
+
+- Числа с вашей карты (ток/с, Гфлоп/с, VRAM) — в `docs/HIP.md §8`, это первый
+  реальный замер проекта.
+- Фьюзинг стадии 1 (QKV и gate+up одним запуском) — следующий шаг, он бит-в-бит
+  и не требует нового эталона PPL: гипотеза H-30 в [ROADMAP.md](ROADMAP.md).
+- KV-кэш по общему префиксу и очередь запросов — H-11/H-12: именно они
+  превращают «API для одного» в «API для команды».
