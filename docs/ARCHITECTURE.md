@@ -261,7 +261,7 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 
 | Команда / файл | Что делает |
 |---|---|
-| `fulcrum inspect <gguf>` | шапка, метаданные, таблица тензоров |
+| `fulcrum inspect <gguf>` | шапка, раскладка по VRAM/RAM, оценка ток/с; `--json`, `--tensors`, `--metadata` |
 | `fulcrum tokenize <gguf> <text>` | id + куски |
 | `fulcrum generate <gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy] [--ctx N] [--show-ids] [--backend cpu\|hip\|auto] [--hsaco FILE]` | генерация |
 | `fulcrum devices` | что видит HIP: библиотека, устройства, VRAM, версия (без GPU — объяснение) |

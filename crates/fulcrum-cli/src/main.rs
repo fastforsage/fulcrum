@@ -42,6 +42,10 @@ macro_rules! outn {
     }};
 }
 
+// модуль объявлен после макросов `out!`/`outn!`: `macro_rules!` виден только
+// тому, что идёт ниже по тексту
+mod inspect;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut it = args.into_iter();
@@ -50,7 +54,11 @@ fn main() {
     let extra = it.next();
 
     match (cmd.as_deref(), arg, extra) {
-        (Some("inspect"), Some(path), None) => inspect(&path),
+        (Some("inspect"), Some(path), rest) => {
+            let mut tail: Vec<String> = rest.into_iter().collect();
+            tail.extend(it);
+            inspect::run(&path, tail)
+        }
         (Some("tokenize"), Some(path), Some(text)) => tokenize(&path, &text),
         (Some("generate"), Some(path), rest) => {
             let mut tail: Vec<String> = rest.into_iter().collect();
@@ -92,7 +100,9 @@ fn main() {
 
 fn usage() {
     out!("fulcrum — GGUF/токенизатор/llama-рантайм/монитор/API");
-    out!("usage: fulcrum inspect <file.gguf>");
+    out!("usage: fulcrum inspect <file.gguf> [--vram-mb N] [--ram-mb N] [--ctx N] [--kv f32|q8_0]");
+    out!("                       [--json] [--tensors] [--metadata]");
+    out!("                            (раскладка по VRAM/RAM и оценка ток/с без загрузки весов)");
     out!("       fulcrum tokenize <file.gguf> <text>");
     out!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
     out!("                        [--backend cpu|hip|auto] [--hsaco gemv.hsaco]");
@@ -113,7 +123,7 @@ fn usage() {
 }
 
 fn usage_short() {
-    eprintln!("usage: fulcrum inspect <file.gguf>");
+    eprintln!("usage: fulcrum inspect <file.gguf> [--vram-mb N] [--ram-mb N] [--ctx N] [--json]");
     eprintln!("       fulcrum tokenize <file.gguf> <text>");
     eprintln!("       fulcrum generate <file.gguf> [prompt] [--n N] [--temp T] [--seed S] [--greedy]");
     eprintln!("                           [--backend cpu|hip|auto] [--hsaco FILE] [--threads N]");
@@ -248,188 +258,6 @@ fn serve(args: Vec<String>) {
     if let Err(e) = fulcrum_server::serve(&bind, engine) {
         eprintln!("serve {bind}: {e}");
         std::process::exit(1);
-    }
-}
-
-fn inspect(path: &str) {
-    let g = match GgufFile::open(path) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("ошибка: {path}: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    out!("file:         {path}");
-    out!("gguf version: {}", g.version);
-    out!("alignment:    {}", g.alignment);
-    out!("data offset:  {}", g.data_offset);
-    out!("tensors:      {}", g.tensors.len());
-    out!("metadata:     {}", g.metadata.len());
-
-    out!("\n== metadata ==");
-    let mut keys: Vec<&String> = g.metadata.keys().collect();
-    keys.sort();
-    for k in keys {
-        let v = &g.metadata[k];
-        out!("  {k} = {}", v.display());
-    }
-
-    engine_summary(&g);
-
-    out!("\n== tensors ==");
-    out!("  {:<40} {:<18} {:<6} {}", "name", "shape", "dtype", "bytes");
-    for t in &g.tensors {
-        let shape: Vec<String> = t.dims.iter().map(|d| d.to_string()).collect();
-        let shape = format!("[{}]", shape.join(", "));
-        let dt = t.dtype_enum().map(|d| d.name().to_string()).unwrap_or_else(|| format!("?({})", t.dtype));
-        let nbytes = t.nbytes().map(|n| n.to_string()).unwrap_or_else(|| "quant".to_string());
-        out!("  {:<40} {:<18} {:<6} {}", trunc(&t.name, 40), trunc(&shape, 18), dt, nbytes);
-    }
-}
-
-/// Что движок умеет с этой моделью: архитектура, MoE-параметры, форматы.
-///
-/// Раньше `generate` на незнакомой архитектуре просто отказывал, и приходилось
-/// гадать, что в файле лежит. Здесь ответ до запуска: поддерживается или нет,
-/// сколько экспертов, какие форматы весов и сколько всё это займёт.
-fn engine_summary(g: &GgufFile) {
-    let arch = g.str_meta("general.architecture").unwrap_or("?");
-    let known = matches!(arch, "llama" | "qwen3" | "qwen3moe");
-    out!("\n== движок ==");
-    if known {
-        out!("архитектура:  {arch} — поддерживается");
-    } else {
-        out!("архитектура:  {arch} — НЕ поддерживается (умеем: llama, qwen3, qwen3moe)");
-    }
-
-    let num = |k: &str| -> Option<u64> {
-        match g.metadata.get(&format!("{arch}.{k}")) {
-            Some(fulcrum_gguf::Value::U32(v)) => Some(*v as u64),
-            Some(fulcrum_gguf::Value::U64(v)) => Some(*v),
-            Some(fulcrum_gguf::Value::I32(v)) if *v > 0 => Some(*v as u64),
-            _ => None,
-        }
-    };
-    let flt = |k: &str| -> Option<f32> {
-        match g.metadata.get(&format!("{arch}.{k}")) {
-            Some(fulcrum_gguf::Value::F32(v)) => Some(*v),
-            Some(fulcrum_gguf::Value::F64(v)) => Some(*v as f32),
-            _ => None,
-        }
-    };
-
-    let line = |label: &str, val: String| out!("{:<15}{val}", format!("{label}:"));
-    if let (Some(n), Some(used)) = (num("expert_count"), num("expert_used_count")) {
-        let ff = num("expert_feed_forward_length").unwrap_or(0);
-        line(
-            "тип",
-            format!("MoE — экспертов {n}, на токен {used}, ширина эксперта {ff}"),
-        );
-        if let Some(sc) = flt("expert_weights_scale") {
-            line("scale", format!("expert_weights_scale = {sc}"));
-        }
-    } else if known {
-        line("тип", "плотная (FFN на каждом слое)".to_string());
-    }
-    if let Some(h) = num("attention.head_count") {
-        let kv = num("attention.head_count_kv").unwrap_or(h);
-        let hd = g
-            .tensors
-            .iter()
-            .find(|t| t.name == "blk.0.attn_q.weight")
-            .and_then(|t| t.dims.get(1))
-            .map(|d| *d / h)
-            .unwrap_or(0);
-        line("головы", format!("{h} (kv {kv}), head_dim {hd}"));
-    }
-    if let Some(d) = num("embedding_length") {
-        line(
-            "модель",
-            format!(
-                "d_model {d}, слоёв {}, контекст {}",
-                num("block_count").unwrap_or(0),
-                num("context_length").unwrap_or(0)
-            ),
-        );
-    }
-
-    // форматы весов: что CPU-путь умеет деквантовать, а что нет
-    let mut dtypes: Vec<(String, usize)> = Vec::new();
-    let mut unsupported: Vec<String> = Vec::new();
-    let mut bytes: u128 = 0;
-    for t in &g.tensors {
-        bytes += t.nbytes().unwrap_or(0) as u128;
-        let name = t
-            .dtype_enum()
-            .map(|d| d.name().to_string())
-            .unwrap_or_else(|| format!("?({})", t.dtype));
-        match dtypes.iter_mut().find(|(n, _)| *n == name) {
-            Some(e) => e.1 += 1,
-            None => dtypes.push((name.clone(), 1)),
-        }
-        if let Some(dt) = t.dtype_enum() {
-            if !fulcrum_runtime::backend::dequant_supported(dt) && !unsupported.contains(&name) {
-                unsupported.push(name);
-            }
-        }
-    }
-    dtypes.sort_by(|a, b| b.1.cmp(&a.1));
-    let list: Vec<String> = dtypes.iter().map(|(n, c)| format!("{n}×{c}")).collect();
-    line("форматы", list.join(", "));
-    if unsupported.is_empty() {
-        line("квант", "все форматы поддержаны".to_string());
-    } else {
-        line(
-            "квант",
-            format!(
-                "НЕ поддержаны: {} — пересохраните модель в Q4_K_M/Q5_K_M (эти читаются)",
-                unsupported.join(", ")
-            ),
-        );
-    }
-    line("вес", format!("{:.2} ГиБ весов", bytes as f64 / (1u128 << 30) as f64));
-
-    // Размещение: где что будет лежать. GPU-путь пока деквантует веса в f32 —
-    // именно это, а не размер файла, решает «влезет в карту или нет».
-    let f32_bytes: u128 = g.tensors.iter().map(|t| t.numel() as u128 * 4).sum();
-    let gib = |b: u128| b as f64 / (1u128 << 30) as f64;
-    line(
-        "VRAM (f32)",
-        format!(
-            "≈ {:.1} ГиБ, если считать на GPU (веса деквантуются в f32)",
-            gib(f32_bytes)
-        ),
-    );
-    let layers = num("block_count").unwrap_or(0) as u128;
-    let n_kv = num("attention.head_count_kv")
-        .or_else(|| num("attention.head_count"))
-        .unwrap_or(0) as u128;
-    let ctx = num("context_length").unwrap_or(0) as u128;
-    let hd = g
-        .tensors
-        .iter()
-        .find(|t| t.name == "blk.0.attn_q.weight")
-        .and_then(|t| t.dims.get(1))
-        .zip(num("attention.head_count"))
-        .map(|(d, h)| *d / h.max(1))
-        .unwrap_or(0) as u128;
-    let kv = 2 * layers * ctx * n_kv * hd * 4; // K и V, f32
-    line(
-        "KV (f32)",
-        format!("≈ {:.0} МиБ на весь контекст {ctx}", kv as f64 / (1u128 << 20) as f64),
-    );
-    if gib(f32_bytes) > 28.0 {
-        line(
-            "размещение",
-            "в 32 ГБ VRAM не влезет как f32 — считайте `--backend cpu` (вся модель в RAM)"
-                .to_string(),
-        );
-    } else {
-        line(
-            "размещение",
-            "влезает в 32 ГБ VRAM (f32) — можно `--backend hip`".to_string(),
-        );
     }
 }
 
