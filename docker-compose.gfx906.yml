@@ -53,6 +53,8 @@ services:
       FULCRUM_THREADS: ${THREADS:-8}
       FULCRUM_CTX: ${CTX:-4096}
       FULCRUM_VRAM_MB: ${VRAM_MB:-8192}
+      # пусто → ключ не нужен (страница так и напишет: «любое слово»)
+      FULCRUM_API_KEY: ${FULCRUM_API_KEY:-}
       # libamdhip64 и .hsaco уже прописаны в образе (ENV), HOME=/tmp тоже —
       # ROCm пишет кэш ядер в домашний каталог, а rootfs только для чтения
       ROCR_VISIBLE_DEVICES: "0"

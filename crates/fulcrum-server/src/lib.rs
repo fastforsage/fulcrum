@@ -83,107 +83,230 @@ pub fn stats_json_with(s: &SysStats, engine: Option<&Engine>) -> String {
 pub const PAGE: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Fulcrum monitor</title>
+<title>FULCRUM</title>
 <style>
-body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.45 system-ui,sans-serif}
-h1{font-size:15px;font-weight:600;margin:14px 16px 8px;letter-spacing:.4px}
-.g{display:flex;gap:10px;padding:0 16px;flex-wrap:wrap}
-.c{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 14px;min-width:150px}
-.k{color:#8b949e;font-size:11px;text-transform:uppercase;letter-spacing:.6px}
-.v{font-size:26px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
-.u{font-size:11px;color:#8b949e}
-.bar{height:6px;background:#21262d;border-radius:3px;margin-top:8px;overflow:hidden}
-.bar i{display:block;height:100%;background:#3fb950;border-radius:3px;transition:width .4s}
-#w{background:#d29922}#r{background:#f85149}
-.err{color:#f85149;padding:0 16px}
-.p{margin:10px 16px;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 14px}
-textarea{width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;font:13px/1.4 ui-monospace,monospace;padding:8px;resize:vertical}
-button{margin-top:8px;background:#238636;color:#fff;border:0;border-radius:6px;padding:6px 14px;font-size:13px;cursor:pointer}
-button:disabled{background:#30363d;color:#8b949e;cursor:default}
-#out{white-space:pre-wrap;font:13px/1.45 ui-monospace,monospace;margin-top:8px;color:#c9d1d9;min-height:1.4em}
-nav{display:flex;gap:6px;padding:8px 16px 0}
-nav button{margin:0;background:#161b22;border:1px solid #30363d;color:#8b949e;border-radius:6px;padding:5px 12px}
-nav button.on{background:#1f6feb;border-color:#1f6feb;color:#fff}
-label{display:inline-block;color:#8b949e;font-size:12px;margin:8px 12px 0 0}
-input,select{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:4px 6px;font:13px ui-monospace,monospace}
-input[type=number]{width:90px}
-#an-res{margin:10px 16px}
-.row{display:flex;justify-content:space-between;gap:12px;padding:3px 0;border-bottom:1px solid #21262d}
-.row span:first-child{color:#8b949e}
-.advice{margin:8px 0 0;padding-left:18px;color:#c9d1d9}
-.advice li{margin:2px 0}
-.warn,.warn span{color:#d29922}
-.bad,.bad span{color:#f85149}
+:root{--bg:#0a0b0d;--card:#111317;--line:#20242c;--text:#e9ecf1;--mut:#8a93a3;--acc:#5b9dff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{max-width:840px;margin:0 auto;padding:26px 20px 60px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
+.brand{font-size:12.5px;letter-spacing:.18em;color:var(--mut);font-weight:600}
+.brand b{color:var(--text);letter-spacing:.18em}
+.pill{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:var(--mut);border:1px solid var(--line);border-radius:999px;padding:5px 12px;background:var(--card);white-space:nowrap}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--mut)}
+.dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(63,185,80,.16)}
+.dot.bad{background:var(--warn);box-shadow:0 0 0 3px rgba(210,153,34,.16)}
+nav{display:inline-flex;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:3px;margin-bottom:18px}
+nav button{background:none;border:0;color:var(--mut);font:13.5px inherit;padding:6px 14px;border-radius:7px;cursor:pointer}
+nav button.on{background:#1b1f27;color:var(--text)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:14px}
+h2{font-size:14px;font-weight:600;margin:0 0 4px}
+.sub{color:var(--mut);font-size:13px;margin:0 0 14px}
+.kv{display:grid;gap:8px}
+.kv>div{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 12px;background:#0c0e12;border:1px solid var(--line);border-radius:10px}
+.kv span{color:var(--mut);font-size:12.5px;white-space:nowrap}
+code,.mono{font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
+.copy{background:none;border:1px solid var(--line);color:var(--mut);border-radius:8px;padding:4px 9px;font:12px inherit;cursor:pointer;white-space:nowrap}
+.copy:hover{border-color:#2f3743;color:var(--text)}
+.tabs{display:flex;gap:6px;margin:16px 0 8px}
+.tabs button{background:none;border:1px solid transparent;color:var(--mut);font:12.5px inherit;padding:4px 10px;border-radius:7px;cursor:pointer}
+.tabs button.on{background:#0c0e12;border-color:var(--line);color:var(--text)}
+pre{margin:0;background:#0c0e12;border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow-x:auto;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:#cfd6e1}
+.acts{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}
+button.pri{background:var(--acc);color:#04101f;border:0;border-radius:9px;padding:8px 16px;font:13.5px inherit;font-weight:600;cursor:pointer}
+button.pri:disabled{background:#2a3240;color:var(--mut);cursor:default}
+.status{font-size:12.5px;color:var(--mut)}
+.status.ok{color:var(--ok)}
+.status.bad{color:var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px}
+.t{background:#0c0e12;border:1px solid var(--line);border-radius:11px;padding:11px 13px}
+.t .k{color:var(--mut);font-size:11px;letter-spacing:.07em;text-transform:uppercase}
+.t .v{font-size:21px;font-weight:600;margin-top:3px;font-variant-numeric:tabular-nums}
+.t .u{color:var(--mut);font-size:11.5px;margin-top:1px}
+.bar{height:3px;background:#1b1f27;border-radius:2px;margin-top:9px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--ok);border-radius:2px;transition:width .4s}
+.bar.w i{background:var(--warn)}
+.bar.r i{background:var(--bad)}
+textarea{width:100%;background:#0c0e12;color:var(--text);border:1px solid var(--line);border-radius:10px;font:13px/1.5 ui-monospace,monospace;padding:10px 12px;resize:vertical}
+.out{white-space:pre-wrap;font:13px/1.55 ui-monospace,monospace;color:#cfd6e1;margin-top:12px;min-height:1.5em}
+.row{display:flex;justify-content:space-between;gap:14px;padding:5px 0;border-bottom:1px solid #171a20;font-size:13.5px}
+.row:last-child{border-bottom:0}
+.row span:first-child{color:var(--mut)}
+.row.warn,.row.warn span{color:var(--warn)}
+.row.bad,.row.bad span{color:var(--bad)}
+.row.ok span:last-child{color:var(--ok)}
+.advice{margin:6px 0 0;padding-left:18px;color:#cfd6e1;font-size:13.5px}
+.advice li{margin:3px 0}
+.fields{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}
+label{display:flex;flex-direction:column;gap:4px;color:var(--mut);font-size:11.5px;letter-spacing:.05em;text-transform:uppercase}
+input,select{background:#0c0e12;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 9px;font:13px ui-monospace,monospace}
+input[type=number]{width:104px}
+.hint{color:var(--mut);font-size:12.5px;margin-top:10px}
+.err{color:var(--bad);font-size:13px;margin-top:10px}
 </style>
-<h1>FULCRUM · monitor</h1>
-<nav><button id="tab-mon" class="on">монитор</button><button id="tab-an">анализ</button></nav>
+<div class="wrap">
+<header>
+ <div class="brand"><b>FULCRUM</b> · локальный сервер</div>
+ <div class="pill"><i class="dot" id="dot"></i><span id="state">подключение…</span></div>
+</header>
+
+<nav><button id="tab-mon" class="on">подключение</button><button id="tab-an">анализ модели</button></nav>
+
 <div id="view-mon">
-<div class="g" id="cards">loading…</div>
-<div class="err" id="err"></div>
-<div class="p" id="gen" hidden>
- <div class="k">генерация</div>
- <textarea id="prompt" rows="2">Once upon a time</textarea>
- <button id="go">сгенерировать</button>
- <div id="out"></div>
+ <section class="card">
+  <h2>Куда подключаться</h2>
+  <p class="sub">OpenAI-совместимый API. Адрес — тот же, по которому открыта эта страница; снаружи подставьте IP машины.</p>
+  <div class="kv">
+   <div><span>Адрес (base URL)</span><span class="mono" id="c-url">…</span><button class="copy" data-c="url">копировать</button></div>
+   <div><span>Модель</span><span class="mono" id="c-model">—</span><button class="copy" data-c="model">копировать</button></div>
+   <div><span>API-ключ</span><span class="mono" id="c-key">—</span><button class="copy" data-c="key">копировать</button></div>
+  </div>
+  <div class="tabs"><button data-t="curl" class="on">cURL</button><button data-t="py">Python</button><button data-t="js">JavaScript</button></div>
+  <pre id="snippet">…</pre>
+  <div class="acts">
+   <button class="pri" id="test">Проверить подключение</button>
+   <span class="status" id="test-out"></span>
+  </div>
+ </section>
+
+ <section class="card">
+  <h2>Сейчас</h2>
+  <p class="sub" id="upd">обновляется каждые 2 с</p>
+  <div class="grid" id="tiles">loading…</div>
+ </section>
+
+ <section class="card" id="gen" hidden>
+  <h2>Проверка генерации</h2>
+  <p class="sub">Тот же движок, что отвечает по API — удобно убедиться, что всё живо.</p>
+  <textarea id="prompt" rows="2">Once upon a time</textarea>
+  <div class="acts"><button class="pri" id="go">Сгенерировать</button><span class="status" id="go-out"></span></div>
+  <div class="out" id="out"></div>
+ </section>
 </div>
-</div>
+
 <div id="view-an" hidden>
-<div class="p">
- <div class="k">модель из каталога</div>
- <label>файл <select id="an-file"></select></label>
- <button id="an-reload">обновить</button>
- <div style="margin-top:6px">
-  <label>ctx <input type="number" id="an-ctx" placeholder="как в модели" min="0"></label>
-  <label>kv <select id="an-kv"><option value="q8_0">q8_0</option><option value="f32">f32</option></select></label>
-  <label>VRAM МиБ <input type="number" id="an-vram" placeholder="свободно"></label>
-  <label>RAM МиБ <input type="number" id="an-ram" placeholder="свободно"></label>
-  <button id="an-go">проанализировать</button>
- </div>
- <div id="an-err" class="err" style="padding:0"></div>
+ <section class="card">
+  <h2>Раскладка по памяти</h2>
+  <p class="sub">Что будет, если загрузить файл: поместится ли, сколько ждать ток/с. Веса не читаются — только шапка.</p>
+  <div class="fields">
+   <label>файл<select id="an-file"></select></label>
+   <label>ctx<input type="number" id="an-ctx" placeholder="как в модели" min="0"></label>
+   <label>kv<select id="an-kv"><option value="q8_0">q8_0</option><option value="f32">f32</option></select></label>
+   <label>VRAM, МиБ<input type="number" id="an-vram" placeholder="свободно"></label>
+   <label>RAM, МиБ<input type="number" id="an-ram" placeholder="свободно"></label>
+  </div>
+  <div class="acts"><button class="pri" id="an-go">Посчитать</button><button class="copy" id="an-reload">обновить список</button></div>
+  <div class="err" id="an-err"></div>
+ </section>
+ <div id="an-res"></div>
 </div>
-<div id="an-res"></div>
 </div>
 <script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const F=n=>n==null?"—":n;
 const GiB=b=>b==null?"—":(b/2**30).toFixed(1)+" GiB";
-const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-function card(k,v,u,bar,cls){return `<div class="c"><div class="k">${k}</div><div class="v">${v}</div><div class="u">${u||""}</div>${bar!=null?`<div class="bar"><i id="${cls}" style="width:${bar}%"></i></div>`:""}</div>`}
+const row=(k,v)=>`<div class="row"><span>${esc(k)}</span><span>${v}</span></div>`;
+let info={base:(location.origin+"/v1"),model:"",key:"",need:false};
+
+// ---- подключение ----
+async function info_load(){
+ try{
+  const j=await(await fetch("/api/info")).json();
+  info.base=j.api_base||location.origin+"/v1";
+  info.model=j.model||"";
+  info.need=!!j.key_required;
+  info.key=j.key_required?(j.key_hint||"задан"):"не требуется";
+  $("c-url").textContent=info.base;
+  $("c-model").textContent=info.model||"— (сервер без модели)";
+  $("c-key").textContent=info.key;
+  $("dot").className="dot "+(j.loaded?"ok":"bad");
+  $("state").textContent=j.loaded?(j.model+" · загружена"):"модель не загружена";
+  snippet();
+  $("gen").hidden=!(j.loaded&&!j.key_required);
+  if(j.loaded&&j.key_required)$("upd").textContent="генерация из браузера выключена: сервер требует ключ";
+ }catch(e){$("state").textContent="нет связи";$("dot").className="dot bad"}
+}
+let tab="curl";
+function snippet(){
+ const url=info.base+"/completions",m=info.model||"model",
+  k=info.need?"Bearer ВАШ_КЛЮЧ":"Bearer none",kv=info.need?"ВАШ_КЛЮЧ":"none";
+ if(tab==="py")return $("snippet").textContent=
+`from openai import OpenAI
+c = OpenAI(base_url="${info.base}", api_key="${kv}")`+
+`
+r = c.completions.create(model="${m}", prompt="Привет", max_tokens=64)
+print(r.choices[0].text)`;
+ if(tab==="js")return $("snippet").textContent=
+`await fetch("${url}", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Authorization: "${k}" },
+  body: JSON.stringify({ model: "${m}", prompt: "Привет", max_tokens: 64 })
+}).then(r => r.json())`;
+ $("snippet").textContent=
+`curl -s ${url} \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: ${k}" \\
+  -d '{"model":"${m}","prompt":"Привет","max_tokens":64}'`;
+}
+document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
+ document.querySelectorAll(".tabs button").forEach(x=>x.classList.toggle("on",x===b));
+ tab=b.dataset.t;snippet();
+});
+document.querySelectorAll(".copy").forEach(b=>{
+ if(!b.dataset.c)return;
+ b.onclick=async()=>{
+  const map={url:info.base,model:info.model,key:info.need?info.key:"none"};
+  try{await navigator.clipboard.writeText(map[b.dataset.c])}catch(e){}
+  const t=b.textContent;b.textContent="скопировано";setTimeout(()=>b.textContent=t,1200);
+ };
+});
+$("test").onclick=async()=>{
+ const o=$("test-out");o.className="status";o.textContent="проверяю…";
+ try{
+  // проверяет сам сервер: шлёт себе /v1/models с настоящим ключом.
+  // Страница знает ключ только маской, поэтому проверка с неё была бы ложной.
+  const r=await fetch("/api/selftest"),j=await r.json();
+  if(j.ok){o.className="status ok";
+   o.textContent="готово: сервер отвечает, модель "+(j.model||"—")+(j.key_ok?" (ключ принят)":"");return}
+  o.className="status bad";
+  o.textContent=j.status===401?"ключ не принят (401) — сверьте FULCRUM_API_KEY":"ответ "+(j.status||j.error);
+ }catch(e){o.className="status bad";o.textContent="нет ответа: "+e}
+};
+
+// ---- метрики ----
+const tile=(k,v,u,bar)=>`<div class="t"><div class="k">${k}</div><div class="v">${v}</div><div class="u">${u||""}</div>${bar!=null?`<div class="bar ${bar>=90?"r":bar>=70?"w":""}"><i style="width:${bar}%"></i></div>`:""}</div>`;
 async function tick(){
  try{
-  const s=await(await fetch("/api/stats")).json();
-  const g=s.gpu||{};
+  const s=await(await fetch("/api/stats")).json(),g=s.gpu||{};
   let h="";
   if(s.gpu){
-   const b=g.busy;
-   h+=card("GPU load",F(b),b!=null?"%":"no amdgpu sysfs",b,b>=90?"r":b>=70?"w":"");
-   h+=card("GPU temp",F(g.temp_c),"°C");
-   h+=card("GPU power",F(g.power_w),"W");
-   h+=card("VRAM",GiB(g.vram_used),g.vram_total?"/ "+GiB(g.vram_total):"",
-     g.vram_total?100*g.vram_used/g.vram_total:null,"w");
-  if(g.card)h+=card("GPU card",esc(g.card),g.vram_total?GiB(g.vram_total):"какая карта опрашивается",null,"");
-  } else h+=card("GPU","нет данных","sysfs amdgpu не найден");
-  h+=card("CPU load",s.cpu.load1.toFixed(2),"1 min avg");
-  const mp=100*s.cpu.mem_used_kib/s.cpu.mem_total_kib;
-  h+=card("RAM",GiB(s.cpu.mem_used_kib*1024),"/ "+GiB(s.cpu.mem_total_kib*1024),mp,"");
-  if(s.cpu.swap_total_kib)h+=card("swap",GiB(s.cpu.swap_used_kib*1024),
-     "/ "+GiB(s.cpu.swap_total_kib*1024),100*s.cpu.swap_used_kib/s.cpu.swap_total_kib,"w");
+   h+=tile("GPU",F(g.busy)+(g.busy==null?"":"%"),g.card||"",g.busy);
+   h+=tile("темп.",F(g.temp_c),(g.temp_c==null?"нет датчика":"°C"));
+   h+=tile("мощность",F(g.power_w),(g.power_w==null?"нет датчика":"Вт"));
+   h+=tile("VRAM",GiB(g.vram_used),g.vram_total?"из "+GiB(g.vram_total):"",
+     g.vram_total?100*g.vram_used/g.vram_total:null);
+  }else h+=tile("GPU","нет","sysfs amdgpu не найден");
+  h+=tile("CPU",s.cpu.load1.toFixed(2),"среднее за минуту");
+  h+=tile("RAM",GiB(s.cpu.mem_used_kib*1024),"из "+GiB(s.cpu.mem_total_kib*1024),
+    100*s.cpu.mem_used_kib/s.cpu.mem_total_kib);
+  if(s.cpu.swap_total_kib)h+=tile("swap",GiB(s.cpu.swap_used_kib*1024),
+    "из "+GiB(s.cpu.swap_total_kib*1024),100*s.cpu.swap_used_kib/s.cpu.swap_total_kib);
+  if(s.model)h+=tile("ток/с",s.model.tokens_per_sec==null?"—":s.model.tokens_per_sec.toFixed(1),
+    "последний запрос");
   const u=s.uptime_s|0;
-  h+=card("Uptime",`${u/86400|0}d ${u%86400/3600|0}h ${u%3600/60|0}m`,"");
-  if(s.model){
-   h+=card("модель",s.model.id,s.model.backend+" · "+s.model.threads+" поток(ов)");
-   h+=card("ток/с",s.model.tokens_per_sec==null?"—":s.model.tokens_per_sec.toFixed(2),
-     s.model.tokens_per_sec==null?"ещё не генерировали":"последний запрос");
-   document.getElementById("gen").hidden=false;
-  }
-  document.getElementById("cards").innerHTML=h;
-  document.getElementById("err").textContent="";
- }catch(e){document.getElementById("err").textContent="нет связи: "+e}
+  h+=tile("uptime",`${u/86400|0}д ${u%86400/3600|0}ч`,"");
+  $("tiles").innerHTML=h;
+ }catch(e){$("tiles").innerHTML=`<div class="err">нет связи: ${esc(e)}</div>`}
 }
-tick();setInterval(tick,1000);
-const out=document.getElementById("out"),go=document.getElementById("go");
+info_load();tick();
+setInterval(tick,2000);setInterval(info_load,15000);
+
+// ---- генерация ----
+const out=$("out"),go=$("go");
 go.onclick=async()=>{
- go.disabled=true;out.textContent="";
- const q=new URLSearchParams({prompt:document.getElementById("prompt").value,n:"64",stream:"1"});
+ go.disabled=true;out.textContent="";$("go-out").textContent="";
+ const q=new URLSearchParams({prompt:$("prompt").value,n:"64",stream:"1"});
  try{
   const r=await fetch("/api/generate?"+q);
   if(!r.ok){out.textContent=await r.text();return}
@@ -206,84 +329,74 @@ go.onclick=async()=>{
 };
 
 // ---- вкладки ----
-const views={mon:document.getElementById("view-mon"),an:document.getElementById("view-an")};
+const views={mon:$("view-mon"),an:$("view-an")};
 function show(v){
  for(const k in views)views[k].hidden=(k!==v);
- document.getElementById("tab-mon").classList.toggle("on",v==="mon");
- document.getElementById("tab-an").classList.toggle("on",v==="an");
+ $("tab-mon").classList.toggle("on",v==="mon");
+ $("tab-an").classList.toggle("on",v==="an");
  if(v==="an")loadModels();
 }
-document.getElementById("tab-mon").onclick=()=>show("mon");
-document.getElementById("tab-an").onclick=()=>show("an");
+$("tab-mon").onclick=()=>show("mon");
+$("tab-an").onclick=()=>show("an");
 
 // ---- анализ ----
-const anFile=document.getElementById("an-file"),anErr=document.getElementById("an-err"),
-      anRes=document.getElementById("an-res"),anGo=document.getElementById("an-go");
-const row=(k,v)=>`<div class="row"><span>${esc(k)}</span><span>${v}</span></div>`;
+const anFile=$("an-file"),anErr=$("an-err"),anRes=$("an-res"),anGo=$("an-go");
 async function loadModels(){
  anErr.textContent="";
  try{
   const j=await(await fetch("/api/models")).json();
   anFile.innerHTML=(j.models||[]).map(m=>`<option value="${esc(m.name)}">${esc(m.name)} — ${GiB(m.bytes)}</option>`).join("");
-  if(!j.models||!j.models.length){anFile.innerHTML="<option value=\"\">—</option>";anErr.textContent=j.hint||"в каталоге нет .gguf"}
+  if(!j.models||!j.models.length){anFile.innerHTML='<option value="">—</option>';anErr.textContent=j.hint||"в каталоге нет .gguf"}
  }catch(e){anErr.textContent="нет связи: "+e}
 }
-document.getElementById("an-reload").onclick=loadModels;
+$("an-reload").onclick=loadModels;
 anGo.onclick=async()=>{
  const q=new URLSearchParams();
  if(anFile.value)q.set("file",anFile.value);
- const ctx=document.getElementById("an-ctx").value.trim();
- const vram=document.getElementById("an-vram").value.trim();
- const ram=document.getElementById("an-ram").value.trim();
- if(ctx)q.set("ctx",ctx);
- if(vram)q.set("vram_mb",vram);
- if(ram)q.set("ram_mb",ram);
- q.set("kv",document.getElementById("an-kv").value);
+ const ctx=$("an-ctx").value.trim(),vram=$("an-vram").value.trim(),ram=$("an-ram").value.trim();
+ if(ctx)q.set("ctx",ctx);if(vram)q.set("vram_mb",vram);if(ram)q.set("ram_mb",ram);
+ q.set("kv",$("an-kv").value);
  anGo.disabled=true;anErr.textContent="";anRes.textContent="считаю…";
  try{
-  const r=await fetch("/api/plan?"+q);
-  const j=await r.json();
+  const r=await fetch("/api/plan?"+q),j=await r.json();
   if(!r.ok||j.error){anRes.textContent="";anErr.textContent=j.error||("HTTP "+r.status);return}
-  let h="";
-  h+=`<div class="p"><div class="k">модель</div>`+
-     row("файл",esc(j.file))+
-     row("архитектура",esc(j.arch)+(j.supported_arch?"":" <span class=\"bad\">· движок не умеет</span>"))+
-     (j.arch_note?`<div class="row warn"><span>заметка</span><span>${esc(j.arch_note)}</span></div>`:"")+
-     row("поддержано",j.supported_arch?"<span>да</span>":"<span>нет — считать не будем</span>")+
-     (j.layout?`<div class="row ${j.layout.verdict==="reject"?"bad":(j.layout.verdict==="load"?"ok":"warn")}"><span>загрузка</span><span>${
-        j.layout.verdict==="load"?"загрузится":(j.layout.verdict==="load-with-note"?"загрузится с оговоркой":esc(j.layout.reason||"не загрузится"))
-     }</span></div>`:"")+
-     row("слои / эксперты",`${j.layers} / ${j.experts} (активных ${j.experts_used})`)+
-     row("размер файла",GiB(j.file_bytes))+
-     row("плотная часть",GiB(j.dense_bytes))+row("эксперты",GiB(j.experts_total*j.expert_bytes))+
-     row("роутеры",GiB(j.router_bytes))+
-     (j.unsupported&&j.unsupported.length?`<div class="row bad"><span>не поддержано</span><span>${esc(j.unsupported.join(", "))}</span></div>`:"")+
-     `</div>`;
-  h+=`<div class="p"><div class="k">раскладка</div>`+
-     row("режим",`<b>${esc(j.placement)}</b>`)+
-     row("VRAM",`${GiB(j.vram_mb*1048576)} (резерв ${j.reserve_mb} МиБ)`)+
-     row("RAM",GiB(j.ram_mb*1048576))+
-     row("в VRAM постоянно",GiB(j.fixed_vram))+
-     row("экспертов в VRAM",`${j.expert_slots} / ${j.experts_total}`)+
-     row("экспертов в RAM",j.experts_in_ram)+
-     row("нужно RAM",GiB(j.ram_needed))+
-     row("байт на токен",(j.bytes_per_token/1048576).toFixed(1)+" МиБ")+
-     `</div>`;
+  let h=`<div class="card"><h2>Модель</h2>`+
+   row("файл",esc(j.file))+
+   row("архитектура",esc(j.arch)+(j.supported_arch?"":' <span class="bad">· движок не умеет</span>'))+
+   (j.arch_note?`<div class="row warn"><span>заметка</span><span>${esc(j.arch_note)}</span></div>`:"")+
+   (j.layout?`<div class="row ${j.layout.verdict==="reject"?"bad":(j.layout.verdict==="load"?"ok":"warn")}"><span>загрузка</span><span>${
+     j.layout.verdict==="load"?"загрузится":(j.layout.verdict==="load-with-note"?"загрузится с оговоркой":esc(j.layout.reason||"не загрузится"))}</span></div>`:"")+
+   row("слои / эксперты",`${j.layers} / ${j.experts} (активных ${j.experts_used})`)+
+   row("размер файла",GiB(j.file_bytes))+
+   row("плотная часть",GiB(j.dense_bytes))+row("эксперты",GiB(j.experts_total*j.expert_bytes))+
+   (j.unsupported&&j.unsupported.length?`<div class="row bad"><span>не поддержано</span><span>${esc(j.unsupported.join(", "))}</span></div>`:"")+
+   `</div>`;
+  h+=`<div class="card"><h2>Раскладка</h2>`+
+   row("режим",`<b>${esc(j.placement)}</b>`)+
+   row("VRAM",`${GiB(j.vram_mb*1048576)} (резерв ${j.reserve_mb} МиБ)`)+
+   row("RAM",GiB(j.ram_mb*1048576))+
+   row("в VRAM постоянно",GiB(j.fixed_vram))+
+   row("экспертов в VRAM",`${j.expert_slots} / ${j.experts_total}`)+
+   row("нужно RAM",GiB(j.ram_needed))+
+   row("байт на токен",(j.bytes_per_token/1048576).toFixed(1)+" МиБ")+
+   `</div>`;
   const tps=x=>x==null?"—":`${x.toFixed(1)} ток/с`;
-  h+=`<div class="p"><div class="k">скорость (оценка, не замер)</div>`+
-     row("при этой раскладке",`<b>${tps(j.tps_plan)}</b>`)+
-     row("если всё в VRAM",tps(j.tps_all_vram))+
-     row("если промахи считать на CPU",tps(j.tps_cpu_branch))+
-     row("КПД полосы",(j.eff*100).toFixed(0)+"%")+
-     `<div class="k" style="margin-top:10px">что даст больше всего</div><ol class="advice">`+
-     (j.advice||[]).map(a=>`<li>${esc(a)}</li>`).join("")+`</ol>`+
-     `<div class="k" style="margin-top:10px">допущения</div><ul class="advice">`+
-     (j.hardware||[]).map(a=>`<li>${esc(a)}</li>`).join("")+`</ul></div>`;
+  h+=`<div class="card"><h2>Скорость</h2><p class="sub">Оценка по полосе памяти, не замер.</p>`+
+   row("при этой раскладке",`<b>${tps(j.tps_plan)}</b>`)+
+   row("если всё в VRAM",tps(j.tps_all_vram))+
+   row("если промахи считать на CPU",tps(j.tps_cpu_branch))+
+   row("КПД полосы",(j.eff*100).toFixed(0)+"%")+
+   `<h2 style="margin-top:16px">Что даст больше всего</h2><ol class="advice">`+
+   (j.advice||[]).map(a=>`<li>${esc(a)}</li>`).join("")+`</ol>`+
+   `<h2 style="margin-top:16px">Допущения</h2><ul class="advice">`+
+   (j.hardware||[]).map(a=>`<li>${esc(a)}</li>`).join("")+`</ul></div>`;
   anRes.innerHTML=h;
  }catch(e){anRes.textContent="";anErr.textContent="ошибка запроса: "+e}
  finally{anGo.disabled=false}
 };
-</script>"#;
+</script>
+
+"#;
 
 /// Разобранный HTTP-запрос: ровно то, что нужно роутеру.
 struct Request {
@@ -291,6 +404,10 @@ struct Request {
     path: String,
     query: String,
     body: String,
+    /// `Host` из заголовков: по нему строится адрес для подключения клиентов.
+    host: String,
+    /// `Authorization` как есть (или `x-api-key`) — проверяется, если задан ключ.
+    auth: String,
 }
 
 fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
@@ -307,6 +424,8 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
             path: "/".to_string(),
             query: String::new(),
             body: String::new(),
+            host: String::new(),
+            auth: String::new(),
         });
     }
     let mut it = line.split_whitespace();
@@ -318,6 +437,8 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
     };
 
     let mut content_length = 0usize;
+    let mut host = String::new();
+    let mut auth = String::new();
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 {
@@ -328,8 +449,13 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
             break;
         }
         if let Some((name, value)) = t.split_once(':') {
+            let v = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
+                content_length = v.parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("host") {
+                host = v.to_string();
+            } else if name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("x-api-key") {
+                auth = v.to_string();
             }
         }
     }
@@ -341,7 +467,7 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
     } else {
         String::new()
     };
-    Ok(Request { method, path, query, body })
+    Ok(Request { method, path, query, body, host, auth })
 }
 
 /// `a=1&b=%20` → [("a","1"),("b"," ")]
@@ -402,15 +528,164 @@ pub fn handle(stream: &mut TcpStream) -> io::Result<()> {
     handle_with(stream, None)
 }
 
+/// Порт, который слушает `serve` (0 — ещё не слушаем). Нужен самопроверке:
+/// честная проверка «сервер принял бы этот ключ» — это настоящий запрос к себе.
+static LISTEN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// `/api/selftest`: дёргаем собственный `/v1/models` по loopback с настоящим
+/// ключом и возвращаем то, что ответил сервер. Страница показывает ключ только
+/// маской, поэтому «проверить подключение» иначе проверяло бы маску.
+fn selftest(stream: &mut TcpStream, engine: Option<&Engine>, key: Option<&str>) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    let port = LISTEN_PORT.load(Ordering::Relaxed);
+    if port == 0 {
+        return respond(
+            stream,
+            "503 Service Unavailable",
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"self-test доступен только при запуске через `fulcrum serve`\"}",
+        );
+    }
+    let auth = match key {
+        Some(k) => format!("Authorization: Bearer {k}\r\n"),
+        None => String::new(),
+    };
+    let req = format!("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n");
+    let status = std::net::TcpStream::connect(("127.0.0.1", port)).and_then(|mut c| {
+        use std::io::{Read, Write};
+        c.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+        c.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
+        c.write_all(req.as_bytes())?;
+        let mut buf = String::new();
+        c.read_to_string(&mut buf)?;
+        Ok(buf.lines().next().unwrap_or("").to_string())
+    });
+    let body = match status {
+        Ok(line) if line.contains(" 200") => format!(
+            "{{\"ok\":true,\"status\":200,\"model\":{},\"key_ok\":{}}}",
+            match engine {
+                Some(e) => format!("\"{}\"", engine::json_escape(&e.id)),
+                None => "null".to_string(),
+            },
+            key.is_some()
+        ),
+        Ok(line) => format!(
+            "{{\"ok\":false,\"status\":{},\"error\":\"{}\"}}",
+            line.split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0),
+            engine::json_escape(&line)
+        ),
+        Err(e) => format!(
+            "{{\"ok\":false,\"status\":0,\"error\":\"{}\"}}",
+            engine::json_escape(&e.to_string())
+        ),
+    };
+    respond(stream, "200 OK", "application/json; charset=utf-8", &body)
+}
+
+/// Ключ доступа из `FULCRUM_API_KEY` (пустая строка = ключ не нужен).
+pub fn api_key() -> Option<String> {
+    std::env::var("FULCRUM_API_KEY")
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+}
+
+/// Совпал ли ключ из запроса с ожидаемым.
+///
+/// Принимаем три формы, потому что клиенты расходятся: `Authorization: Bearer X`,
+/// `Authorization: X` и `x-api-key: X`.
+fn key_matches(got: &str, want: &str) -> bool {
+    let got = got.trim();
+    let got = got.strip_prefix("Bearer ").unwrap_or(got).trim();
+    got == want
+}
+
+/// Что показать в ответ на неверный ключ (формат OpenAI, чтобы клиент понял).
+fn unauthorized(stream: &mut TcpStream) -> io::Result<()> {
+    respond(
+        stream,
+        "401 Unauthorized",
+        "application/json; charset=utf-8",
+        "{\"error\":{\"message\":\"неверный API-ключ (FULCRUM_API_KEY)\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}",
+    )
+}
+
+/// Адрес, по которому к серверу подключаться: из `Host`, а если его нет — `bind`.
+fn base_url(host: &str, bind: &str) -> String {
+    let h = if host.trim().is_empty() { bind } else { host.trim() };
+    format!("http://{h}")
+}
+
+/// `/api/info`: всё, что нужно, чтобы подключить клиент, — одним JSON.
+fn info_json(req: &Request, engine: Option<&Engine>, key: Option<&str>) -> String {
+    let base = base_url(&req.host, "localhost:8080");
+    format!(
+        "{{\"base_url\":\"{}\",\"api_base\":\"{}/v1\",\"model\":{},\"loaded\":{},\"key_required\":{},\"key_hint\":\"{}\",\"endpoints\":[\"/v1/models\",\"/v1/completions\",\"/api/stats\",\"/health\"]}}",
+        engine::json_escape(&base),
+        engine::json_escape(&base),
+        match engine {
+            Some(e) => format!("\"{}\"", engine::json_escape(&e.id)),
+            None => "null".to_string(),
+        },
+        engine.is_some(),
+        key.is_some(),
+        match key {
+            Some(k) => engine::json_escape(&mask_key(k)),
+            None => "не требуется — можно оставить пустым или вписать любое слово".to_string(),
+        }
+    )
+}
+
+/// Ключ для показа на странице: первые 3 символа и хвост, чтобы узнавалось «мой ли».
+fn mask_key(k: &str) -> String {
+    let n = k.chars().count();
+    if n <= 8 {
+        "•".repeat(n.max(4))
+    } else {
+        let head: String = k.chars().take(3).collect();
+        let tail: String = k.chars().skip(n - 3).collect();
+        format!("{head}…{tail}")
+    }
+}
+
 /// Обработка соединения с моделью (или без неё).
 pub fn handle_with(stream: &mut TcpStream, engine: Option<&Engine>) -> io::Result<()> {
+    let key = api_key();
+    handle_with_key(stream, engine, key.as_deref())
+}
+
+/// То же, но ключ передан явно (так тесты не трогают переменные окружения).
+pub fn handle_with_key(
+    stream: &mut TcpStream,
+    engine: Option<&Engine>,
+    key: Option<&str>,
+) -> io::Result<()> {
     let req = match read_request(stream) {
         Ok(r) => r,
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
         Err(e) => return Err(e),
     };
 
+    // `/v1/*` — то, чем пользуются клиенты; остальное (страница, метрики,
+    // анализ) открыто: это локальный монитор, а не публичный сервис.
+    if let Some(want) = key {
+        let guarded = req.path.starts_with("/v1/") || req.path.starts_with("/api/generate");
+        if guarded && !key_matches(&req.auth, want) {
+            return unauthorized(stream);
+        }
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
+        (_, "/api/info") => respond(
+            stream,
+            "200 OK",
+            "application/json; charset=utf-8",
+            &info_json(&req, engine, key),
+        ),
+        (_, "/api/selftest") => selftest(stream, engine, key),
         (_, "/") | (_, "/index.html") => {
             respond(stream, "200 OK", "text/html; charset=utf-8", PAGE)
         }
@@ -660,6 +935,9 @@ fn generate_simple(stream: &mut TcpStream, engine: &Engine, req: &Request) -> io
 /// Слушать `bind`. `engine = None` — только монитор.
 pub fn serve(bind: &str, engine: Option<Arc<Engine>>) -> io::Result<()> {
     let listener = TcpListener::bind(bind)?;
+    if let Some(port) = listener.local_addr().ok().map(|a| a.port()) {
+        LISTEN_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+    }
     match &engine {
         Some(e) => eprintln!("fulcrum → http://{bind}/  ({}), API: /v1/completions", e.describe()),
         None => eprintln!("fulcrum monitor → http://{bind}/  (без модели: только метрики)"),
@@ -724,13 +1002,91 @@ mod tests {
 
     #[test]
     fn page_is_light() {
-        // одна страница, без внешних ресурсов — быстрая загрузка
-        // (вкладка «анализ» добавляет ~2 КБ: инлайн-JS, но всё ещё без CDN)
-        assert!(PAGE.len() < 16 * 1024, "страница тяжелее16КБ: {}", PAGE.len());
+        // одна страница, без внешних ресурсов — быстрая загрузка.
+        // Блок «куда подключаться» со сниппетами cURL/Python/JS добавил ~8 КБ,
+        // но CDN, шрифтов и картинок по-прежнему нет: только свои HTML/CSS/JS.
+        assert!(PAGE.len() < 24 * 1024, "страница тяжелее 24 КБ: {}", PAGE.len());
         assert!(PAGE.contains("/api/stats"));
         assert!(PAGE.contains("/api/models") && PAGE.contains("/api/plan"));
+        // главный вопрос новичка — «куда и с каким ключом»: ответ на странице
+        assert!(PAGE.contains("/api/info"), "нет адреса для подключения");
+        assert!(PAGE.contains("base URL") && PAGE.contains("API-ключ"));
         assert!(PAGE.contains("id=\"view-an\""), "нет вкладки анализа");
         assert!(!PAGE.contains("http://") && !PAGE.contains("https://"), "внешние ссылки");
+    }
+
+    #[test]
+    fn api_info_tells_where_to_connect() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut s = s;
+                let _ = handle_with_key(&mut s, None, Some("secret-key-123"));
+            }
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET /api/info HTTP/1.1\r\nHost: 10.0.0.5:8080\r\n\r\n").unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        assert!(buf.starts_with("HTTP/1.1 200"), "{buf}");
+        // адрес берётся из Host — тот, по которому клиент реально пришёл
+        assert!(buf.contains("\"api_base\":\"http://10.0.0.5:8080/v1\""), "{buf}");
+        assert!(buf.contains("\"key_required\":true"), "{buf}");
+        // сам ключ на страницу не отдаём: только маску, чтобы узнать «свой ли»
+        assert!(buf.contains("sec…123"), "{buf}");
+        assert!(!buf.contains("secret-key-123"), "ключ утёк в ответ: {buf}");
+        assert!(buf.contains("\"loaded\":false"), "{buf}");
+    }
+
+    #[test]
+    fn api_key_gates_v1_but_not_the_monitor() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut s = s;
+                let _ = handle_with_key(&mut s, None, Some("k1"));
+            }
+        });
+        let get = |req: &str| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "{req}").unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            buf
+        };
+        // без ключа — 401 в формате OpenAI
+        let no = get("GET /v1/models HTTP/1.1\r\nHost: t\r\n\r\n");
+        assert!(no.starts_with("HTTP/1.1 401"), "{no}");
+        assert!(no.contains("invalid_api_key"), "{no}");
+        // неверный ключ — тоже 401
+        let bad = get("GET /v1/models HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer nope\r\n\r\n");
+        assert!(bad.starts_with("HTTP/1.1 401"), "{bad}");
+        // верный — пускаем (модели нет, поэтому 503 от /v1, но не 401)
+        let ok = get("GET /v1/models HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer k1\r\n\r\n");
+        assert!(!ok.starts_with("HTTP/1.1 401"), "{ok}");
+        // x-api-key тоже принимается
+        let alt = get("GET /v1/models HTTP/1.1\r\nHost: t\r\nx-api-key: k1\r\n\r\n");
+        assert!(!alt.starts_with("HTTP/1.1 401"), "{alt}");
+        // генерация «для страницы» тоже под ключом — иначе ключ обходится
+        let g = get("GET /api/generate?prompt=hi HTTP/1.1\r\nHost: t\r\n\r\n");
+        assert!(g.starts_with("HTTP/1.1 401"), "{g}");
+        // монитор и метрики без ключа остаются доступны
+        assert!(get("GET / HTTP/1.1\r\nHost: t\r\n\r\n").starts_with("HTTP/1.1 200"));
+        assert!(get("GET /api/stats HTTP/1.1\r\nHost: t\r\n\r\n").starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn key_matching_accepts_the_usual_client_shapes() {
+        assert!(key_matches("Bearer abc", "abc"));
+        assert!(key_matches("abc", "abc"));
+        assert!(key_matches("  Bearer abc  ", "abc"));
+        assert!(!key_matches("Bearer abcd", "abc"));
+        assert!(!key_matches("abc", "abc "));
+        // без ключа на сервере маска не врёт: короткий ключ не показываем целиком
+        assert_eq!(mask_key("short"), "•••••");
+        assert_eq!(mask_key("sk-abcdefgh"), "sk-…fgh");
     }
 
     #[test]
