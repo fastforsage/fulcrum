@@ -211,6 +211,45 @@ jobs:
           docker run --rm fulcrum:gfx906-ci devices 2>&1 | grep -q 'libamdhip64'
           echo "gfx906 ok"
 
+  # Сборка на СТАРОМ docker без BuildKit (legacy-билдер). Именно так выглядит
+  # хост пользователя: buildx не установлен, а `docker build` — классический.
+  # Такой прогон ловит BuildKit-only фичи в Dockerfile: `RUN --mount=type=cache`
+  # однажды прошёл все остальные jobs (там есть setup-buildx) и упал у человека
+  # на 7-м шаге с «the --mount option requires BuildKit».
+  legacy:
+    name: образ без BuildKit (старый docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DOCKER_BUILDKIT: "0"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: версия docker
+        run: docker version --format 'клиент {{.Client.Version}}, демон {{.Server.Version}}'
+
+      - name: build runtime legacy-билдером
+        run: |
+          docker build --target runtime -t fulcrum:legacy-ci . 2>&1 | tee /tmp/legacy.log
+          if grep -q 'requires BuildKit' /tmp/legacy.log; then
+            echo "в Dockerfile вернулась BuildKit-only инструкция" >&2
+            exit 1
+          fi
+          docker run --rm fulcrum:legacy-ci --help | head -3
+          echo "runtime legacy ok"
+
+      - name: build gfx906 legacy-билдером
+        run: |
+          docker build --target gfx906 --build-arg ROCM_BASE=debian:12-slim \
+            -t fulcrum:gfx906-legacy-ci . 2>&1 | tee /tmp/legacy906.log
+          if grep -q 'requires BuildKit' /tmp/legacy906.log; then
+            echo "стадия gfx906 снова требует BuildKit" >&2
+            exit 1
+          fi
+          docker image inspect fulcrum:gfx906-legacy-ci --format 'user={{.Config.User}}'
+          docker run --rm fulcrum:gfx906-legacy-ci devices 2>&1 | grep -q 'libamdhip64'
+          echo "gfx906 legacy ok"
+
   # Образ, собранный БЕЗ docker build (scripts/mkimage.py): именно такой файл
   # отдают пользователю, когда на машине нет демона. Здесь он же грузится в
   # докер раннера и проверяется по API — иначе скрипт жил бы без тестов.
