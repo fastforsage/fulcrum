@@ -1,10 +1,15 @@
 [package]
 name = "fulcrum-runtime"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Fulcrum E3: CPU-рантайм — первый forward с KV-cache"
 
 [dependencies]
 fulcrum-kernels = { path = "../fulcrum-kernels" }
 fulcrum-gguf = { path = "../fulcrum-gguf" }
+
+[dev-dependencies]
+fulcrum-testkit = { path = "../fulcrum-testkit" }

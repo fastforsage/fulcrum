@@ -6,6 +6,8 @@
 
 pub mod quant;
 mod iq2xxs_tables;
+#[cfg(test)]
+mod tables_tests;
 
 /// C[m,n] = A[m,k] · B[k,n]. Тайлинг8×8, ikj-обход (кэш по n).
 pub fn matmul_f32(a: &[f32], b: &[f32], m: usize, k: usize, n: usize, c: &mut [f32]) {

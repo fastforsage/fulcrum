@@ -5,13 +5,45 @@ on:
     branches: [main]
   pull_request:
 
+# Один прогон на ветку: новый пуш отменяет предыдущий.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    name: тесты и сборка
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+
+      - name: версия тулчейна
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: кэш cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      # --locked: Cargo.lock в git, сборка не должна тянуть другие версии
+      # --all-targets: юнит-тесты, интеграционные, регрессионные и примеры
       - name: cargo test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked --all-targets
+
       - name: cargo build --release
-        run: cargo build --release
+        run: cargo build --release --locked
+
+      - name: smoke-проверка бинарника
+        run: |
+          ./target/release/fulcrum --help | grep -q "usage: fulcrum inspect"
+          if ./target/release/fulcrum inspect /nonexistent.gguf 2>/dev/null; then
+            echo "inspect на отсутствующем файле должен возвращать код 1" >&2
+            exit 1
+          fi

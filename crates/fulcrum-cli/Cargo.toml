@@ -1,8 +1,10 @@
 [package]
 name = "fulcrum-cli"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Fulcrum CLI: inspect / bench / generate"
 
 [[bin]]
@@ -15,3 +17,6 @@ fulcrum-tokenizer = { path = "../fulcrum-tokenizer" }
 fulcrum-kernels = { path = "../fulcrum-kernels" }
 fulcrum-runtime = { path = "../fulcrum-runtime" }
 fulcrum-server = { path = "../fulcrum-server" }
+
+[dev-dependencies]
+fulcrum-testkit = { path = "../fulcrum-testkit" }

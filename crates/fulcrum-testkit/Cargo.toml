@@ -1,0 +1,11 @@
+[package]
+name = "fulcrum-testkit"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fulcrum: тестовые утилиты (сборка синтетических GGUF, временные файлы). Только для тестов."
+publish = false
+
+[dependencies]

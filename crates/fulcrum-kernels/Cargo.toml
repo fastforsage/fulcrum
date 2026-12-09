@@ -1,9 +1,14 @@
 [package]
 name = "fulcrum-kernels"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Fulcrum E2: CPU-эталон — GEMM/attention/softmax/rms_norm/MoE-гейт (f32)"
 
 [dependencies]
 fulcrum-gguf = { path = "../fulcrum-gguf" }
+
+[dev-dependencies]
+fulcrum-testkit = { path = "../fulcrum-testkit" }

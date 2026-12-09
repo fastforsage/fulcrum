@@ -1,0 +1,368 @@
+//! Тестовые утилиты Fulcrum: сборка синтетических GGUF, временные файлы,
+//! детерминированные «случайные» данные.
+//!
+//! Крейт нужен только тестам (`dev-dependencies`) и в бинарь не попадает.
+//! Внешних зависимостей нет — только `std`.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const GGUF_MAGIC: u32 = 0x4655_4747;
+pub const GGUF_VERSION: u32 = 3;
+
+// ── идентификаторы типов GGUF, которые нам нужны в тестах ────────────────────
+pub const DT_F32: u32 = 0;
+pub const DT_F16: u32 = 1;
+pub const DT_Q2_K: u32 = 10;
+pub const DT_Q4_K: u32 = 12;
+pub const DT_Q5_K: u32 = 13;
+pub const DT_IQ2_XXS: u32 = 16;
+
+/// Значение метаданных, которое умеет писать строитель.
+#[derive(Debug, Clone)]
+pub enum MetaVal {
+    U32(u32),
+    U64(u64),
+    I32(i32),
+    F32(f32),
+    Bool(bool),
+    Str(String),
+    StrArray(Vec<String>),
+    U32Array(Vec<u32>),
+}
+
+impl MetaVal {
+    fn type_id(&self) -> u32 {
+        match self {
+            MetaVal::U32(_) => 4,
+            MetaVal::U64(_) => 10,
+            MetaVal::I32(_) => 5,
+            MetaVal::F32(_) => 6,
+            MetaVal::Bool(_) => 7,
+            MetaVal::Str(_) => 8,
+            MetaVal::StrArray(_) => 9,
+            MetaVal::U32Array(_) => 9,
+        }
+    }
+}
+
+fn put_u32(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(b: &mut Vec<u8>, v: u64) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_str(b: &mut Vec<u8>, s: &str) {
+    put_u64(b, s.len() as u64);
+    b.extend_from_slice(s.as_bytes());
+}
+
+/// Сколько байт занимает один тензор целиком (для f32/f16 и K-квантов).
+pub fn tensor_bytes(dtype: u32, dims: &[u64]) -> usize {
+    let numel: u64 = dims.iter().product();
+    let (block, bits) = match dtype {
+        DT_F32 => (1, 32),
+        DT_F16 => (1, 16),
+        DT_Q2_K => (256, 84 * 8),
+        DT_Q4_K => (256, 144 * 8),
+        DT_Q5_K => (256, 176 * 8),
+        DT_IQ2_XXS => (256, 66 * 8),
+        other => panic!("testkit: неизвестный dtype {other}"),
+    };
+    (numel / block * (bits / 8)) as usize
+}
+
+/// Строитель синтетического GGUF-файла.
+///
+/// Пример:
+/// ```
+/// use fulcrum_testkit::{GgufBuilder, MetaVal};
+/// let bytes = GgufBuilder::new()
+///     .meta("general.architecture", MetaVal::Str("llama".into()))
+///     .tensor_f32("weight", &[2, 2], &[1.0, 2.0, 3.0, 4.0])
+///     .build();
+/// assert_eq!(&bytes[0..4], b"GGUF");
+/// ```
+pub struct GgufBuilder {
+    meta: Vec<(String, MetaVal)>,
+    tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)>,
+    alignment: u64,
+    version: u32,
+}
+
+impl Default for GgufBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GgufBuilder {
+    pub fn new() -> Self {
+        GgufBuilder {
+            meta: Vec::new(),
+            tensors: Vec::new(),
+            alignment: 32,
+            version: GGUF_VERSION,
+        }
+    }
+
+    /// Выравнивание данных тензоров (по умолчанию 32, llama.cpp пишет 32).
+    pub fn alignment(mut self, a: u64) -> Self {
+        self.alignment = a;
+        self
+    }
+
+    /// Версия формата в шапке — для тестов на отказ.
+    pub fn version(mut self, v: u32) -> Self {
+        self.version = v;
+        self
+    }
+
+    pub fn meta(mut self, key: &str, v: MetaVal) -> Self {
+        self.meta.push((key.to_string(), v));
+        self
+    }
+
+    /// Тензор f32: `dims` — как в GGUF (dims[0] — внутренняя размерность).
+    pub fn tensor_f32(mut self, name: &str, dims: &[u64], data: &[f32]) -> Self {
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(bytes.len(), tensor_bytes(DT_F32, dims), "testkit: {name}: размер не сходится");
+        self.tensors.push((name.to_string(), dims.to_vec(), DT_F32, bytes));
+        self
+    }
+
+    /// Тензор из заранее подготовленных байт (квантованные данные и т.п.).
+    pub fn tensor_raw(mut self, name: &str, dims: &[u64], dtype: u32, data: Vec<u8>) -> Self {
+        assert_eq!(data.len(), tensor_bytes(dtype, dims), "testkit: {name}: размер не сходится");
+        self.tensors.push((name.to_string(), dims.to_vec(), dtype, data));
+        self
+    }
+
+    /// Метрики стандартной llama-модели: удобно для тестов рантайма.
+    pub fn llama_config(self, d_model: u64, n_layers: u64, n_heads: u64, n_kv: u64, d_ff: u64, n_vocab: u64, ctx: u64) -> Self {
+        self.meta("general.architecture", MetaVal::Str("llama".into()))
+            .meta("llama.embedding_length", MetaVal::U32(d_model as u32))
+            .meta("llama.block_count", MetaVal::U32(n_layers as u32))
+            .meta("llama.attention.head_count", MetaVal::U32(n_heads as u32))
+            .meta("llama.attention.head_count_kv", MetaVal::U32(n_kv as u32))
+            .meta("llama.feed_forward_length", MetaVal::U32(d_ff as u32))
+            .meta("llama.context_length", MetaVal::U32(ctx as u32))
+            .meta("llama.attention.layer_norm_rms_epsilon", MetaVal::F32(1e-5))
+            .meta("llama.rope.freq_base", MetaVal::F32(10000.0))
+            .meta("llama.rope.dimension_count", MetaVal::U32((d_model / n_heads) as u32))
+            .meta("llama.vocab_size", MetaVal::U32(n_vocab as u32))
+    }
+
+    /// Байты файла целиком.
+    pub fn build(&self) -> Vec<u8> {
+        let align = self.alignment as usize;
+        let mut b = Vec::new();
+        put_u32(&mut b, GGUF_MAGIC);
+        put_u32(&mut b, self.version);
+        put_u64(&mut b, self.tensors.len() as u64);
+        put_u64(&mut b, self.meta.len() as u64);
+
+        for (k, v) in &self.meta {
+            put_str(&mut b, k);
+            put_u32(&mut b, v.type_id());
+            match v {
+                MetaVal::U32(x) => put_u32(&mut b, *x),
+                MetaVal::I32(x) => put_u32(&mut b, *x as u32),
+                MetaVal::U64(x) => put_u64(&mut b, *x),
+                MetaVal::F32(x) => b.extend_from_slice(&x.to_le_bytes()),
+                MetaVal::Bool(x) => b.push(*x as u8),
+                MetaVal::Str(s) => put_str(&mut b, s),
+                MetaVal::StrArray(items) => {
+                    put_u32(&mut b, 8);
+                    put_u64(&mut b, items.len() as u64);
+                    for it in items {
+                        put_str(&mut b, it);
+                    }
+                }
+                MetaVal::U32Array(items) => {
+                    put_u32(&mut b, 4);
+                    put_u64(&mut b, items.len() as u64);
+                    for it in items {
+                        put_u32(&mut b, *it);
+                    }
+                }
+            }
+        }
+
+        // смещения тензоров считаем заранее: таблица идёт до данных
+        let mut offsets = Vec::with_capacity(self.tensors.len());
+        let mut cur = 0usize;
+        for (_, _, _, data) in &self.tensors {
+            offsets.push(cur as u64);
+            cur += data.len();
+            cur = cur.div_ceil(align) * align;
+        }
+
+        for ((name, dims, dtype, _), off) in self.tensors.iter().zip(offsets.iter()) {
+            put_str(&mut b, name);
+            put_u32(&mut b, dims.len() as u32);
+            for d in dims {
+                put_u64(&mut b, *d);
+            }
+            put_u32(&mut b, *dtype);
+            put_u64(&mut b, *off);
+        }
+
+        while b.len() % align != 0 {
+            b.push(0);
+        }
+
+        for (_, _, _, data) in &self.tensors {
+            b.extend_from_slice(data);
+            while b.len() % align != 0 {
+                b.push(0);
+            }
+        }
+        b
+    }
+
+    /// Записать файл во временный каталог и вернуть путь.
+    pub fn write(&self, tag: &str) -> PathBuf {
+        write_tmp(tag, &self.build())
+    }
+}
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Уникальное имя временного файла (тесты бегут параллельно в одном процессе).
+pub fn temp_path(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "fulcrum-test-{}-{tag}-{n}.gguf",
+        std::process::id()
+    ))
+}
+
+/// Записать байты в уникальный временный файл.
+pub fn write_tmp(tag: &str, bytes: &[u8]) -> PathBuf {
+    let path = temp_path(tag);
+    let mut f = std::fs::File::create(&path).expect("testkit: временный файл");
+    f.write_all(bytes).expect("testkit: запись");
+    path
+}
+
+/// Детерминированные «случайные» f32 в диапазоне [-1, 1) (LCG, без крейтов).
+pub fn lcg_f32(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed | 1;
+    (0..n)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 23) as f32) - 1.0
+        })
+        .collect()
+}
+
+/// Детерминированные байты (для квантованных блоков).
+pub fn lcg_bytes(n: usize, seed: u64) -> Vec<u8> {
+    let mut s = seed | 1;
+    (0..n)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 33) & 0xFF) as u8
+        })
+        .collect()
+}
+
+/// f16-биты для значения (упрощённо: только «нормальные» числа, без NaN/Inf).
+pub fn f16_bits(v: f32) -> u16 {
+    let f = v.to_bits();
+    let sign = ((f >> 16) & 0x8000) as u16;
+    let exp = ((f >> 23) & 0xFF) as i32 - 127;
+    let man = (f >> 13) & 0x3FF;
+    if v == 0.0 {
+        return sign;
+    }
+    let e = exp + 15;
+    assert!((1..30).contains(&e), "f16_bits: значение вне диапазона f16: {v}");
+    sign | ((e as u16) << 10) | man as u16
+}
+
+/// Записать f16-значение в начало блока кванта (`d`/`dmin`).
+pub fn put_f16(block: &mut [u8], at: usize, v: f32) {
+    let bits = f16_bits(v).to_le_bytes();
+    block[at] = bits[0];
+    block[at + 1] = bits[1];
+}
+
+/// Параметры синтетической llama-модели для сквозных тестов.
+///
+/// Веса псевдослучайные, но детерминированные (LCG с фиксированными зёрнами),
+/// поэтому результаты прогонов воспроизводимы между машинами и версиями.
+#[derive(Debug, Clone, Copy)]
+pub struct Synth {
+    pub d_model: u64,
+    pub n_layers: u64,
+    pub n_heads: u64,
+    pub n_kv: u64,
+    pub d_ff: u64,
+    pub n_vocab: u64,
+    pub ctx: u64,
+}
+
+impl Synth {
+    /// Маленькая модель: 2 слоя, d=64, 4 головы (GQA 2:1), словарь 64.
+    pub fn tiny() -> Synth {
+        Synth { d_model: 64, n_layers: 2, n_heads: 4, n_kv: 2, d_ff: 128, n_vocab: 64, ctx: 32 }
+    }
+
+    /// GGUF-файл со всеми тензорами llama-архитектуры и SPM-словарём `t0…tN`.
+    pub fn gguf(&self) -> GgufBuilder {
+        let (d, ff, vocab) = (self.d_model as usize, self.d_ff as usize, self.n_vocab as usize);
+        let dh = d / self.n_heads as usize;
+
+        let toks: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        let mut b = GgufBuilder::new()
+            .llama_config(d as u64, self.n_layers, self.n_heads, self.n_kv, ff as u64, self.n_vocab, self.ctx)
+            .meta("tokenizer.ggml.model", MetaVal::Str("llama".into()))
+            .meta("tokenizer.ggml.tokens", MetaVal::StrArray(toks))
+            .meta("tokenizer.ggml.unknown_token_id", MetaVal::U32(0))
+            .meta("tokenizer.ggml.bos_token_id", MetaVal::U32(1))
+            .meta("tokenizer.ggml.eos_token_id", MetaVal::U32(2))
+            .tensor_f32("token_embd.weight", &[d as u64, vocab as u64], &lcg_f32(d * vocab, 11))
+            .tensor_f32("output_norm.weight", &[d as u64], &norms(d));
+
+        for i in 0..self.n_layers {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let s = i;
+            b = b
+                .tensor_f32(&p("attn_norm.weight"), &[d as u64], &norms(d))
+                .tensor_f32(&p("ffn_norm.weight"), &[d as u64], &norms(d))
+                .tensor_f32(&p("attn_q.weight"), &[d as u64, d as u64], &lcg_f32(d * d, 100 + s))
+                .tensor_f32(
+                    &p("attn_k.weight"),
+                    &[d as u64, (self.n_kv as usize * dh) as u64],
+                    &lcg_f32(d * self.n_kv as usize * dh, 200 + s),
+                )
+                .tensor_f32(
+                    &p("attn_v.weight"),
+                    &[d as u64, (self.n_kv as usize * dh) as u64],
+                    &lcg_f32(d * self.n_kv as usize * dh, 300 + s),
+                )
+                .tensor_f32(&p("attn_output.weight"), &[d as u64, d as u64], &lcg_f32(d * d, 400 + s))
+                .tensor_f32(&p("ffn_gate.weight"), &[d as u64, ff as u64], &lcg_f32(d * ff, 500 + s))
+                .tensor_f32(&p("ffn_up.weight"), &[d as u64, ff as u64], &lcg_f32(d * ff, 600 + s))
+                .tensor_f32(&p("ffn_down.weight"), &[ff as u64, d as u64], &lcg_f32(d * ff, 700 + s));
+        }
+        b
+    }
+}
+
+/// Положительные веса норм: 1 + 0.5·[-1, 1).
+fn norms(n: usize) -> Vec<f32> {
+    lcg_f32(n, 7).iter().map(|v| 1.0 + 0.5 * v).collect()
+}

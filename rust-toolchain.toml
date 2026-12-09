@@ -1,0 +1,4 @@
+# Тулчейн проекта: stable + rustfmt (clippy ставится отдельно, см. CONTRIBUTING.md).
+# Файл читает и rustup, и CI: версия одна для всех, поэтому сборка воспроизводима.
+[toolchain]
+channel = "stable"

@@ -1,9 +1,14 @@
 [package]
 name = "fulcrum-tokenizer"
 version.workspace = true
+rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Fulcrum E1: SPM/BPE-токенизатор из GGUF-словаря"
 
 [dependencies]
 fulcrum-gguf = { path = "../fulcrum-gguf" }
+
+[dev-dependencies]
+fulcrum-testkit = { path = "../fulcrum-testkit" }
