@@ -109,15 +109,49 @@ fn hip_backend_matches_cpu_through_stub_driver() {
 }
 
 #[test]
-fn hip_backend_rejects_quantized_model_at_load() {
+fn hip_backend_handles_q4k_weights() {
+    // E4-б: квантованные веса деквантуются на CPU и уезжают в VRAM плотными.
+    // Проверяем, что на ненулевых значениях HIP и CPU дают одинаковые логиты:
+    // сдвиг строки, неверный размер буфера или ключ кэша это сломают.
     let Some(lib) = fulcrum_testkit::build_hip_stub() else {
         eprintln!("пропуск: нет gcc");
         return;
     };
     let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
-    let backend = HipBackend::open_with_hip(hip, b"stub").unwrap();
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
 
-    // Q4_K: CPU умеет, GPU-ядра пока нет (E4-б) — отказ должен быть при загрузке
+    let spec = Synth {
+        d_model: 256,
+        n_layers: 1,
+        n_heads: 4,
+        n_kv: 2,
+        d_ff: 256,
+        n_vocab: 64,
+        ctx: 64,
+    };
+    let path = spec.gguf_q4k().write("hip-q4k-parity");
+
+    let mut cpu = LlamaModel::load(&path).unwrap();
+    let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
+
+    let a = cpu.eval_tokens(&[3, 17, 42]);
+    let b = gpu.eval_tokens(&[3, 17, 42]);
+    assert!(a.iter().any(|v| v.abs() > 1e-6), "нули — тест ничего не проверит");
+    let diff = max_rel_diff(&a, &b);
+    assert!(diff < 1e-6, "Q4_K: HIP и CPU разошлись на {diff:e}");
+    // каждый тензор должен оказаться в VRAM один раз, а не по разу на токен
+    let cached = gpu.vram_used();
+    assert!(cached > 0, "веса не попали в кэш VRAM");
+    let a2 = cpu.eval_tokens(&[3, 17, 42]);
+    let b2 = gpu.eval_tokens(&[3, 17, 42]);
+    assert_eq!(gpu.vram_used(), cached, "кэш вырос на повторном проходе");
+    assert!(max_rel_diff(&a2, &b2) < 1e-6);
+}
+
+#[test]
+fn unsupported_dtype_is_rejected_by_both_backends() {
+    // Q6_K не поддержан нигде (декванта нет): обе загрузки обязаны отказать
+    // **до** первого токена, с именем формата и подсказкой.
     let spec = Synth {
         d_model: 256,
         n_layers: 1,
@@ -127,18 +161,25 @@ fn hip_backend_rejects_quantized_model_at_load() {
         n_vocab: 64,
         ctx: 32,
     };
-    let path = spec.gguf_quantized(DT_Q4_K).write("hip-q4k");
+    let path = spec.gguf_quantized(DT_Q6_K).write("unsupported-q6k");
 
-    // на CPU такая модель грузится (нули — законные значения)
-    assert!(LlamaModel::load(&path).is_ok(), "CPU должен осилить Q4_K");
+    match LlamaModel::load(&path) {
+        Ok(_) => panic!("CPU не должен грузить Q6_K"),
+        Err(e) => assert!(e.contains("q6_k"), "{e}"),
+    }
 
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+    let backend = HipBackend::open_with_hip(hip, b"stub").unwrap();
     match LlamaModel::load_with_backend(&path, Box::new(backend)) {
-        Ok(_) => panic!("HIP не должен грузить Q4_K в этой версии"),
+        Ok(_) => panic!("HIP не должен грузить Q6_K"),
         Err(e) => {
-            assert!(e.contains("q4_k"), "{e}");
+            assert!(e.contains("q6_k"), "{e}");
             assert!(e.contains("--backend cpu"), "{e}");
-            assert!(e.contains("hip"), "{e}");
-        }
+        },
     }
 }
 

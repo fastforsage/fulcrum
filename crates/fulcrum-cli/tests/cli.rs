@@ -286,3 +286,58 @@ fn help_mentions_devices_and_backend_flag() {
     assert!(out.contains("--backend cpu|hip|auto"), "{out}");
     assert!(out.contains("--hsaco"), "{out}");
 }
+
+// --- E4-б/в: бенчмарк и бюджет VRAM -------------------------------------
+
+#[test]
+fn bench_cpu_measures_and_checks_result() {
+    let o = run(&["bench", "--size", "256", "--iters", "2"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("устройство: cpu"), "{out}");
+    assert!(out.contains("Гфлоп/с"), "{out}");
+    assert!(out.contains("проверка:   ok"), "результат не сошёлся:\n{out}");
+}
+
+#[test]
+fn bench_hip_without_gpu_exits_one() {
+    let o = run(&["bench", "--device", "hip", "--size", "128"]);
+    if o.status.success() {
+        // на машине с картой — просто убеждаемся, что замер состоялся
+        assert!(stdout(&o).contains("устройство: hip"), "{}", stdout(&o));
+        return;
+    }
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("ошибка GPU"), "{}", stderr(&o));
+}
+
+#[test]
+fn bench_rejects_absurd_size() {
+    let o = run(&["bench", "--size", "10"]);
+    assert_eq!(o.status.code(), Some(2), "stderr: {}", stderr(&o));
+    assert!(stderr(&o).contains("64…16384"), "{}", stderr(&o));
+}
+
+#[test]
+fn vram_budget_flag_is_accepted() {
+    // на CPU флаг безвреден: он про GPU-кэш весов
+    let path = model("cli-vram-mb");
+    let o = run(&[
+        "generate",
+        path.to_str().unwrap(),
+        "hi",
+        "--n",
+        "3",
+        "--backend",
+        "cpu",
+        "--vram-mb",
+        "64",
+    ]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    assert!(!stderr(&o).contains("в VRAM"), "на CPU не должно быть VRAM: {}", stderr(&o));
+}
+
+#[test]
+fn bench_is_listed_in_help() {
+    assert!(stdout(&run(&["--help"])).contains("fulcrum bench"));
+}

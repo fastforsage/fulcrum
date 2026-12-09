@@ -70,6 +70,11 @@ pub trait Backend: Send + Sync {
     fn is_gpu(&self) -> bool {
         false
     }
+
+    /// Сколько байт весов лежит в памяти устройства (CPU — всегда 0).
+    fn vram_used(&self) -> usize {
+        0
+    }
 }
 
 /// CPU-эталон: скалярный деквант строки + dot, ровно тот же порядок операций,
@@ -83,8 +88,7 @@ impl Backend for CpuBackend {
     }
 
     fn supports(&self, dtype: DType) -> bool {
-        // всё, что умеет dequant_row (см. kernels::quant)
-        !matches!(dtype, DType::Q3_K | DType::Q6_K | DType::Q8_K | DType::IQ2_XS | DType::IQ3_XXS)
+        dequant_supported(dtype)
     }
 
     fn gemv(&self, g: &Gemv<'_>, y: &mut [f32]) -> Result<(), String> {
@@ -112,6 +116,19 @@ impl Backend for CpuBackend {
         }
         Ok(())
     }
+}
+
+/// Умеем ли деквантовать этот формат (одно место правды для всех бэкендов).
+///
+/// GPU-путь использует ту же функцию: пока ядро декванта не написано, веса
+/// деквантуются на CPU и уезжают в VRAM уже плотными (`docs/HIP.md` §7).
+pub fn dequant_supported(dtype: DType) -> bool {
+    !matches!(
+        dtype,
+        DType::Q3_K | DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Q8_0
+            | DType::Q8_1 | DType::Q6_K | DType::Q8_K | DType::IQ2_XS | DType::IQ3_XXS
+            | DType::I8 | DType::I16 | DType::I32 | DType::F64 | DType::I64
+    )
 }
 
 /// Деквант одной строки (или её куска по 256 значений) в f32.

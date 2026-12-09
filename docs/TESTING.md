@@ -4,9 +4,11 @@
 **как** поддерживать тесты в рабочем состоянии. Он же — инструкция для того,
 кто впервые ломает тест и не понимает, «эталон врёт или код».
 
-Сводка на текущий момент: **133 теста + 1 doctest = 134 проверки**,
-`cargo test --workspace` ≈ 5 секунд,
+Сводка на текущий момент: **141 тест + 1 doctest = 142 проверки**, ещё
+**5 тестов помечены `#[ignore]`** — они запускаются только на настоящей карте
+(`scripts/gpu-acceptance.sh`). `cargo test --workspace` ≈ 5 секунд,
 внешних зависимостей нет (тестовый каркас `fulcrum-testkit` — тоже только std).
+
 GPU-путь проверяется на поддельной `libamdhip64.so`, которую тесты собирают
 через `gcc`; нет `gcc` — тест печатает «пропуск» и не падает.
 
@@ -16,15 +18,20 @@ GPU-путь проверяется на поддельной `libamdhip64.so`, 
 
 ```
         ┌───────────────────────────────┐
-        │ сквозные (CLI, HTTP, Docker)  │  22 теста, секунды
+        │ на железе (GPU, `--ignored`)  │  5 тестов, только на карте
+        ├───────────────────────────────┤
+        │ сквозные (CLI, HTTP, Docker)  │  ≈27 тестов, секунды
         ├───────────────────────────────┤
         │ регрессионные («золотые»)     │  11 тестов, детерминированные
         ├───────────────────────────────┤
-        │ интеграционные по крейтам     │  40 тестов, синтетические GGUF
+        │ интеграционные по крейтам     │  ≈40 тестов, синтетические GGUF
         ├───────────────────────────────┤
-        │ юнит-тесты модулей            │  60 тестов, миллисекунды
+        │ юнит-тесты модулей            │  ≈65 тестов, миллисекунды
         └───────────────────────────────┘
 ```
+
+«Золотые» входят в интеграционные, поэтому сумма по слоям больше итога — это
+пирамида, а не разбиение.
 
 Принцип: **чем выше уровень, тем меньше тестов и тем дороже их падение.**
 Юнит-тест объясняет, *что* сломалось; регрессионный — *что поведение
@@ -52,15 +59,16 @@ GPU-путь проверяется на поддельной `libamdhip64.so`, 
 | `crates/fulcrum-tokenizer/tests/edges.rs` | 9 | multibyte, `<0xXX>`-края, `<unk>` вместо байта, спец-токены не матчатся из текста, отказ на BPE |
 | `crates/fulcrum-kernels/src/*` | 21 | GEMM/softmax/attention/RMSNorm/MoE + деквант K-квантов + инварианты таблиц IQ2_XXS |
 | `crates/fulcrum-kernels/tests/golden_dequant.rs` | 7 | **сверка с ggml**: Q2_K/Q4_K/Q5_K/IQ2_XXS на 8 блоках каждого типа, F16/BF16, `dequant_row_by_id` |
-| `crates/fulcrum-runtime/src/lib.rs` | 11 | forward эталонной f32-модели, шов `Backend`/`CpuBackend` (`dequant_row`, `Gemv::validate`), `HipBackend` (выбор ядра, раскладка сетки) |
-| `crates/fulcrum-runtime/tests/backends.rs` | 5 | **паритет бэкендов**: CPU против независимой реализации (`1e-5`), CPU против HIP на заглушке (`1e-6`, top-1), отказ на Q4_K при загрузке, текст ошибки без ROCm, дефолт `cpu` |
+| `crates/fulcrum-runtime/src/lib.rs` | 13 | forward эталонной f32-модели, шов `Backend`/`CpuBackend` (`dequant_row`, `Gemv::validate`), `HipBackend` (выбор ядра, раскладка сетки) |
+| `crates/fulcrum-runtime/tests/backends.rs` | 6 | **паритет бэкендов**: CPU против независимой реализации (`1e-5`), CPU против HIP на заглушке (`1e-6`, top-1) для F32 и **Q4_K** (ненулевые веса, кэш VRAM не растёт), отказ на Q6_K, текст ошибки без ROCm, дефолт `cpu` |
+| `crates/fulcrum-runtime/tests/gpu_hardware.rs` | 5 `#[ignore]` | **приёмка на настоящей карте**: устройство и его числа, паритет F32 и Q4_K с CPU, GPU не в разы медленнее CPU, 20 генераций не растят VRAM. Запуск — `FULCRUM_REQUIRE_GPU=1 … --ignored` (без него падение, а не пропуск) |
 | `crates/fulcrum-hip/src/lib.rs` | 4 | dlopen-обвязка: «библиотеки нет» — мягкая ошибка, чужая библиотека → список символов, декодирование версии, оценка Гфлоп/с для MI50 |
 | `crates/fulcrum-hip/tests/stub.rs` | 5 | сквозной путь на поддельной `libamdhip64.so`: две карты, alloc/copy/free, пустой модуль, неизвестное ядро по имени, **реальный матвек через `gemv_f32`** |
 | `crates/fulcrum-runtime/tests/forward.rs` | 12 | разбор конфига, tied-output, детерминизм, KV-cache = полный пересчёт, перестановка словаря, F16-веса, отказы |
 | `crates/fulcrum-server/src/lib.rs` | 4 | JSON-схема метрик, «страница лёгкая» |
 | `crates/fulcrum-server/tests/http_edges.rs` | 6 | query-строка, 404, POST, пустой запрос, Content-Length = тело |
 | `crates/fulcrum-cli/src/main.rs` | 6 | разбор `--n/--temp/--seed/--ctx/--greedy`, `trunc` по символам |
-| `crates/fulcrum-cli/tests/cli.rs` | 18 | `--help`, exit 2 на неизвестной команде, `inspect/tokenize/logits/tensor/generate`, воспроизводимость с `--seed`, отсутствие паники на закрытом пайпе, `devices`, `--backend cpu/hip/auto`, опечатка в значении флага |
+| `crates/fulcrum-cli/tests/cli.rs` | 23 | `--help`, exit 2 на неизвестной команде, `inspect/tokenize/logits/tensor/generate`, воспроизводимость с `--seed`, отсутствие паники на закрытом пайпе, `devices`, `--backend cpu/hip/auto`, `--vram-mb`, `bench` (Гфлоп/с + сверка результата), опечатка в значении флага |
 | `crates/fulcrum-cli/tests/golden_forward.rs` | 4 | **«золотые» выводы** CLI на синтетической модели |
 | `crates/fulcrum-testkit/src/lib.rs` | 0 + doctest | каркас; пример в документации `GgufBuilder` — единственный doctest проекта. Здесь же `build_hip_stub()` — сборка поддельной `libamdhip64.so` через `gcc` и `hip_stub.c` |
 
@@ -83,6 +91,7 @@ cargo test -p fulcrum-cli forward -- --nocapture      # по имени + выв
 cargo test --workspace -- --test-threads=1           # последовательно (отладка)
 cargo test -p fulcrum-hip                             # HIP-обвязка + заглушка (нужен gcc)
 cargo test -p fulcrum-runtime --test backends         # паритет CPU↔CPU и CPU↔HIP
+./scripts/gpu-acceptance.sh model.gguf                # весь чек-лист на настоящей карте
 ```
 
 GPU-тесты сами собирают поддельную `libamdhip64.so` (`gcc -shared -fPIC`, файл
@@ -208,6 +217,7 @@ llama-cli -m model.gguf -st -no-warmup --ids 1,9038,2501 -n 0 ...
 | GPU-ядра gfx906 на реальном железе | карты в CI нет; в песочнице E4-а не было ни `/dev/kfd`, ни ROCm/`clang` | оффлайн-стенд по чек-листу [HIP.md §8](HIP.md#8-чек-лист-приёмки-на-железе): паритет логитов F32-модели, замер ток/с |
 | квантованный GEMV на GPU | не реализован (GPU умеет только `F32`) | тест «отказ при загрузке» уже есть; появится паритет Q4_K↔CPU вместе с ядром |
 | запуск настоящего `.hsaco` | нечем собрать (нет HIP-компилятора) | `scripts/build-hip.sh` на машине с ROCm; до тех пор контракт ядра зафиксирован заглушкой |
+| скорость на реальной карте | в CI и песочнице нет GPU | `fulcrum bench` + `scripts/gpu-acceptance.sh`; числа вписать в PLAN.md |
 | BPE-токенизатор | не реализован | тест на словаре GPT-2 рядом с реализацией |
 | Docker-образ | smoke в `docker.yml` на каждый PR: запуск контейнера, `/health`, `/api/stats`, страница, `inspect` на отсутствующем файле | демо-проверка «пользователь видит» — [DEMO.md](DEMO.md) |
 

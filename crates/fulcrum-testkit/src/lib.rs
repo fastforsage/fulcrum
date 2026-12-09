@@ -18,6 +18,7 @@ pub const DT_Q2_K: u32 = 10;
 pub const DT_Q4_K: u32 = 12;
 pub const DT_Q5_K: u32 = 13;
 pub const DT_IQ2_XXS: u32 = 16;
+pub const DT_Q6_K: u32 = 14;
 
 /// Значение метаданных, которое умеет писать строитель.
 #[derive(Debug, Clone)]
@@ -70,6 +71,7 @@ pub fn tensor_bytes(dtype: u32, dims: &[u64]) -> usize {
         DT_Q4_K => (256, 144 * 8),
         DT_Q5_K => (256, 176 * 8),
         DT_IQ2_XXS => (256, 66 * 8),
+        DT_Q6_K => (256, 210 * 8),
         other => panic!("testkit: неизвестный dtype {other}"),
     };
     (numel / block * (bits / 8)) as usize
@@ -418,6 +420,40 @@ pub fn build_hip_stub() -> Option<std::path::PathBuf> {
 }
 
 impl Synth {
+    /// Как `gguf()`, но все матрицы весов — Q4_K с ненулевыми значениями.
+    /// Нужен паритетным тестам: на нулях ошибка проводки не видна.
+    pub fn gguf_q4k(&self) -> GgufBuilder {
+        let (d, ff, vocab) = (self.d_model, self.d_ff, self.n_vocab);
+        let dh = d / self.n_heads;
+        let norms = lcg_f32(d as usize, 7);
+        let q = |n_out: u64, n_in: u64| q4k_bytes(n_out as usize, n_in as usize, n_out * 131 + n_in);
+
+        let mut b = GgufBuilder::new()
+            .llama_config(d, self.n_layers, self.n_heads, self.n_kv, ff, vocab, self.ctx)
+            .meta("tokenizer.ggml.model", MetaVal::Str("llama".into()))
+            .meta(
+                "tokenizer.ggml.tokens",
+                MetaVal::StrArray((0..vocab).map(|i| format!("t{i}")).collect()),
+            )
+            .tensor_raw("token_embd.weight", &[d, vocab], DT_Q4_K, q(vocab, d))
+            .tensor_f32("output_norm.weight", &[d], &norms);
+
+        for i in 0..self.n_layers {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            b = b
+                .tensor_f32(&p("attn_norm.weight"), &[d], &norms)
+                .tensor_f32(&p("ffn_norm.weight"), &[d], &norms)
+                .tensor_raw(&p("attn_q.weight"), &[d, d], DT_Q4_K, q(d, d))
+                .tensor_raw(&p("attn_k.weight"), &[d, self.n_kv * dh], DT_Q4_K, q(self.n_kv * dh, d))
+                .tensor_raw(&p("attn_v.weight"), &[d, self.n_kv * dh], DT_Q4_K, q(self.n_kv * dh, d))
+                .tensor_raw(&p("attn_output.weight"), &[d, d], DT_Q4_K, q(d, d))
+                .tensor_raw(&p("ffn_gate.weight"), &[d, ff], DT_Q4_K, q(ff, d))
+                .tensor_raw(&p("ffn_up.weight"), &[d, ff], DT_Q4_K, q(ff, d))
+                .tensor_raw(&p("ffn_down.weight"), &[ff, d], DT_Q4_K, q(d, ff));
+        }
+        b
+    }
+
     /// Как `gguf()`, но все матрицы весов — квантованные блоки `dtype`,
     /// заполненные нулями. Нужны только размеры строк: проверять на таких
     /// весах результаты бессмысленно, а вот «бэкенд не умеет этот формат» —
@@ -455,4 +491,38 @@ impl Synth {
         }
         b
     }
+}
+
+/// Байты Q4_K-матрицы `n_out × n_in` с **ненулевыми** конечными значениями.
+///
+/// Схема блока ggml (144 Б): `d: f16`, `dmin: f16`, `scales[12]`, `qs[128]`.
+/// Ставим `d = 0.01`, `dmin = 0`, первые четыре 6-битных скейла = 1, нибблы
+/// `qs` — из LCG. Значения получаются ~0.01·q (q ≤ 15): маленькие, но
+/// различимые — этого достаточно, чтобы паритетный тест ловил сдвиг строки,
+/// перепутанные размеры и ошибки кэша VRAM.
+pub fn q4k_bytes(n_out: usize, in_dim: usize, seed: u64) -> Vec<u8> {
+    assert_eq!(in_dim % 256, 0, "Q4_K: in_dim кратен 256");
+    let blocks_per_row = in_dim / 256;
+    let mut out = Vec::with_capacity(n_out * blocks_per_row * 144);
+    for r in 0..n_out {
+        for b in 0..blocks_per_row {
+            let mut block = [0u8; 144];
+            block[0..2].copy_from_slice(&f16_bits(0.01).to_le_bytes());
+            block[2..4].copy_from_slice(&f16_bits(0.0).to_le_bytes());
+            // скейлы: sc = 1 для первых четырёх подблоков, min = 0
+            block[4] = 1;
+            block[5] = 1;
+            block[6] = 1;
+            block[7] = 1;
+            let mut s = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add((r as u64) << 32 ^ (b as u64));
+            for q in &mut block[16..144] {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *q = (s >> 33) as u8;
+            }
+            out.extend_from_slice(&block);
+        }
+    }
+    out
 }

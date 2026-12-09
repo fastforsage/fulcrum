@@ -8,7 +8,7 @@
 use std::io::Write;
 
 use fulcrum_gguf::GgufFile;
-use fulcrum_runtime::backend::{Backend, CpuBackend};
+use fulcrum_runtime::backend::{Backend, CpuBackend, Gemv};
 use fulcrum_runtime::hip::HipBackend;
 use fulcrum_runtime::llama::LlamaModel;
 use fulcrum_tokenizer::Tokenizer;
@@ -61,6 +61,11 @@ fn main() {
             logits(&path, &ids, tail)
         }
         (Some("devices"), None, None) => devices(),
+        (Some("bench"), a, b) => {
+            let mut tail: Vec<String> = a.into_iter().chain(b).collect();
+            tail.extend(it);
+            bench(tail)
+        }
         (Some("tensor"), Some(path), Some(name)) => tensor(&path, &name, it.next()),
         (Some("serve"), None, None) => serve("0.0.0.0:8090"),
         (Some("serve"), Some(bind), None) => serve(&bind),
@@ -79,6 +84,8 @@ fn usage() {
     out!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
     out!("                        [--backend cpu|hip|auto] [--hsaco gemv.hsaco]");
     out!("       fulcrum devices      (что видит HIP: устройства, VRAM, версия)");
+    out!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N] [--iters N]");
+    out!("                            (замер GEMV: Гфлоп/с на выбранном устройстве)");
     out!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
     out!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
     out!("       fulcrum serve [bind]        (default 0.0.0.0:8090)");
@@ -90,6 +97,7 @@ fn usage_short() {
     eprintln!("       fulcrum generate <file.gguf> [prompt] [--n N] [--temp T] [--seed S] [--greedy]");
     eprintln!("                           [--backend cpu|hip|auto] [--hsaco FILE]");
     eprintln!("       fulcrum devices");
+    eprintln!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N]");
     eprintln!("       fulcrum logits <file.gguf> <id,id,...>");
     eprintln!("       fulcrum tensor <file.gguf> <name> [row]");
     eprintln!("       fulcrum serve [bind]");
@@ -156,6 +164,8 @@ struct GenOpts {
     backend: BackendKind,
     /// Путь к `.hsaco`; пусто — берём FULCRUM_HIP_MODULE.
     hsaco: Option<String>,
+    /// Сколько МиБ VRAM разрешено под кэш весов (иначе FULCRUM_VRAM_MB / 4096).
+    vram_mb: Option<usize>,
 }
 
 fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
@@ -168,6 +178,7 @@ fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
         show_ids: false,
         backend: BackendKind::Cpu,
         hsaco: None,
+        vram_mb: None,
     };
     let mut words: Vec<String> = Vec::new();
     let mut it = tail.into_iter();
@@ -186,6 +197,7 @@ fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
                 }
             }
             "--hsaco" => o.hsaco = it.next(),
+            "--vram-mb" => o.vram_mb = it.next().and_then(|v| v.parse().ok()),
             "--show-ids" => o.show_ids = true,
             other => words.push(other.to_string()),
         }
@@ -194,10 +206,15 @@ fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
     o
 }
 
-/// Куда идти за HSACO-ядром: флаг важнее переменной окружения.
+/// Куда идти за HSACO-ядром: флаг важнее переменных окружения.
+///
+/// `FULCRUM_HIP_MODULE` — основное имя, `FULCRUM_HSACO` — то же самое (его
+/// использует `scripts/gpu-acceptance.sh`, чтобы одна переменная годилась и
+/// тестам, и CLI).
 fn hsaco_path(flag: Option<&str>) -> Option<String> {
     flag.map(|s| s.to_string())
         .or_else(|| std::env::var("FULCRUM_HIP_MODULE").ok())
+        .or_else(|| std::env::var("FULCRUM_HSACO").ok())
         .filter(|s| !s.is_empty())
 }
 
@@ -205,7 +222,7 @@ fn hsaco_path(flag: Option<&str>) -> Option<String> {
 ///
 /// Сначала библиотека, потом ядра: самая частая причина — «ROCm не стоит», и
 /// сообщение должно говорить именно об этом, а не про отсутствующий `.hsaco`.
-fn open_hip(hsaco: Option<&str>) -> Result<HipBackend, String> {
+fn open_hip(hsaco: Option<&str>, vram_mb: Option<usize>) -> Result<HipBackend, String> {
     let hip = fulcrum_hip::Hip::load().map_err(|e| e.to_string())?;
     let path = hsaco_path(hsaco).ok_or_else(|| {
         "не заданы ядра gfx906: укажите --hsaco FILE или FULCRUM_HIP_MODULE=... (см. docs/HIP.md)"
@@ -213,23 +230,31 @@ fn open_hip(hsaco: Option<&str>) -> Result<HipBackend, String> {
     })?;
     let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let backend = HipBackend::open_with_hip(hip, &bytes)?;
-    eprintln!("GPU: {}", backend.describe());
+    let backend = match vram_mb {
+        Some(mb) => backend.with_vram_budget(mb),
+        None => backend,
+    };
+    eprintln!(
+        "GPU: {} — под веса до {:.0} МиБ VRAM",
+        backend.describe(),
+        backend.vram_budget() as f64 / (1u64 << 20) as f64
+    );
     Ok(backend)
 }
 
 /// Бэкенд по флагу. `hip` без GPU — ошибка (пользователь попросил явно),
 /// `auto` — откат на CPU с объяснением.
-fn make_backend(kind: BackendKind, hsaco: Option<&str>) -> Box<dyn Backend> {
+fn make_backend(kind: BackendKind, hsaco: Option<&str>, vram_mb: Option<usize>) -> Box<dyn Backend> {
     match kind {
         BackendKind::Cpu => Box::new(CpuBackend),
-        BackendKind::Hip => match open_hip(hsaco) {
+        BackendKind::Hip => match open_hip(hsaco, vram_mb) {
             Ok(b) => Box::new(b),
             Err(e) => {
                 eprintln!("ошибка GPU: {e}");
                 std::process::exit(1);
             }
         },
-        BackendKind::Auto => match open_hip(hsaco) {
+        BackendKind::Auto => match open_hip(hsaco, vram_mb) {
             Ok(b) => Box::new(b),
             Err(e) => {
                 eprintln!("GPU недоступен ({e}) — работаю на CPU");
@@ -285,6 +310,131 @@ fn devices() {
     out!("автовыбор: fulcrum generate model.gguf ... --backend auto");
 }
 
+
+/// `fulcrum bench` — замер GEMV на выбранном устройстве.
+///
+/// Мерит то, что реально упирается в железо: `y = W·x` для матрицы `size×size`
+/// в f32. По умолчанию 2048×2048 — это размерность TinyLlama (d=2048), то есть
+/// одна матрица слоя. Число итераций подбирается так, чтобы замер длился ~0,3 с.
+fn bench(args: Vec<String>) {
+    let mut device = BackendKind::Cpu;
+    let mut hsaco: Option<String> = None;
+    let mut size = 2048usize;
+    let mut iters: Option<usize> = None;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--device" | "--backend" => {
+                device = match it.next().as_deref() {
+                    Some("hip") | Some("gpu") => BackendKind::Hip,
+                    Some("auto") => BackendKind::Auto,
+                    _ => BackendKind::Cpu,
+                }
+            }
+            "--hsaco" => hsaco = it.next(),
+            "--size" | "-s" => size = it.next().and_then(|v| v.parse().ok()).unwrap_or(size),
+            "--iters" => iters = it.next().and_then(|v| v.parse().ok()),
+            other => {
+                eprintln!("bench: неизвестный аргумент {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if size < 64 || size > 16384 {
+        eprintln!("bench: размер должен быть 64…16384 (получено {size})");
+        std::process::exit(2);
+    }
+
+    let backend = make_backend(device, hsaco.as_deref(), None);
+    let n = size * size;
+
+    // Данные — детерминированные, без зависимостей: LCG как в тестах.
+    let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((s >> 40) as f32 / 8_388_608.0) - 0.5 // [-0.5, 0.5)
+    };
+    let mut w = vec![0f32; n];
+    for v in w.iter_mut() {
+        *v = next();
+    }
+    let x: Vec<f32> = (0..size).map(|_| next()).collect();
+    let mut y = vec![0f32; size];
+    let mut w_bytes = Vec::with_capacity(n * 4);
+    for v in &w {
+        w_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let g = Gemv {
+        name: "bench.gemv",
+        dtype: fulcrum_gguf::DType::F32,
+        rows: &w_bytes,
+        row_bytes: size * 4,
+        n_out: size,
+        x: &x,
+    };
+
+    let flops = 2.0 * (size as f64) * (size as f64);
+    let one = |y: &mut Vec<f32>| {
+        if let Err(e) = backend.gemv(&g, y) {
+            eprintln!("ошибка GEMV: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    out!("устройство: {}", backend.name());
+    out!("матрица:    {size}×{size} f32 ({:.1} МиБ), {} итераций", (n * 4) as f64 / (1u64 << 20) as f64,
+        iters.map(|i| i.to_string()).unwrap_or_else(|| "авто".into()));
+
+    // Прогрев (для GPU он же — заливка весов в VRAM) и калибровка.
+    let t0 = std::time::Instant::now();
+    one(&mut y);
+    let warm = t0.elapsed().as_secs_f64();
+    let iters = iters.unwrap_or_else(|| {
+        let want = 0.3;
+        ((want / warm.max(1e-9)).ceil() as usize).clamp(1, 200)
+    });
+
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        one(&mut y);
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    let per_iter = secs / iters as f64;
+    let gflops = flops * iters as f64 / secs / 1e9;
+
+    out!("прогрев:    {:.1} мс (включая заливку весов)", warm * 1000.0);
+    out!("итого:      {:.3} с на {iters} итераций", secs);
+    out!("на итерацию: {:.3} мс", per_iter * 1000.0);
+    out!("скорость:   {gflops:.1} Гфлоп/с");
+
+    // Проверка результата: первые 8 элементов против наивного dot на CPU.
+    let mut ok = true;
+    for r in 0..8.min(size) {
+        let mut acc = 0f64;
+        for i in 0..size {
+            acc += w[r * size + i] as f64 * x[i] as f64;
+        }
+        let expect = acc as f32;
+        let got = y[r];
+        if (expect - got).abs() > 1e-3 * expect.abs().max(1.0) {
+            ok = false;
+            out!("строка {r}: ожидали {expect:.6}, получили {got:.6}");
+        }
+    }
+    out!("проверка:   {}", if ok { "ok" } else { "РАСХОЖДЕНИЕ" });
+
+    // Ориентир: у 1B-модели ~2,2 Гфлоп на токен, и почти всё — такие GEMV.
+    let tok_per_s = gflops / 2.2;
+    out!("оценка:     ~{tok_per_s:.1} ток/с для 1B-модели, если бы всё было GEMV");
+    if backend.is_gpu() {
+        out!("в VRAM:     {:.1} МиБ под веса", backend.vram_used() as f64 / (1u64 << 20) as f64);
+    }
+    if !ok {
+        std::process::exit(1);
+    }
+}
+
 fn generate(path: &str, args: Vec<String>) {
     let o = parse_gen_opts(args);
 
@@ -304,7 +454,7 @@ fn generate(path: &str, args: Vec<String>) {
     };
     drop(g);
 
-    let backend = make_backend(o.backend, o.hsaco.as_deref());
+    let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb);
     let t0 = std::time::Instant::now();
     let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
@@ -416,6 +566,9 @@ fn generate_loop(
     if dt > 0.0 && produced > 0 {
         eprintln!("скорость: {:.2} ток/с ({:.2} c на токен)", produced as f32 / dt, dt / produced as f32);
     }
+    if model.vram_used() > 0 {
+        eprintln!("в VRAM: {:.1} МиБ под веса", model.vram_used() as f64 / (1u64 << 20) as f64);
+    }
     produced
 }
 
@@ -484,7 +637,7 @@ fn logits(path: &str, ids: &str, tail: Vec<String>) {
         eprintln!("нужен список id: fulcrum logits model.gguf 1,9038,2501");
         std::process::exit(2);
     }
-    let backend = make_backend(o.backend, o.hsaco.as_deref());
+    let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb);
     let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
         Err(e) => {
