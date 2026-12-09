@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-262%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-265%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -252,10 +252,24 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 
 ## Веб-монитор
 
-`fulcrum serve` → **`http://<хост>:8090/`** — одна лёгкая страница
-(<10 КБ, обновление раз в секунду), две вкладки: **монитор** и **анализ**:
+`fulcrum serve` → **`http://<хост>:8090/`** — одна лёгкая страница (свой
+HTML/CSS/JS, без CDN) и два экрана: **подключение** и **анализ модели**.
 
-| Карточка | Источник |
+Первый экран отвечает на вопрос, который раньше приходилось выяснять
+опытом: **куда подключаться и какой ключ**.
+
+| Поле | Откуда берётся |
+|---|---|
+| Адрес (base URL) | `http://<Host из запроса>/v1` — тот же, по которому открыта страница |
+| Модель | id из загруженной модели; без `--model` — «сервер без модели» |
+| API-ключ | `FULCRUM_API_KEY`; если не задан — «не требуется, можно любое слово» |
+
+Ниже — готовые сниппеты **cURL / Python / JavaScript** с уже подставленными
+адресом, моделью и ключом, кнопка «скопировать» у каждого поля и кнопка
+«Проверить подключение» (дёргает `/v1/models` и говорит, что ответил сервер).
+Метрики — плитками: GPU, температура, мощность, VRAM, CPU, RAM, swap, ток/с.
+
+| Плитка | Источник |
 |---|---|
 | GPU load / temp / power | sysfs amdgpu: `gpu_busy_percent`, hwmon `temp1_input`, `power1_average` |
 | VRAM used/total | `mem_info_vram_used` / `mem_info_vram_total` — **с дискретной карты**, не с iGPU |
@@ -280,7 +294,8 @@ VRAM/RAM — и получаете раскладку (что в VRAM, что в
 
 Имя файла — только базовое (`../` и подкаталоги отвергаются с 400).
 
-JSON API — `GET /api/stats`, health — `GET /health`. Если сервер запущен с
+JSON API — `GET /api/stats`, health — `GET /health`, адрес для клиентов —
+`GET /api/info` (`{"api_base":"…/v1","model":…,"key_required":false,…}`). Если сервер запущен с
 моделью, в `/api/stats` появляется блок `model` (id, бэкенд, потоки, ctx,
 ток/с последнего запроса), а на странице — форма генерации.
 
@@ -298,6 +313,24 @@ JSON API — `GET /api/stats`, health — `GET /health`. Если сервер �
 | `GET /api/generate?prompt=…&n=…&temp=…&stream=1` | то же, но параметрами в строке; без `stream` — `text/plain` |
 | `GET /api/stats` | метрики GPU/CPU + блок `model` |
 | `GET /health` | `{"ok":true}` |
+| `GET /api/info` | `{"base_url","api_base","model","loaded","key_required","key_hint","endpoints"}` |
+| `GET /api/selftest` | сервер сам дёргает свой `/v1/models` (с ключом из окружения): `{"ok":true,"status":200,"model":…,"key_ok":true}` |
+
+### Ключ доступа
+
+По умолчанию ключ не проверяется: сервис локальный, и лишний барьер только
+мешает. Нужен ключ — задайте `FULCRUM_API_KEY` (в compose он пробрасывается
+одноимённой переменной окружения):
+
+```bash
+FULCRUM_API_KEY=sk-fulcrum-1 fulcrum serve :8090 --model /models/m.gguf
+curl -s localhost:8090/v1/models -H "Authorization: Bearer sk-fulcrum-1"
+```
+
+Тогда `/v1/*` без ключа отвечают **401** в формате OpenAI (`invalid_api_key`),
+принимаются `Authorization: Bearer …`, `Authorization: …` и `x-api-key: …`.
+Страница монитора при этом открыта (это локальная диагностика), а ключ в ней
+показывается **маской** (`sk-…-1`), не целиком.
 
 Параметры `POST /v1/completions`: `prompt`, `max_tokens` (1…4096, по умолчанию
 64), `temperature` (`0` = argmax, детерминированно), `seed`, `stream`.
@@ -434,7 +467,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**263 проверки** (262 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
+**266 проверок** (265 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`
