@@ -9,6 +9,21 @@
 
 ### Добавлено
 
+- **Цель `gfx906` — ROCm внутри образа и ядро, собранное под карту.**
+  `docker build --target gfx906` берёт `mixa3607/rocm-gfx906:10.1-complete`
+  (меняется `--build-arg ROCM_BASE`), кладёт наш бинарь и **собирает
+  `gemv_f32.hsaco` hipcc'ом этой же ROCm** с `--offload-arch=gfx906`. На выходе
+  самодостаточный образ: `FULCRUM_HIP_LIB`, `FULCRUM_HSACO`, `LD_LIBRARY_PATH`
+  и `HOME=/tmp` уже прописаны, от хоста нужны только `/dev/kfd`, `/dev/dri`.
+  Зачем: свежие ROCm собраны без кернелов под gfx906, и хостовый `/opt/rocm`
+  может не инициализировать MI50 — но rocBLAS/Tensile нам и не нужны, достаточно
+  `hipInit` + своего code object. Проверка базы на glibc и ветка «в базе нет
+  hipcc» отрабатывают с внятным сообщением, а не падением. Стек —
+  `docker-compose.gfx906.yml`; разбор вариантов (с хоста / `docker cp` из
+  готового образа / свой образ / без ROCm) — `docs/DEPLOY.md §4`.
+  CI: job `gfx906` собирает стадию на минимальной базе и проверяет
+  предупреждение «нет hipcc» и запуск бинаря (сама сборка `.hsaco` — на железе).
+
 - **Цель `ext` — самодостаточный GPU-образ.** `docker build --target ext
   --build-arg RUNTIME_BASE=rocm/dev-ubuntu-22.04` кладёт движок поверх любого
   glibc-образа с ROCm: на хосте тогда ничего ставить не нужно. По умолчанию

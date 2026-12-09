@@ -315,6 +315,7 @@ cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатат
 | `runtime` (по умолчанию) | Debian 12, glibc, **динамическая** линковка | ≈ 90 МБ | ✅ `dlopen(libamdhip64.so)` работает |
 | `tiny` | `alpine:3.21`, статический musl | ≈ 9 МБ | ❌ статический бинарь не умеет `dlopen` |
 | `ext` | **ваш** образ (`--build-arg RUNTIME_BASE=…`), например с ROCm внутри | зависит от базы | ✅ если база glibc |
+| `gfx906` | `ROCM_BASE` (по умолчанию `mixa3607/rocm-gfx906:10.1-complete`), `.hsaco` собирается внутри | ≈ база + 6 МБ | ✅ ROCm и ядро внутри |
 
 Раньше образ собирался только статическим — и тогда GPU-путь молча выключался
 (библиотеку ROCm статический бинарь не загружает в принципе). Теперь по
@@ -325,8 +326,13 @@ cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатат
 `libamdhip64.so` через `dlopen`, поэтому по умолчанию ROCm монтируется с хоста
 (`-v /opt/rocm:/opt/rocm:ro`) — версия всегда совпадает с драйвером. Если на
 хосте её нет, соберите самодостаточный образ поверх базы с ROCm:
-`docker build --target ext --build-arg RUNTIME_BASE=rocm/dev-ubuntu-22.04 -t fulcrum:gpu .`
+`docker build --target gfx906 -t fulcrum:gfx906 .`
 Подробнее — [docs/DEPLOY.md §4](docs/DEPLOY.md#4-rocm-хотим-её-или-нет).
+
+Для gfx906 это не роскошь: свежие ROCm собраны без кернелов под MI50, и
+хостовый `/opt/rocm` может не инициализировать карту. Нашему движку, впрочем,
+rocBLAS/Tensile не нужны — только `hipInit` и собственное ядро, собранное
+`--offload-arch=gfx906` (движок грузит его через HIP runtime).
 
 Модель в образ не входит — её монтируют: без `FULCRUM_MODEL` контейнер остаётся
 монитором, с ним поднимается и HTTP-API.

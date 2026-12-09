@@ -186,6 +186,31 @@ jobs:
           docker run --rm fulcrum:ext-ci devices 2>&1 | grep -q 'libamdhip64'
           echo "ext ok"
 
+  # Цель gfx906: ROCm внутри образа + ядро gemv, собранное hipcc. Полный
+  # rocm/dev-ubuntu-22.04 в CI тянуть слишком долго, поэтому проверяем стадию на
+  # минимальной glibc-базе: бинарь запускается, а ветка «нет компилятора HIP»
+  # отрабатывает с понятным предупреждением. Сборка .hsaco проверяется на железе.
+  gfx906:
+    name: образ gfx906 (ROCm внутри)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: build gfx906 на debian:12-slim (проверка стадии)
+        run: |
+          docker build --target gfx906 --build-arg ROCM_BASE=debian:12-slim \
+            -t fulcrum:gfx906-ci . 2>&1 | tee /tmp/build.log
+          grep -q 'HIP-компилятора в базе нет' /tmp/build.log \
+            || { echo "ожидали понятное предупреждение про отсутствие hipcc" >&2; exit 1; }
+          docker image inspect fulcrum:gfx906-ci \
+            --format 'env={{.Config.Env}} user={{.Config.User}}'
+          docker run --rm fulcrum:gfx906-ci --help | head -3
+          docker run --rm fulcrum:gfx906-ci devices 2>&1 | grep -q 'libamdhip64'
+          echo "gfx906 ok"
+
   # Образ, собранный БЕЗ docker build (scripts/mkimage.py): именно такой файл
   # отдают пользователю, когда на машине нет демона. Здесь он же грузится в
   # докер раннера и проверяется по API — иначе скрипт жил бы без тестов.
