@@ -55,13 +55,21 @@ $ curl -s http://127.0.0.1:8090/api/stats
 ## 2. Движок на демо-модели
 
 ```console
-$ ./target/release/fulcrum inspect models/demo-tiny.gguf | head -7
+$ ./target/release/fulcrum inspect models/demo-tiny.gguf --vram-mb 16384
 file:         models/demo-tiny.gguf
-gguf version: 3
-alignment:    32
-data offset:  3264
-tensors:      20
-metadata:     16
+gguf:         v3, 20 тензоров, 16 ключей метаданных
+
+== модель ==
+архитектура:  llama — поддерживается
+смесь:        нет — плотная FFN
+внимание:     4 голов (kv 2), head_dim 16, контекст модели 64
+вес файла:    0.00 ГиБ; форматы: все поддержаны
+
+== размещение ==
+бюджет:       VRAM 16.0 ГиБ (резерв 1024 МиБ), RAM 3.8 ГиБ
+занято всегда: 0.25 ГиБ — плотная 0.00 + KV q8_0 @64 0.00 + scratch 0.25
+эксперты:      нет (плотная модель) — вся в VRAM
+итог:         всё в VRAM
 
 $ ./target/release/fulcrum tokenize models/demo-tiny.gguf "Привет, мир"
 vocab:    75 (type spm)
@@ -185,7 +193,7 @@ data: [DONE]
 docker compose up -d --build        # то же вручную
 docker ps --filter name=fulcrum-demo
 docker exec fulcrum-demo fulcrum generate /models/demo-tiny.gguf "Привет, мир" --n 8 --greedy
-docker exec fulcrum-demo fulcrum inspect /models/demo-tiny.gguf | head -6
+docker exec fulcrum-demo fulcrum inspect /models/demo-tiny.gguf --vram-mb 16384 | head -8
 curl -s localhost:8090/health       # {"ok":true}
 docker compose logs -f fulcrum      # лог сервера
 docker compose down                 # остановить

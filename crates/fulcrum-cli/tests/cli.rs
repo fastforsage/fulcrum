@@ -48,16 +48,28 @@ fn unknown_command_exits_with_usage_error() {
 }
 
 #[test]
-fn inspect_prints_header_and_tensor_table() {
+fn inspect_prints_model_and_tensor_table() {
     let path = model("cli-inspect");
+    let o = run(&["inspect", path.to_str().unwrap(), "--tensors", "--metadata"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("gguf:         v3, 20 тензоров"), "{out}");
+    assert!(out.contains("general.architecture = llama"), "{out}");
+    assert!(out.contains("blk.1.ffn_down.weight"), "{out}");
+}
+
+#[test]
+fn inspect_without_flags_is_short() {
+    // по умолчанию — только модель/размещение/скорость: на реальных файлах
+    // таблица тензоров и токен-таблицы — это тысячи строк шума
+    let path = model("cli-inspect-short");
     let o = run(&["inspect", path.to_str().unwrap()]);
     assert!(o.status.success(), "stderr: {}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("gguf version: 3"), "{out}");
-    assert!(out.contains("tensors:      20"), "{out}");
-    assert!(out.contains("token_embd.weight"), "{out}");
-    assert!(out.contains("blk.1.ffn_down.weight"), "{out}");
-    assert!(out.contains("general.architecture = llama"), "{out}");
+    assert!(out.contains("== модель =="), "{out}");
+    assert!(out.contains("== размещение =="), "{out}");
+    assert!(out.contains("== скорость"), "{out}");
+    assert!(!out.contains("blk.1.ffn_down.weight"), "тензоры не просили: {out}");
 }
 
 #[test]
@@ -68,13 +80,64 @@ fn inspect_says_whether_engine_handles_moe() {
     assert!(o.status.success(), "stderr: {}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("qwen3moe — поддерживается"), "{out}");
-    assert!(out.contains("MoE — экспертов 4, на токен 2"), "{out}");
+    assert!(out.contains("экспертов 4 в слое, 2 на токен"), "{out}");
     assert!(out.contains("head_dim 32"), "{out}");
-    assert!(out.contains("все форматы поддержаны"), "{out}");
-    // размещение: движок обязан сказать, где будут лежать веса и KV-кэш
-    assert!(out.contains("VRAM (f32)"), "{out}");
-    assert!(out.contains("KV (f32)"), "{out}");
-    assert!(out.contains("размещение:"), "{out}");
+    assert!(out.contains("все поддержаны"), "{out}");
+}
+
+#[test]
+fn inspect_plans_placement_for_given_card() {
+    // та же MoE-модель на «маленькой» карте: эксперты не влезают в бюджет
+    // весов, значит в VRAM попадает не всё — и это должно быть видно
+    let path = fulcrum_testkit::SynthMoe::tiny().gguf().write("cli-inspect-plan");
+    let o = run(&[
+        "inspect",
+        path.to_str().unwrap(),
+        "--vram-mb",
+        "4096",
+        "--ram-mb",
+        "1024",
+        "--ctx",
+        "512",
+        "--kv",
+        "q8_0",
+    ]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("бюджет:       VRAM 4.0 ГиБ"), "{out}");
+    assert!(out.contains("KV q8_0 @512"), "{out}");
+    assert!(out.contains("итог:         "), "{out}");
+    assert!(out.contains("допущения:    HBM"), "{out}");
+}
+
+#[test]
+fn inspect_json_is_machine_readable() {
+    let path = fulcrum_testkit::SynthMoe::tiny().gguf().write("cli-inspect-json");
+    let o = run(&["inspect", path.to_str().unwrap(), "--vram-mb", "16384", "--json"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.trim_start().starts_with('{') && out.trim_end().ends_with('}'), "{out}");
+    for key in [
+        "\"arch\":\"qwen3moe\"",
+        "\"supported_arch\":true",
+        "\"experts_total\":4",
+        "\"placement\":",
+        "\"tps_plan\":",
+        "\"bytes_per_token\":",
+        "\"advice\":[",
+    ] {
+        assert!(out.contains(key), "нет {key} в {out}");
+    }
+    // одна строка — удобно парсить без JSON-библиотеки
+    assert_eq!(out.lines().count(), 1, "{out}");
+}
+
+#[test]
+fn inspect_rejects_bad_flag_value() {
+    let path = model("cli-inspect-badflag");
+    let o = run(&["inspect", path.to_str().unwrap(), "--kv", "q5"]);
+    assert_eq!(o.status.code(), Some(2), "stderr: {}", stderr(&o));
+    assert!(stderr(&o).contains("f32"), "{}", stderr(&o));
 }
 
 #[test]
@@ -90,7 +153,7 @@ fn inspect_reports_unsupported_architecture_and_quant() {
     assert!(o.status.success(), "stderr: {}", stderr(&o));
     let out = stdout(&o);
     assert!(out.contains("deepseek2 — НЕ поддерживается"), "{out}");
-    assert!(out.contains("умеем: llama, qwen3, qwen3moe"), "{out}");
+    assert!(out.contains("умеем llama, qwen3, qwen3moe"), "{out}");
 }
 
 #[test]
