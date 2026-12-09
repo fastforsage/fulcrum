@@ -164,6 +164,28 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  # Цель ext: движок поверх произвольного базового образа (например, с ROCm
+  # внутри). Здесь проверяем синтаксис стадии на минимальной базе — если стадия
+  # сломана, пользователь узнает об этом в CI, а не при попытке собрать GPU-образ.
+  ext:
+    name: образ ext (свой базовый образ)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: build ext на debian:12-slim + запуск
+        run: |
+          docker build --target ext --build-arg RUNTIME_BASE=debian:12-slim \
+            -t fulcrum:ext-ci .
+          docker image inspect fulcrum:ext-ci --format 'cmd={{.Config.Cmd}} entry={{.Config.Entrypoint}} user={{.Config.User}}'
+          docker run --rm fulcrum:ext-ci --help | head -3
+          # dlopen-путь в ext тоже есть (база glibc, бинарь динамический)
+          docker run --rm fulcrum:ext-ci devices 2>&1 | grep -q 'libamdhip64'
+          echo "ext ok"
+
   # Образ, собранный БЕЗ docker build (scripts/mkimage.py): именно такой файл
   # отдают пользователю, когда на машине нет демона. Здесь он же грузится в
   # докер раннера и проверяется по API — иначе скрипт жил бы без тестов.
