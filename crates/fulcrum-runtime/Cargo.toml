@@ -7,3 +7,4 @@ description = "Fulcrum E3: CPU-рантайм — первый forward с KV-cac
 
 [dependencies]
 fulcrum-kernels = { path = "../fulcrum-kernels" }
+fulcrum-gguf = { path = "../fulcrum-gguf" }
