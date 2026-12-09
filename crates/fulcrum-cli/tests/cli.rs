@@ -148,3 +148,31 @@ fn generate_is_reproducible_with_fixed_seed() {
     assert!(a.status.success(), "stderr: {}", stderr(&a));
     assert_eq!(stdout(&a), stdout(&b), "при фиксированном seed вывод обязан совпадать");
 }
+
+#[test]
+fn broken_pipe_is_not_a_panic() {
+    // `fulcrum inspect model.gguf | head` — обычный сценарий; процесс не должен
+    // паниковать на EPIPE. Берём модель с тысячами тензоров, чтобы вывод заведомо
+    // не влез в буфер пайпа.
+    let mut b = fulcrum_testkit::GgufBuilder::new().llama_config(8, 0, 1, 1, 8, 4, 8);
+    for i in 0..3000 {
+        b = b.tensor_f32(&format!("t.{i}"), &[1], &[i as f32]);
+    }
+    let path = b.write("cli-broken-pipe");
+
+    let mut child = Command::new(BIN)
+        .args(["inspect", path.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("не удалось запустить бинарник");
+    let mut so = child.stdout.take().unwrap();
+    let mut buf = [0u8; 64];
+    let _ = std::io::Read::read(&mut so, &mut buf).expect("нет вывода");
+    drop(so); // закрываем читающий конец → у писателя EPIPE
+
+    let out = child.wait_with_output().expect("нет статуса");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "паника на закрытом пайпе: {err}");
+    assert!(out.status.success(), "код возврата {:?}", out.status.code());
+}
