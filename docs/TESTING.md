@@ -4,7 +4,7 @@
 **как** поддерживать тесты в рабочем состоянии. Он же — инструкция для того,
 кто впервые ломает тест и не понимает, «эталон врёт или код».
 
-Сводка на текущий момент: **204 теста + 1 doctest = 205 проверок**, ещё
+Сводка на текущий момент: **210 тестов + 1 doctest = 211 проверок**, ещё
 **5 тестов помечены `#[ignore]`** — они запускаются только на настоящей карте
 (`scripts/gpu-acceptance.sh`). `cargo test --workspace` ≈ 7 секунд,
 внешних зависимостей нет (тестовый каркас `fulcrum-testkit` — тоже только std).
@@ -73,6 +73,7 @@ GPU-путь проверяется на поддельной `libamdhip64.so`, 
 | `crates/fulcrum-server/tests/api.rs` | 9 | **HTTP-API генерации**: форма `/v1/models`; `/v1/completions` без потока детерминирован при `temperature:0` и совпадает с прямым вызовом `Engine::generate`; SSE-кадры (Content-Type, нет `Content-Length`, `finish_reason`, `[DONE]`); поток и обычный ответ склеиваются в один текст; `/api/stats` с блоком `model` и ток/с; **503 без модели при живом мониторе**; **отмена** колбэком (`reason:"cancelled"`); промпт длиннее ctx → 400 |
 | `crates/fulcrum-server/tests/http_edges.rs` | 6 | query-строка, 404, POST, пустой запрос, Content-Length = тело |
 | `crates/fulcrum-cli/src/main.rs` | 6 | разбор `--n/--temp/--seed/--ctx/--greedy`, `trunc` по символам |
+| `crates/fulcrum-cli/src/inspect.rs` | 6 | разбор флагов (`--ctx`/`--kv`/`--vram-mb`, понятные ошибки) и `/proc/meminfo`: берём `MemAvailable`, а не `MemTotal`, с откатом и защитой от мусора |
 | `crates/fulcrum-cli/tests/cli.rs` | 34 | `--help`, exit 2 на неизвестной команде, `inspect/tokenize/logits/tensor/generate`, воспроизводимость с `--seed`, отсутствие паники на закрытом пайпе, `devices`, `--backend cpu/hip/auto`, `--vram-mb`, `bench` (Гфлоп/с + сверка результата), `ppl` (воспроизводимость и отказы), `health` (живой сервер → exit 0, закрытый порт → exit 1, `https` → exit 2), опечатка в значении флага; `inspect` — план на карту (`--vram-mb/--ctx/--kv`), однострочный `--json`, отказ на `--kv q5` |
 | `crates/fulcrum-cli/tests/golden_forward.rs` | 4 | **«золотые» выводы** CLI на синтетической модели |
 | `crates/fulcrum-testkit/src/lib.rs` | 0 + doctest | каркас; пример в документации `GgufBuilder` — единственный doctest проекта. Здесь же `build_hip_stub()` — сборка поддельной `libamdhip64.so` через `gcc` и `hip_stub.c` |

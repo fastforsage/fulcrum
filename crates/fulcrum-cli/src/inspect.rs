@@ -93,41 +93,101 @@ pub fn parse_args(args: Vec<String>) -> Result<InspectOpts, String> {
 }
 
 /// VRAM карты через HIP (без ROCm — `None`) и RAM из `/proc/meminfo`.
+///
+/// Берём **свободное**, а не общее: на карте 16 ГБ легко увидеть 9 ГБ занятыми
+/// (композитор, соседний контейнер, старая модель), и планировать под полный
+/// объём — значит пообещать то, чего нет. Так же и с RAM: считаем по
+/// `MemAvailable`, а не по `MemTotal`, потому что эксперты мы держим в `mlock`,
+/// а не вытесняем чужой кеш.
 pub fn detect_hardware(o: &mut InspectOpts) -> Vec<String> {
     let mut notes = Vec::new();
     if o.plan.vram_mb == 0 {
         match fulcrum_hip::Hip::load().and_then(|h| h.devices()) {
-            Ok(devs) if !devs.is_empty() => {
-                let d = &devs[0];
-                o.plan.vram_mb = (d.vram_total / (1024 * 1024)) as u64;
-                notes.push(format!(
-                    "VRAM: {} — {} МиБ (взято из HIP)",
-                    d.name, o.plan.vram_mb
-                ));
-            }
-            _ => {
-                notes.push("VRAM: HIP недоступен, считаю как 0 (укажите --vram-mb)".to_string());
-            }
+            Ok(devs) => match devs.first() {
+                Some(d) => {
+                    let total = d.vram_total / (1024 * 1024);
+                    let free = d.vram_free / (1024 * 1024);
+                    // некоторые драйверы отвечают нулём на «сколько свободно» —
+                    // тогда честнее взять общий объём, чем ноль
+                    let usable = if free > 0 && free < total { free } else { total };
+                    o.plan.vram_mb = usable as u64;
+                    let name = trunc(&d.name, 32);
+                    notes.push(if free > 0 && free < total {
+                        format!(
+                            "VRAM: {name} — свободно {free} МиБ из {total} МиБ (занято {} МиБ)",
+                            total - free
+                        )
+                    } else {
+                        format!("VRAM: {name} — {total} МиБ (из HIP)")
+                    });
+                }
+                None => notes.push("VRAM: HIP не нашёл устройств (укажите --vram-mb)".to_string()),
+            },
+            Err(e) => notes.push(format!(
+                "VRAM: HIP недоступен ({e}) — считаю как 0, укажите --vram-mb"
+            )),
         }
     }
     if o.plan.ram_mb == 0 {
-        if let Some(mb) = read_meminfo_mb() {
-            o.plan.ram_mb = mb;
-            notes.push(format!("RAM: {mb} МиБ (MemTotal)"));
+        match read_meminfo() {
+            Some(m) => {
+                o.plan.ram_mb = m.usable();
+                notes.push(format!(
+                    "RAM: {} МиБ из {} МиБ (MemAvailable; занято {} МиБ)",
+                    m.usable(),
+                    m.total_mb,
+                    m.total_mb - m.available_mb
+                ));
+            }
+            None => notes.push("RAM: /proc/meminfo недоступен (укажите --ram-mb)".to_string()),
         }
     }
     notes
 }
 
-fn read_meminfo_mb() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in s.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
+/// Память хоста по `/proc/meminfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemInfo {
+    pub total_mb: u64,
+    pub available_mb: u64,
+}
+
+impl MemInfo {
+    /// Сколько можем занять: `MemAvailable`, но не больше `MemTotal`.
+    pub fn usable(&self) -> u64 {
+        self.available_mb.min(self.total_mb)
+    }
+}
+
+/// Разбор `/proc/meminfo`: нужны `MemTotal` и `MemAvailable`.
+pub fn parse_meminfo(text: &str) -> Option<MemInfo> {
+    let mut total = None;
+    let mut avail = None;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if key != "MemTotal" && key != "MemAvailable" {
+            continue;
+        }
+        let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match key {
+            "MemTotal" => total = Some(kb / 1024),
+            _ => avail = Some(kb / 1024),
         }
     }
-    None
+    Some(MemInfo {
+        total_mb: total?,
+        // ядро старше 3.14 не знает MemAvailable — тогда верим MemFree-эре
+        available_mb: avail.unwrap_or(total?),
+    })
+}
+
+fn read_meminfo() -> Option<MemInfo> {
+    parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
 }
 
 pub fn run(path: &str, args: Vec<String>) {
@@ -416,4 +476,69 @@ fn print_json(path: &str, g: &GgufFile, p: &Plan, hw: &[String]) {
         hw.join(","),
         advice.join(",")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MEMINFO: &str = "MemTotal:       32747256 kB\n\
+MemFree:         1594820 kB\n\
+MemAvailable:   10473284 kB\n\
+Buffers:           65536 kB\n\
+HugePages_Total:       0\n";
+
+    #[test]
+    fn meminfo_takes_available_not_total() {
+        let m = parse_meminfo(MEMINFO).expect("разобрали");
+        assert_eq!(m.total_mb, 31_979);
+        assert_eq!(m.available_mb, 10_227);
+        assert_eq!(m.usable(), 10_227, "занимать можно только доступное");
+    }
+
+    #[test]
+    fn available_bigger_than_total_is_clamped() {
+        // так бывает в контейнерах с подменённым /proc: MemAvailable из хоста
+        let m = parse_meminfo("MemTotal: 100 kB\nMemAvailable: 900 kB\n").expect("разобрали");
+        assert_eq!(m.usable(), 0, "100 kB → 0 МиБ");
+    }
+
+    #[test]
+    fn missing_available_falls_back_to_total() {
+        let m = parse_meminfo("MemTotal: 2048 kB\n").expect("разобрали");
+        assert_eq!(m.total_mb, 2);
+        assert_eq!(m.usable(), 2);
+    }
+
+    #[test]
+    fn garbage_and_empty_are_rejected() {
+        assert!(parse_meminfo("").is_none());
+        assert!(parse_meminfo("SwapTotal: 100 kB\n").is_none(), "без MemTotal не о чем говорить");
+    }
+
+    #[test]
+    fn flags_parse_and_override_detection() {
+        let o = parse_args(
+            ["--vram-mb", "15000", "--ram-mb", "24000", "--ctx=4096", "--kv", "q8_0"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        )
+        .expect("флаги");
+        assert_eq!(o.plan.vram_mb, 15_000);
+        assert_eq!(o.plan.ram_mb, 24_000);
+        assert_eq!(o.plan.ctx, 4096);
+        assert!(o.ctx_given);
+        assert_eq!(o.plan.kv, KvDtype::Q8_0);
+    }
+
+    #[test]
+    fn bad_values_are_named() {
+        let e = parse_args(vec!["--ctx".into(), "много".into()]).unwrap_err();
+        assert!(e.contains("--ctx"), "{e}");
+        let e = parse_args(vec!["--kv".into(), "q5_1".into()]).unwrap_err();
+        assert!(e.contains("f32") && e.contains("q8_0"), "{e}");
+        let e = parse_args(vec!["--nope".into()]).unwrap_err();
+        assert!(e.contains("--nope"), "{e}");
+    }
 }
