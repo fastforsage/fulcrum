@@ -350,6 +350,48 @@ pub fn dequant_iq2_xxs(block: &[u8], y: &mut [f32]) {
     }
 }
 
+/// Нелинейная таблица 4-битных значений (`kvalues_iq4nl` из ggml-common.h).
+pub const KVALUES_IQ4NL: [i8; 16] =
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// IQ4_NL: 18 байт на 32 значения — `d` f16 + 16 байт (два 4-битных значения).
+pub fn dequant_iq4_nl(block: &[u8], y: &mut [f32]) {
+    // один блок = 32 значения; строка может содержать несколько блоков
+    for (b, chunk) in block.chunks_exact(18).enumerate() {
+        let d = f16_at(chunk, 0);
+        let qs = &chunk[2..18];
+        let out = &mut y[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            out[j] = d * KVALUES_IQ4NL[(qs[j] & 0xf) as usize] as f32;
+            out[j + 16] = d * KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32;
+        }
+    }
+}
+
+/// IQ4_XS: 136 байт на 256 значений — `d` f16, `scales_h` u16, `scales_l[4]`,
+/// 128 байт 4-битных значений; шкала каждой 32-группы = 6-битка минус 32.
+pub fn dequant_iq4_xs(block: &[u8], y: &mut [f32]) {
+    for (b, chunk) in block.chunks_exact(136).enumerate() {
+        let d = f16_at(chunk, 0);
+        let scales_h = u16::from_le_bytes([chunk[2], chunk[3]]);
+        let scales_l = &chunk[4..8];
+        let qs = &chunk[8..136];
+        let out = &mut y[b * 256..(b + 1) * 256];
+
+        for ib in 0..8 {
+            let lo = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0xf;
+            let hi = ((scales_h >> (2 * ib)) & 3) as u8;
+            let dl = d * ((lo | (hi << 4)) as i32 - 32) as f32;
+            let q = &qs[ib * 16..ib * 16 + 16];
+            let o = ib * 32;
+            for j in 0..16 {
+                out[o + j] = dl * KVALUES_IQ4NL[(q[j] & 0xf) as usize] as f32;
+                out[o + j + 16] = dl * KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32;
+            }
+        }
+    }
+}
+
 /// f32-ряд (копия) — чтобы GEMV был однородным.
 pub fn copy_f32(src: &[u8], y: &mut [f32]) {
     for (i, v) in y.iter_mut().enumerate() {
@@ -393,7 +435,9 @@ pub fn supported(dtype_id: u32) -> bool {
             | DType::Q5_K
             | DType::Q6_K
             | DType::Q8_K
-            | DType::IQ2_XXS,
+            | DType::IQ2_XXS
+            | DType::IQ4_NL
+            | DType::IQ4_XS,
         ) => true,
         _ => false,
     }
@@ -422,6 +466,8 @@ pub fn dequant_row_by_id(dtype_id: u32, row: &[u8], y: &mut [f32]) -> Result<(),
         fulcrum_gguf::DType::Q6_K => (210, QK_K, dequant_q6_k),
         fulcrum_gguf::DType::Q8_K => (292, QK_K, dequant_q8_k),
         fulcrum_gguf::DType::IQ2_XXS => (66, QK_K, dequant_iq2_xxs),
+        fulcrum_gguf::DType::IQ4_NL => (18, 32, dequant_iq4_nl),
+        fulcrum_gguf::DType::IQ4_XS => (136, QK_K, dequant_iq4_xs),
         other => return Err(format!("{} не поддержан", other.name())),
     };
     spread(row, block, per, f, y);

@@ -250,6 +250,9 @@ anGo.onclick=async()=>{
      row("архитектура",esc(j.arch)+(j.supported_arch?"":" <span class=\"bad\">· движок не умеет</span>"))+
      (j.arch_note?`<div class="row warn"><span>заметка</span><span>${esc(j.arch_note)}</span></div>`:"")+
      row("поддержано",j.supported_arch?"<span>да</span>":"<span>нет — считать не будем</span>")+
+     (j.layout?`<div class="row ${j.layout.verdict==="reject"?"bad":(j.layout.verdict==="load"?"ok":"warn")}"><span>загрузка</span><span>${
+        j.layout.verdict==="load"?"загрузится":(j.layout.verdict==="load-with-note"?"загрузится с оговоркой":esc(j.layout.reason||"не загрузится"))
+     }</span></div>`:"")+
      row("слои / эксперты",`${j.layers} / ${j.experts} (активных ${j.experts_used})`)+
      row("размер файла",GiB(j.file_bytes))+
      row("плотная часть",GiB(j.dense_bytes))+row("эксперты",GiB(j.experts_total*j.expert_bytes))+

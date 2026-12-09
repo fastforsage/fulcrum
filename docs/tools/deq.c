@@ -61,6 +61,8 @@ int main(int argc, char **argv) {
             case 13: dequantize_row_q5_K(b, y + i*per, per); break;
             case 14: dequantize_row_q6_K(b, y + i*per, per); break;
             case 15: dequantize_row_q8_K(b, y + i*per, per); break;
+            case 20: dequantize_row_iq4_nl((const block_iq4_nl *)b, y + i*per, per); break;
+            case 23: dequantize_row_iq4_xs((const block_iq4_xs *)b, y + i*per, per); break;
             default: fprintf(stderr, "type %d not wired\n", type); return 1;
         }
     }

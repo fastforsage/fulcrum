@@ -157,6 +157,34 @@ fn inspect_reports_unsupported_architecture_and_quant() {
 }
 
 #[test]
+fn inspect_check_says_whether_the_file_loads() {
+    // свой файл — вердикт «загрузится»
+    let path = model("cli-check");
+    let o = run(&["inspect", path.to_str().unwrap(), "--check"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("вердикт: ЗАГРУЗИТСЯ"), "{out}");
+    assert!(out.contains("arch:"), "{out}");
+
+    // --check вместе с --json — машинный вердикт
+    let o = run(&["inspect", path.to_str().unwrap(), "--check", "--json"]);
+    let out = stdout(&o);
+    assert!(out.contains("\"verdict\":\"load\""), "{out}");
+    assert!(out.contains("\"missing\":[]"), "{out}");
+
+    // чужая архитектура — отказ и причина, без падения
+    let path = fulcrum_testkit::GgufBuilder::new()
+        .meta("general.architecture", fulcrum_testkit::MetaVal::Str("deepseek2".into()))
+        .tensor_f32("token_embd.weight", &[256, 8], &vec![0.0f32; 2048])
+        .write("cli-check-foreign");
+    let o = run(&["inspect", path.to_str().unwrap(), "--check"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("НЕ ЗАГРУЗИТСЯ"), "{out}");
+    assert!(out.contains("причина:"), "{out}");
+}
+
+#[test]
 fn inspect_missing_file_exits_one() {
     let o = run(&["inspect", "/nonexistent/model.gguf"]);
     assert_eq!(o.status.code(), Some(1));

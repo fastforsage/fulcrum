@@ -45,6 +45,8 @@ pub enum DType {
     IQ2_XXS = 16,
     IQ2_XS = 17,
     IQ3_XXS = 18,
+    IQ4_NL = 20,
+    IQ4_XS = 23,
     I8 = 24,
     I16 = 25,
     I32 = 26,
@@ -73,6 +75,8 @@ impl DType {
             16 => DType::IQ2_XXS,
             17 => DType::IQ2_XS,
             18 => DType::IQ3_XXS,
+            20 => DType::IQ4_NL,
+            23 => DType::IQ4_XS,
             24 => DType::I8,
             25 => DType::I16,
             26 => DType::I32,
@@ -122,6 +126,8 @@ impl DType {
             DType::IQ2_XXS => (256, 66),
             DType::IQ2_XS => (256, 74),
             DType::IQ3_XXS => (256, 98),
+            DType::IQ4_NL => (32, 18),
+            DType::IQ4_XS => (256, 136),
         })
     }
 
@@ -150,6 +156,8 @@ impl DType {
             DType::IQ2_XXS => "iq2_xxs",
             DType::IQ2_XS => "iq2_xs",
             DType::IQ3_XXS => "iq3_xxs",
+            DType::IQ4_NL => "iq4_nl",
+            DType::IQ4_XS => "iq4_xs",
             DType::I8 => "i8",
             DType::I16 => "i16",
             DType::I32 => "i32",

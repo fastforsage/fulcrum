@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-254%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-260%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -162,6 +162,7 @@ BIN=target/release/fulcrum
 $BIN inspect /models/ornith-35b-Q4_K.gguf --ctx 8192   # свободная VRAM из HIP, RAM из MemAvailable
 $BIN inspect /models/ornith-35b-Q4_K.gguf --vram-mb 15360 --ram-mb 32000 --kv q8_0 --json
 $BIN inspect /models/ornith-35b-Q4_K.gguf --tensors --metadata   # полный дамп шапки
+$BIN inspect /models/ornith-35b-Q4_K.gguf --check   # загрузится ли: раскладка, форматы, MTP-тензоры
 
 # токенизация (SPM-словарь из GGUF)
 $BIN tokenize /models/ornith-35b-Q4_K.gguf "Привет, мир"
@@ -224,9 +225,13 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 | `Q5_K` | 176 | `output.weight` в 2-битных смешанных моделях |
 | `Q6_K` | 210 | `output.weight` и часть `ffn_down` в `Q4_K_M`/`Q5_K_M` |
 | `IQ2_XXS` | 66 | `attn_q/k`, `ffn_gate/up` в i-quant моделях |
+| `Q3_K`, `Q8_K`, `Q8_0` | 110 / 292 / 34 | плотные слои `Q3_K_M`, `Q8_0`-модели |
+| `IQ4_NL` | 18 Б на 32 | 4-битные «нелинейные» модели (`*_IQ4_NL.gguf`) |
+| `IQ4_XS` | 136 | смеси `UD-*`, `Q4_K_XL` с i-квантованными экспертами |
 
-`Q3_K`, `Q8_0`, `IQ4_XS`, `IQ2_XS`, `IQ3_XXS` пока не подключены — на таких
+`IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ1_M`, `IQ2_S` пока не подключены — на таких
 файлах `inspect` перечислит их поимённо, а `generate`/`logits` вернут ошибку.
+Какие именно форматы в конкретном файле — `fulcrum inspect FILE --check`.
 
 Проверка корректности (методика E3-г): деквант каждой строки сверяется
 побайтово с `ggml` из llama.cpp (`dequantize_row_*`), а логиты — с
@@ -428,7 +433,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**255 проверок** (254 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
+**261 проверка** (260 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`

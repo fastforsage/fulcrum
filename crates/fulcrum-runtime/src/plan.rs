@@ -271,10 +271,21 @@ pub struct Plan {
     pub eff: f64,
 }
 
+/// Итог проверки раскладки — чтобы веб-вкладка говорила то же, что `--check`.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutSummary {
+    pub verdict: String,
+    pub reason: Option<String>,
+    pub missing: Vec<String>,
+    pub bad_quants: usize,
+    pub extra: usize,
+}
+
 /// Что показать сверх самого плана: файл, шапка GGUF, железо.
 #[derive(Debug, Default, Clone)]
 pub struct PlanHeader {
     pub file: String,
+    pub layout: Option<LayoutSummary>,
     pub gguf_version: u32,
     pub tensors: usize,
     pub metadata: usize,
@@ -460,7 +471,7 @@ impl Plan {
         };
         format!(
             "{{\"file\":\"{}\",\"gguf_version\":{},\"tensors\":{},\"metadata\":{},\
-\"arch\":\"{}\",\"supported_arch\":{},\"arch_note\":{},\"layers\":{},\"experts\":{},\"experts_used\":{},\
+\"arch\":\"{}\",\"supported_arch\":{},\"arch_note\":{},\"layout\":{},\"layers\":{},\"experts\":{},\"experts_used\":{},\
 \"experts_total\":{},\"dense_bytes\":{},\"expert_bytes\":{},\"router_bytes\":{},\
 \"file_bytes\":{},\"unsupported\":[{}],\"ctx\":{},\"kv\":\"{}\",\
 \"vram_mb\":{},\"reserve_mb\":{},\"ram_mb\":{},\"fixed_vram\":{},\"expert_slots\":{},\
@@ -475,6 +486,24 @@ impl Plan {
             f.supported_arch,
             match &f.arch_note {
                 Some(n) => format!("\"{}\"", json_escape(n)),
+                None => "null".to_string(),
+            },
+            match &h.layout {
+                Some(l) => format!(
+                    "{{\"verdict\":\"{}\",\"reason\":{},\"missing\":[{}],\"bad_quants\":{},\"extra\":{}}}",
+                    json_escape(&l.verdict),
+                    match &l.reason {
+                        Some(r) => format!("\"{}\"", json_escape(r)),
+                        None => "null".to_string(),
+                    },
+                    l.missing
+                        .iter()
+                        .map(|m| format!("\"{}\"", json_escape(m)))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    l.bad_quants,
+                    l.extra
+                ),
                 None => "null".to_string(),
             },
             f.n_layers,

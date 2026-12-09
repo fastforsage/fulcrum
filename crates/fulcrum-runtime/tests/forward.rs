@@ -319,3 +319,61 @@ fn missing_tensor_is_reported_by_name() {
     };
     assert!(err.contains("blk.0.attn_norm.weight"), "неожиданная ошибка: {err}");
 }
+
+#[test]
+fn check_layout_says_whether_a_file_loads() {
+    // MoE по нашей раскладке — грузится
+    let path = SynthMoe::tiny().gguf().write("check-moe");
+    let g = GgufFile::open(&path).unwrap();
+    let r = fulcrum_runtime::llama::check_layout(&g);
+    assert_eq!(r.verdict, fulcrum_runtime::llama::Verdict::Load, "{:?}", r.verdict);
+    assert!(r.is_moe && r.n_expert == 4);
+    assert!(r.missing.is_empty(), "{:?}", r.missing);
+
+    // чужая архитектура — отказ с причиной, а не «нет тензоров»
+    let path = Synth::tiny().gguf_as("gemma").write("check-gemma");
+    let g = GgufFile::open(&path).unwrap();
+    let r = fulcrum_runtime::llama::check_layout(&g);
+    assert!(matches!(r.verdict, fulcrum_runtime::llama::Verdict::Reject(_)));
+    assert!(r.verdict.reason().unwrap().contains("gemma"), "{:?}", r.verdict);
+
+    // MTP-головы (спекулятивные) не мешают: грузимся с оговоркой
+    let path = Synth::tiny()
+        .gguf()
+        .tensor_f32("blk.0.mtp_gate.weight", &[4, 4], &vec![0.0f32; 16])
+        .write("check-mtp");
+    let g = GgufFile::open(&path).unwrap();
+    let r = fulcrum_runtime::llama::check_layout(&g);
+    assert!(matches!(r.verdict, fulcrum_runtime::llama::Verdict::LoadWithNote(_)), "{:?}", r.verdict);
+    let why = r.verdict.reason().unwrap();
+    assert!(why.contains("MTP"), "{why}");
+    assert_eq!(r.extra.len(), 1, "{:?}", r.extra);
+}
+
+#[test]
+fn check_layout_names_the_quant_it_cannot_decode() {
+    // IQ3_XXS мы не умеем: вердикт обязан назвать формат и тензор
+    // 256×2 значений по 98 байт на блок = два блока
+    let mut raw = vec![0u8; 196];
+    raw[0] = 1;
+    let path = Synth::tiny()
+        .gguf()
+        .tensor_raw("blk.0.ffn_down.weight", &[256, 2], DT_IQ3_XXS, raw)
+        .write("check-quant");
+    let g = GgufFile::open(&path).unwrap();
+    let r = fulcrum_runtime::llama::check_layout(&g);
+    assert!(matches!(r.verdict, fulcrum_runtime::llama::Verdict::Reject(_)), "{:?}", r.verdict);
+    let why = r.verdict.reason().unwrap();
+    assert!(why.contains("iq3_xxs") && why.contains("ffn_down"), "{why}");
+}
+
+#[test]
+fn check_layout_lists_missing_tensors_for_a_foreign_graph() {
+    // выкинули attn_v — раскладка не наша, и это видно по имени
+    let path = Synth::tiny().gguf().without_tensor("blk.0.attn_v.weight").write("check-missing");
+    let g = GgufFile::open(&path).unwrap();
+    let r = fulcrum_runtime::llama::check_layout(&g);
+    assert!(matches!(r.verdict, fulcrum_runtime::llama::Verdict::Reject(_)), "{:?}", r.verdict);
+    assert!(r.missing.iter().any(|m| m == "attn_v.weight"), "{:?}", r.missing);
+    assert!(r.verdict.reason().unwrap().contains("attn_v.weight"));
+}
