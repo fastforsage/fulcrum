@@ -7,6 +7,7 @@
 //! кэшного прогона с прогоном «с нуля» и детерминированный greedy.
 
 pub mod backend;
+pub mod mlock;
 pub mod plan;
 pub mod hip;
 pub mod llama;

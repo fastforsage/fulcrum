@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-223%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-232%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -168,6 +168,8 @@ $BIN tokenize /models/ornith-35b-Q4_K.gguf "Привет, мир"
 
 # генерация (жадно; без --greedy — сэмплинг с температурой/top-k)
 $BIN generate /models/tinyllama.gguf "Once upon a time" --n 32 --greedy
+# --mlock фиксирует веса (у MoE — только экспертов) в RAM: иначе своп
+$BIN generate /models/moe.gguf "Привет" --n 32 --mlock
 
 # отладка: логиты по заданным token-id (сверка с эталоном) и деквант строки тензора
 $BIN logits /models/tinyllama.gguf 1,9038,2501
@@ -408,7 +410,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**224 проверки** (223 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
+**233 проверки** (232 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`

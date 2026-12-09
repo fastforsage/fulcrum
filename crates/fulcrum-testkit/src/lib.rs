@@ -165,17 +165,40 @@ impl GgufBuilder {
 
     /// Метрики стандартной llama-модели: удобно для тестов рантайма.
     pub fn llama_config(self, d_model: u64, n_layers: u64, n_heads: u64, n_kv: u64, d_ff: u64, n_vocab: u64, ctx: u64) -> Self {
-        self.meta("general.architecture", MetaVal::Str("llama".into()))
-            .meta("llama.embedding_length", MetaVal::U32(d_model as u32))
-            .meta("llama.block_count", MetaVal::U32(n_layers as u32))
-            .meta("llama.attention.head_count", MetaVal::U32(n_heads as u32))
-            .meta("llama.attention.head_count_kv", MetaVal::U32(n_kv as u32))
-            .meta("llama.feed_forward_length", MetaVal::U32(d_ff as u32))
-            .meta("llama.context_length", MetaVal::U32(ctx as u32))
-            .meta("llama.attention.layer_norm_rms_epsilon", MetaVal::F32(1e-5))
-            .meta("llama.rope.freq_base", MetaVal::F32(10000.0))
-            .meta("llama.rope.dimension_count", MetaVal::U32((d_model / n_heads) as u32))
-            .meta("llama.vocab_size", MetaVal::U32(n_vocab as u32))
+        self.llama_config_as("llama", d_model, n_layers, n_heads, n_kv, d_ff, n_vocab, ctx)
+    }
+
+    /// То же, но с именем архитектуры: ключи метаданных идут с её префиксом,
+    /// как в настоящем GGUF (`qwen2.block_count` и т.д.).
+    pub fn llama_config_as(
+        self,
+        arch: &str,
+        d_model: u64,
+        n_layers: u64,
+        n_heads: u64,
+        n_kv: u64,
+        d_ff: u64,
+        n_vocab: u64,
+        ctx: u64,
+    ) -> Self {
+        let k = |name: &str| format!("{arch}.{name}");
+        self.meta("general.architecture", MetaVal::Str(arch.into()))
+            .meta(&k("embedding_length"), MetaVal::U32(d_model as u32))
+            .meta(&k("block_count"), MetaVal::U32(n_layers as u32))
+            .meta(&k("attention.head_count"), MetaVal::U32(n_heads as u32))
+            .meta(&k("attention.head_count_kv"), MetaVal::U32(n_kv as u32))
+            .meta(&k("feed_forward_length"), MetaVal::U32(d_ff as u32))
+            .meta(&k("context_length"), MetaVal::U32(ctx as u32))
+            .meta(&k("attention.layer_norm_rms_epsilon"), MetaVal::F32(1e-5))
+            .meta(&k("rope.freq_base"), MetaVal::F32(10000.0))
+            .meta(&k("rope.dimension_count"), MetaVal::U32((d_model / n_heads) as u32))
+            .meta(&k("vocab_size"), MetaVal::U32(n_vocab as u32))
+    }
+
+    /// Убрать тензор (проверка отказов: «в метадате есть, в файле нет»).
+    pub fn without_tensor(mut self, name: &str) -> Self {
+        self.tensors.retain(|(n, _, _, _)| n != name);
+        self
     }
 
     /// Байты файла целиком.
@@ -341,8 +364,14 @@ impl Synth {
 
     /// GGUF-файл со всеми тензорами llama-архитектуры и SPM-словарём `t0…tN`.
     pub fn gguf(&self) -> GgufBuilder {
+        self.gguf_as("llama")
+    }
+
+    /// То же, но под другим именем архитектуры (ключи метаданных — с её
+    /// префиксом). Нужно, чтобы проверить «раскладка наша, имя чужое».
+    pub fn gguf_as(&self, arch: &str) -> GgufBuilder {
         let toks: Vec<String> = (0..self.n_vocab).map(|i| format!("t{i}")).collect();
-        self.gguf_with_tokens(toks)
+        self.gguf_with_tokens_as(toks, arch)
     }
 
     /// То же, но с собственным словарём (`tokens.len()` должен совпадать с `n_vocab`).
@@ -350,11 +379,16 @@ impl Synth {
     /// Нужно для демо-модели: веса синтетические, а токены — настоящие слова,
     /// поэтому вывод выглядит как текст, а не как `t12t40t7`.
     pub fn gguf_with_tokens(&self, toks: Vec<String>) -> GgufBuilder {
+        self.gguf_with_tokens_as(toks, "llama")
+    }
+
+    /// То же с явным именем архитектуры.
+    pub fn gguf_with_tokens_as(&self, toks: Vec<String>, arch: &str) -> GgufBuilder {
         let (d, ff, vocab) = (self.d_model as usize, self.d_ff as usize, self.n_vocab as usize);
         let dh = d / self.n_heads as usize;
         assert_eq!(toks.len(), vocab, "testkit: словарь не совпадает с n_vocab");
         let mut b = GgufBuilder::new()
-            .llama_config(d as u64, self.n_layers, self.n_heads, self.n_kv, ff as u64, self.n_vocab, self.ctx)
+            .llama_config_as(arch, d as u64, self.n_layers, self.n_heads, self.n_kv, ff as u64, self.n_vocab, self.ctx)
             .meta("tokenizer.ggml.model", MetaVal::Str("llama".into()))
             .meta("tokenizer.ggml.tokens", MetaVal::StrArray(toks))
             .meta("tokenizer.ggml.unknown_token_id", MetaVal::U32(0))

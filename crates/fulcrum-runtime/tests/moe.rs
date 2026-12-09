@@ -115,3 +115,56 @@ fn router_weights_sum_to_one_and_top_k() {
     let d = LlamaModel::load(&dense.gguf().write("moe-route-dense")).expect("плотная");
     assert!(d.route(0, &h).is_none());
 }
+
+#[test]
+fn expert_ranges_cover_all_expert_bytes() {
+    // Диапазоны для mlock: по три матрицы на слой, без пересечений,
+    // и в сумме — ровно то, что обещает размер эксперта × число экспертов.
+    let spec = SynthMoe {
+        base: Synth {
+            d_model: 256,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv: 2,
+            d_ff: 64,
+            n_vocab: 64,
+            ctx: 32,
+        },
+        ..SynthMoe::tiny()
+    };
+    let path = spec.gguf().write("mlock-ranges");
+    let m = LlamaModel::load(&path).expect("загрузка");
+    assert!(m.cfg.is_moe());
+
+    let mut ranges = m.expert_ranges();
+    assert_eq!(ranges.len(), 2 * 3, "два слоя × три матрицы экспертов");
+    ranges.sort();
+    // трёх матриц по 4 эксперта: gate/up [256×64], down [64×256]
+    let per_expert = 3 * 256 * 64 * 4;
+    let total: usize = ranges.iter().map(|(_, l)| *l).sum();
+    assert_eq!(total, 2 * 4 * per_expert, "сумма диапазонов");
+
+    // диапазоны не пересекаются и лежат внутри файла
+    let size = std::fs::metadata(&path).expect("размер").len() as usize;
+    let mut end_prev = 0;
+    for (off, len) in &ranges {
+        assert!(*off >= end_prev, "пересечение на {off}");
+        assert!(off + len <= size, "диапазон за файлом");
+        end_prev = off + len;
+    }
+}
+
+#[test]
+fn mlock_reports_honestly_for_experts() {
+    let path = SynthMoe::tiny().gguf().write("mlock-experts");
+    let m = LlamaModel::load(&path).expect("загрузка");
+    let rep = m.lock_experts();
+    assert!(rep.requested > 0, "эксперты есть — просить есть что");
+    assert!(rep.locked <= rep.requested, "нельзя зафиксировать больше, чем просили");
+    let text = rep.describe();
+    assert!(text.contains("mlock"), "{text}");
+    if !rep.full() {
+        let e = rep.error.as_ref().expect("отказ обязан быть объяснён");
+        assert!(e.contains("ulimit") || e.contains("memlock"), "{e}");
+    }
+}

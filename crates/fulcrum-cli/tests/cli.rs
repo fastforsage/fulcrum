@@ -563,3 +563,23 @@ fn health_rejects_https() {
     assert_eq!(o.status.code(), Some(2), "ожидали exit 2");
     assert!(stderr(&o).contains("TLS") || stderr(&o).contains("https"));
 }
+
+#[test]
+fn generate_mlock_reports_honestly_and_still_generates() {
+    // `--mlock` не должен ни падать, ни врать: либо «зафиксированы», либо
+    // «зафиксировано N из M» с подсказкой про лимит.
+    let path = model("cli-mlock");
+    let o = run(&[
+        "generate",
+        path.to_str().unwrap(),
+        "hi",
+        "--n",
+        "4",
+        "--greedy",
+        "--mlock",
+    ]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("mlock:"), "{err}");
+    assert!(stdout(&o).contains("hi"), "{}", stdout(&o));
+}

@@ -193,6 +193,10 @@ getent group video render | cut -d: -f1,3      # → video:983 render:987
   и файнтюны — см. [MOE.md](MOE.md)). Кванты — все ходовые: `F32/F16/BF16`,
   `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0`, `Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K` и `IQ2_XXS`.
   То есть `Q4_K_M`, `Q5_K_M`, `Q3_K_M`, `Q8_0` и старые `Q4_0/Q5_1` считаются;
+  архитектура определяется **раскладкой тензоров**, а не именем: llama-семейство
+  (`llama`, `mistral`, `qwen2`, `qwen3`, `yi`, …), MoE с `ffn_*_exps`
+  (`qwen3moe`, `mixtral`, `qwen2moe`) и незнакомые имена с той же раскладкой
+  (грузятся с предупреждением `arch_note`).
   каждый формат сверен с эталоном ggml до 1e-6
   (`crates/fulcrum-kernels/tests/golden_dequant.rs`).
   Отвергается при загрузке только то, чего мы честно не умеем: IQ-кодбуки
