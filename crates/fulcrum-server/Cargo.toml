@@ -10,6 +10,7 @@ description = "Fulcrum: лёгкий веб-монитор (sysfs GPU/CPU) и HT
 [dependencies]
 fulcrum-gguf = { path = "../fulcrum-gguf" }
 fulcrum-runtime = { path = "../fulcrum-runtime" }
+fulcrum-hip = { path = "../fulcrum-hip" }
 fulcrum-tokenizer = { path = "../fulcrum-tokenizer" }
 
 [dev-dependencies]

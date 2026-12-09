@@ -33,7 +33,7 @@ impl Fixture {
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 let mut s = s;
-                let _ = fulcrum_server::handle_with(&mut s, Some(&served));
+                let _ = fulcrum_server::handle_with(&mut s, Some(served.clone()));
             }
         });
         Fixture { engine, addr }

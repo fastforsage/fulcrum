@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-265%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-272%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -253,7 +253,8 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 ## Веб-монитор
 
 `fulcrum serve` → **`http://<хост>:8090/`** — одна лёгкая страница (свой
-HTML/CSS/JS, без CDN) и два экрана: **подключение** и **анализ модели**.
+HTML/CSS/JS, без CDN) и пять экранов: **подключение**, **модель**,
+**бенчмарк**, **журнал**, **анализ модели**.
 
 Первый экран отвечает на вопрос, который раньше приходилось выяснять
 опытом: **куда подключаться и какой ключ**.
@@ -268,6 +269,18 @@ HTML/CSS/JS, без CDN) и два экрана: **подключение** и *
 адресом, моделью и ключом, кнопка «скопировать» у каждого поля и кнопка
 «Проверить подключение» (дёргает `/v1/models` и говорит, что ответил сервер).
 Метрики — плитками: GPU, температура, мощность, VRAM, CPU, RAM, swap, ток/с.
+
+### Модель, бенчмарк и журнал
+
+| Вкладка | Что делает |
+|---|---|
+| **модель** | выбрать `.gguf` из каталога, задать ctx / бэкенд (`cpu`/`hip`/`auto`) / потоки / бюджет VRAM — и **загрузить**; рядом **выгрузить**. Перезапуск контейнера не нужен: новые запросы идут на новой модели, начатые дорабатывают на прежней |
+| **бенчмарк** | честный замер на загруженной модели: **скорость ответа** (ток/с после первого токена), **время до первого токена** (обработка промпта), ток/с на промпте, сколько токенов и почему остановились |
+| **журнал** | тот же текст, что `docker logs`: загрузка и выгрузка модели, «готово за N мс», запросы (промпт/ответ/ток-с), замеры, ошибки; автопрокрутка, пауза, очистка экрана |
+
+Загрузка синхронная: 26-гигабайтный файл читается с диска секундами, и ответ
+сразу говорит, что получилось (`{"ok":true,"model":{…},"seconds":…}`) или
+почему нет (битый файл, чужая раскладка, нет `.hsaco`).
 
 | Плитка | Источник |
 |---|---|
@@ -314,6 +327,11 @@ JSON API — `GET /api/stats`, health — `GET /health`, адрес для кл�
 | `GET /api/stats` | метрики GPU/CPU + блок `model` |
 | `GET /health` | `{"ok":true}` |
 | `GET /api/info` | `{"base_url","api_base","model","loaded","key_required","key_hint","endpoints"}` |
+| `POST /api/model/load?file=a.gguf&ctx=4096&backend=cpu&threads=8&vram_mb=8192` | загрузить модель из каталога: `{"ok":true,"model":{…},"seconds":…}` или 400 с причиной |
+| `POST /api/model/unload` | выгрузить: `{"ok":true,"unloaded":true,"model":null}` |
+| `GET /api/model` | текущая модель и каталог: `{"model":{…},"dir":"/models"}` (`null`, если не загружена) |
+| `GET /api/bench?n=128&prompt=Hello` | замер: `{"tokens_per_sec","ttft_ms","prompt_tokens_per_sec","tokens","elapsed_ms",…}`; без модели — 503 |
+| `GET /api/log?since=N` | `{"next":N,"lines":[…]}` — только новые строки журнала (кольцевой буфер на 500) |
 | `GET /api/selftest` | сервер сам дёргает свой `/v1/models` (с ключом из окружения): `{"ok":true,"status":200,"model":…,"key_ok":true}` |
 
 ### Ключ доступа
@@ -467,7 +485,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**266 проверок** (265 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
+**273 проверки** (272 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`
