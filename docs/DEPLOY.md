@@ -37,6 +37,7 @@ GitHub Actions на каждый пуш в `main`). Альтернатива б�
 | `fulcrum:<версия>` (`--target runtime`, по умолчанию) | Debian 12, glibc | ≈ 90 МБ (файл из `mkimage.py` — 3 МБ) | ✅ | ✅ | ✅ | ✅ `dlopen` работает |
 | `fulcrum:tiny` (`--target tiny`) | alpine, musl static | ≈ 9 МБ | ✅ | ✅ | ✅ | ❌ нет `dlopen` в статическом бинаре |
 | `fulcrum:gpu` (`--target ext`) | **ваш** базовый образ (`RUNTIME_BASE`), например `rocm/dev-ubuntu-22.04` | зависит от базы | ✅ | ✅ | ✅ | ✅ ROCm внутри образа |
+| `fulcrum:gfx906` (`--target gfx906`) | `mixa3607/rocm-gfx906:10.1-complete` (меняется `ROCM_BASE`) | ≈ база + 6 МБ | ✅ | ✅ | ✅ | ✅ ROCm внутри + `.hsaco` собран под gfx906 |
 
 Причина в третьей колонке: GPU-путь грузит `libamdhip64.so` **через `dlopen`**, а
 статически слинкованный бинарь (musl/scratch) этого не умеет вообще — библиотека
@@ -210,32 +211,110 @@ getent group video render | cut -d: -f1,3      # → video:983 render:987
 
 ## 4. ROCm: хотим её или нет?
 
-Короткий ответ: **хотим, но в рантайме, а не внутри нашего образа.**
+Короткий ответ: **хотим, но в рантайме, а не внутри `runtime`-образа** — с одной
+поправкой: если ROCm на хосте собран без вашей архитектуры (типичная история с
+gfx906 в свежих ROCm), то правильный ответ — «хотим внутри, но в отдельном
+образе» (`--target gfx906`).
 
-Движок не линкуется с ROCm. Он ищет `libamdhip64.so`, загружает её через
-`dlopen` и зовёт по указателям — поэтому ему всё равно, откуда библиотека
-взялась, но она должна быть доступна в момент запуска. Отсюда три рабочих
-варианта; «поставить ROCm внутрь `runtime`» — не один из них.
+### 4.1 Что нашему движку на самом деле нужно
 
-| Вариант | Когда выбирать | Как |
-|---|---|---|
-| **A. ROCm с хоста** (рекомендуется) | на хосте есть рабочий ROCm: `ls /opt/rocm/lib/libamdhip64.so`, `rocminfo` показывает карту | `-v /opt/rocm:/opt/rocm:ro` + `-e FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so` |
-| **B. ROCm внутри образа** | на хосте ROCm нет, но есть готовый образ с ней | `docker build --target ext --build-arg RUNTIME_BASE=<образ с ROCm> -t fulcrum:gpu .` |
-| **C. Без ROCm** | карты нет или она не нужна | не задавать `--backend hip`; `--backend auto` сам откатится на CPU с сообщением |
+Не весь ROCm, а две вещи:
 
-Почему A лучше, если выбор есть: `libamdhip64.so` проверяет версию драйвера
-`amdgpu` в ядре. Копия ROCm из чужого образа может не совпасть с драйвером
-хоста, и тогда `hipInit` падает с невнятной ошибкой — а с монтированием версия
-всегда одна и та же.
+1. **`libamdhip64.so`, которая умеет `hipInit` на вашей карте** (плюс её
+   зависимости: `libstdc++6`, `libelf1`, `libnuma1`, `libdrm2` — они в образе).
+2. **Наше ядро `gemv_f32.hsaco`, собранное `--offload-arch=gfx906`.**
 
-Что при этом всё-таки лежит в образе: **зависимости** `libamdhip64.so`
-(`libstdc++6`, `libelf1`, `libnuma1`, `libdrm2`). Без них ROCm с хоста не
-загрузится: `dlopen` скажет «cannot open shared object file» и это будет
-выглядеть как поломка движка. Это же и есть ответ на «почему образ не 3 МБ, а
-90 МБ».
+Чего не нужно: `rocBLAS`/`hipBLASLt`/Tensile-кернелов под gfx906, `rocFFT`,
+`MIOpen` и прочего. Движок не вызывает BLAS — он грузит собственный code object
+и запускает его. Поэтому «ROCm без пересборки под gfx906» часто **достаточен**:
+пересборка нужна библиотекам с готовыми кернелами, а не HIP runtime.
 
-Проверить, что видит движок, можно без карты — командой `devices`: она печатает,
-какую библиотеку нашла, её версию и список устройств (или честное «GPU-путь
+Проверяется это одной командой, до всякой сборки образов (1 минута):
+
+```bash
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
+  -v /opt/rocm:/opt/rocm:ro \
+  -e FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so \
+  fastforsage/fulcrum:latest devices
+```
+
+* печатает карту и версию HIP → вариант **A**, дальше нужен только `.hsaco` (§4.2);
+* «GPU-путь выключен: …» с причиной → смотрим, на чём именно: нет файла
+  библиотеки / нет символов HIP / ошибка `hipInit` (обычно «нет прав на
+  `/dev/kfd`» или несовпадение версии с драйвером) → вариант **B** или **C**.
+
+### 4.2 Если `hipInit` работает, а ядра нет
+
+`.hsaco` собирается компилятором **той** ROCm, что будет его запускать. Два
+пути, оба без установки ROCm на хост:
+
+```bash
+# (а) через готовый образ с ROCm — компилятор внутри, на хост ничего не ставим
+docker run --rm \
+  -v "$PWD/crates/fulcrum-runtime/kernels/hip:/src:ro" -v "$PWD/models:/out" \
+  mixa3607/rocm-gfx906:10.1-complete \
+  hipcc --genco -O3 --offload-arch=gfx906 -o /out/gemv_f32.hsaco /src/gemv_f32.hip
+
+# (б) если hipcc есть на хосте
+./scripts/build-hip.sh          # → target/hip/gemv_f32.hsaco
+```
+
+и примонтировать файл в контейнер (`-v $PWD/models:/models:ro`), указав
+`FULCRUM_HSACO=/models/gemv_f32.hsaco` (или `--hsaco` в аргументах).
+
+### 4.3 Если `hipInit` не работает: ROCm с архитектурой
+
+Два способа получить ROCm, в которой есть gfx906, не трогая систему.
+
+**(а) Вытащить ROCm из готового образа и смонтировать** — без пересборки нашего
+образа, 2 минуты, работает с `fastforsage/fulcrum:latest`:
+
+```bash
+docker create --name rocm-src mixa3607/rocm-gfx906:10.1-complete
+docker cp rocm-src:/opt/rocm /opt/rocm-gfx906     # ~5–10 ГБ один раз
+docker rm rocm-src
+
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
+  -v /opt/rocm-gfx906:/opt/rocm:ro \
+  -e FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so \
+  fastforsage/fulcrum:latest devices
+```
+
+**(б) Собрать наш образ поверх ROCm-образа** — всё внутри, на хосте не нужно
+ничего, кроме docker:
+
+```bash
+docker build --target gfx906 -t fulcrum:gfx906 .
+# другой базой: --build-arg ROCM_BASE=rocm/dev-ubuntu-22.04
+```
+
+В этом образе ROCm уже внутри, ядро `gemv_f32.hsaco` собирается hipcc'ом *этой*
+ROCm на этапе сборки (в `/usr/local/lib/fulcrum/`), `FULCRUM_HIP_LIB`,
+`FULCRUM_HSACO`, `LD_LIBRARY_PATH` и `HOME=/tmp` прописаны — стек становится
+короче: [`docker-compose.gfx906.yml`](../docker-compose.gfx906.yml).
+
+```bash
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
+  fulcrum:gfx906 devices        # ROCm и ядро внутри, /opt/rocm монтировать не надо
+```
+
+### 4.4 Сводка
+
+| Вариант | Когда выбирать | Цена | Как |
+|---|---|---|---|
+| **A. ROCm с хоста** | `devices` в контейнере видит карту | 1 команда | `-v /opt/rocm:/opt/rocm:ro -e FULCRUM_HIP_LIB=…` |
+| **A′. ROCm из чужого образа, скопированная на хост** | хостовый ROCm не инициализирует карту, а рабочий есть в образе | 2 минуты, +5–10 ГБ на диске | `docker cp` из §4.3(а), дальше как A |
+| **B. Свой образ с ROCm** (`--target gfx906`) | хочется самодостаточно и воспроизводимо | одна сборка (~5–10 мин) | `docker build --target gfx906 -t fulcrum:gfx906 .` |
+| **C. ext на произвольной базе** (`--target ext`) | есть другой образ с ROCm, ядро собираете сами | одна сборка | `--build-arg RUNTIME_BASE=…` |
+| **D. Без ROCm** | карты нет / не нужна | 0 | не задавать `--backend hip`; `--backend auto` откатится на CPU |
+
+Почему в `runtime` (и в `latest`) ROCm нет: `libamdhip64.so` сверяет версию
+драйвера `amdgpu` в ядре, и «своя» ROCm из образа чаще всего с хостом не
+сходится. В `gfx906`-образе это осознанный размен: версия фиксирована, зато
+воспроизводимо и не зависит от того, что стоит на хосте.
+
+Проверить, что видит движок, можно и без карты: `fulcrum devices` печатает,
+какую библиотеку нашёл, её версию и список устройств (или честное «GPU-путь
 выключен» с причиной).
 
 ---
