@@ -5,9 +5,12 @@ rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Fulcrum E3-в: лёгкий веб-монитор (sysfs GPU/CPU, std-only TCP HTTP)"
+description = "Fulcrum: лёгкий веб-монитор (sysfs GPU/CPU) и HTTP-API генерации (std-only TCP)"
 
 [dependencies]
+fulcrum-gguf = { path = "../fulcrum-gguf" }
+fulcrum-runtime = { path = "../fulcrum-runtime" }
+fulcrum-tokenizer = { path = "../fulcrum-tokenizer" }
 
 [dev-dependencies]
 fulcrum-testkit = { path = "../fulcrum-testkit" }

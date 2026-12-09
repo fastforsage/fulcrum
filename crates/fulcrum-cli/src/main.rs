@@ -8,7 +8,7 @@
 use std::io::Write;
 
 use fulcrum_gguf::GgufFile;
-use fulcrum_runtime::backend::{Backend, CpuBackend, Gemv};
+use fulcrum_runtime::backend::{resolve_threads, Backend, CpuBackend, Gemv};
 use fulcrum_runtime::hip::HipBackend;
 use fulcrum_runtime::llama::LlamaModel;
 use fulcrum_tokenizer::Tokenizer;
@@ -72,8 +72,11 @@ fn main() {
             bench(tail)
         }
         (Some("tensor"), Some(path), Some(name)) => tensor(&path, &name, it.next()),
-        (Some("serve"), None, None) => serve("0.0.0.0:8090"),
-        (Some("serve"), Some(bind), None) => serve(&bind),
+        (Some("serve"), a, b) => {
+            let mut tail: Vec<String> = a.into_iter().chain(b).collect();
+            tail.extend(it);
+            serve(tail)
+        }
         (Some("-h") | Some("--help"), None, None) | (None, None, None) => usage(),
         _ => {
             usage_short();
@@ -88,31 +91,78 @@ fn usage() {
     out!("       fulcrum tokenize <file.gguf> <text>");
     out!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
     out!("                        [--backend cpu|hip|auto] [--hsaco gemv.hsaco]");
+    out!("                        [--threads N] [--vram-mb N]");
     out!("       fulcrum devices      (что видит HIP: устройства, VRAM, версия)");
     out!("       fulcrum ppl <file.gguf> <текст|@файл> [--backend …]");
     out!("                            (perplexity: контроль качества после оптимизаций)");
-    out!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N] [--iters N]");
+    out!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N] [--iters N] [--threads N]");
     out!("                            (замер GEMV: Гфлоп/с на выбранном устройстве)");
     out!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
     out!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
-    out!("       fulcrum serve [bind]        (default 0.0.0.0:8090)");
+    out!("       fulcrum serve [bind] [--model model.gguf] [--n 32]");
+    out!("                        [--backend cpu|hip|auto] [--threads N] [--ctx N]");
+    out!("                        [--hsaco gemv.hsaco] [--vram-mb N]");
+    out!("                            (монитор; с --model ещё и HTTP-API: /v1/completions)");
 }
 
 fn usage_short() {
     eprintln!("usage: fulcrum inspect <file.gguf>");
     eprintln!("       fulcrum tokenize <file.gguf> <text>");
     eprintln!("       fulcrum generate <file.gguf> [prompt] [--n N] [--temp T] [--seed S] [--greedy]");
-    eprintln!("                           [--backend cpu|hip|auto] [--hsaco FILE]");
+    eprintln!("                           [--backend cpu|hip|auto] [--hsaco FILE] [--threads N]");
     eprintln!("       fulcrum devices");
     eprintln!("       fulcrum ppl <file.gguf> <текст|@файл>");
     eprintln!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N]");
     eprintln!("       fulcrum logits <file.gguf> <id,id,...>");
     eprintln!("       fulcrum tensor <file.gguf> <name> [row]");
-    eprintln!("       fulcrum serve [bind]");
+    eprintln!("       fulcrum serve [bind] [--model FILE] [--backend cpu|hip|auto] [--threads N]");
 }
 
-fn serve(bind: &str) {
-    if let Err(e) = fulcrum_server::serve(bind) {
+/// `fulcrum serve [bind] [--model …]` — монитор, а с моделью ещё и API.
+fn serve(args: Vec<String>) {
+    let mut bind = "0.0.0.0:8090".to_string();
+    let mut model: Option<String> = None;
+    let mut kind = BackendKind::Cpu;
+    let mut threads: Option<usize> = None;
+    let mut vram_mb: Option<usize> = None;
+    let mut hsaco: Option<String> = None;
+    let mut ctx: Option<usize> = None;
+
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--model" | "-m" => model = it.next(),
+            "--backend" => {
+                kind = match it.next().as_deref() {
+                    Some("hip") | Some("gpu") => BackendKind::Hip,
+                    Some("auto") => BackendKind::Auto,
+                    _ => BackendKind::Cpu,
+                }
+            }
+            "--threads" => threads = it.next().and_then(|v| v.parse().ok()),
+            "--vram-mb" => vram_mb = it.next().and_then(|v| v.parse().ok()),
+            "--hsaco" => hsaco = it.next(),
+            "--ctx" => ctx = it.next().and_then(|v| v.parse().ok()),
+            other if other.starts_with('-') => {
+                eprintln!("serve: неизвестный флаг {other}");
+                std::process::exit(2);
+            }
+            other => bind = other.to_string(),
+        }
+    }
+
+    let engine = model.map(|path| {
+        let backend = make_backend(kind, hsaco.as_deref(), vram_mb, threads);
+        match fulcrum_server::Engine::open(std::path::Path::new(&path), backend, ctx) {
+            Ok(e) => std::sync::Arc::new(e),
+            Err(e) => {
+                eprintln!("ошибка: {path}: {e}");
+                std::process::exit(1);
+            }
+        }
+    });
+
+    if let Err(e) = fulcrum_server::serve(&bind, engine) {
         eprintln!("serve {bind}: {e}");
         std::process::exit(1);
     }
@@ -174,6 +224,8 @@ struct GenOpts {
     hsaco: Option<String>,
     /// Сколько МиБ VRAM разрешено под кэш весов (иначе FULCRUM_VRAM_MB / 4096).
     vram_mb: Option<usize>,
+    /// Сколько потоков считать на CPU (иначе FULCRUM_THREADS / все ядра).
+    threads: Option<usize>,
 }
 
 fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
@@ -187,6 +239,7 @@ fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
         backend: BackendKind::Cpu,
         hsaco: None,
         vram_mb: None,
+        threads: None,
     };
     let mut words: Vec<String> = Vec::new();
     let mut it = tail.into_iter();
@@ -206,6 +259,8 @@ fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
             }
             "--hsaco" => o.hsaco = it.next(),
             "--vram-mb" => o.vram_mb = it.next().and_then(|v| v.parse().ok()),
+            // `-t` занят температурой в generate, поэтому только длинная форма
+            "--threads" => o.threads = it.next().and_then(|v| v.parse().ok()),
             "--show-ids" => o.show_ids = true,
             other => words.push(other.to_string()),
         }
@@ -252,9 +307,15 @@ fn open_hip(hsaco: Option<&str>, vram_mb: Option<usize>) -> Result<HipBackend, S
 
 /// Бэкенд по флагу. `hip` без GPU — ошибка (пользователь попросил явно),
 /// `auto` — откат на CPU с объяснением.
-fn make_backend(kind: BackendKind, hsaco: Option<&str>, vram_mb: Option<usize>) -> Box<dyn Backend> {
+fn make_backend(
+    kind: BackendKind,
+    hsaco: Option<&str>,
+    vram_mb: Option<usize>,
+    threads: Option<usize>,
+) -> Box<dyn Backend> {
+    let cpu = || -> Box<dyn Backend> { Box::new(CpuBackend::with_threads(resolve_threads(threads))) };
     match kind {
-        BackendKind::Cpu => Box::new(CpuBackend),
+        BackendKind::Cpu => cpu(),
         BackendKind::Hip => match open_hip(hsaco, vram_mb) {
             Ok(b) => Box::new(b),
             Err(e) => {
@@ -266,7 +327,7 @@ fn make_backend(kind: BackendKind, hsaco: Option<&str>, vram_mb: Option<usize>) 
             Ok(b) => Box::new(b),
             Err(e) => {
                 eprintln!("GPU недоступен ({e}) — работаю на CPU");
-                Box::new(CpuBackend)
+                cpu()
             }
         },
     }
@@ -329,6 +390,7 @@ fn bench(args: Vec<String>) {
     let mut hsaco: Option<String> = None;
     let mut size = 2048usize;
     let mut iters: Option<usize> = None;
+    let mut threads: Option<usize> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -342,6 +404,7 @@ fn bench(args: Vec<String>) {
             "--hsaco" => hsaco = it.next(),
             "--size" | "-s" => size = it.next().and_then(|v| v.parse().ok()).unwrap_or(size),
             "--iters" => iters = it.next().and_then(|v| v.parse().ok()),
+            "--threads" | "-t" => threads = it.next().and_then(|v| v.parse().ok()),
             other => {
                 eprintln!("bench: неизвестный аргумент {other}");
                 std::process::exit(2);
@@ -353,7 +416,7 @@ fn bench(args: Vec<String>) {
         std::process::exit(2);
     }
 
-    let backend = make_backend(device, hsaco.as_deref(), None);
+    let backend = make_backend(device, hsaco.as_deref(), None, threads);
     let n = size * size;
 
     // Данные — детерминированные, без зависимостей: LCG как в тестах.
@@ -390,7 +453,11 @@ fn bench(args: Vec<String>) {
         }
     };
 
-    out!("устройство: {}", backend.name());
+    out!(
+        "устройство: {} (потоков: {})",
+        backend.name(),
+        backend.threads().max(1)
+    );
     out!("матрица:    {size}×{size} f32 ({:.1} МиБ), {} итераций", (n * 4) as f64 / (1u64 << 20) as f64,
         iters.map(|i| i.to_string()).unwrap_or_else(|| "авто".into()));
 
@@ -501,7 +568,7 @@ fn ppl(path: &str, args: Vec<String>) {
         std::process::exit(2);
     }
 
-    let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb);
+    let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb, o.threads);
     let t0 = std::time::Instant::now();
     let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
@@ -569,7 +636,7 @@ fn generate(path: &str, args: Vec<String>) {
     };
     drop(g);
 
-    let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb);
+    let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb, o.threads);
     let t0 = std::time::Instant::now();
     let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
@@ -601,7 +668,7 @@ fn generate(path: &str, args: Vec<String>) {
     }
 
     eprintln!(
-        "модель: {} слоёв, d={}, heads={}/{} kv, vocab={}, ctx={}, бэкенд {} — загружена за {:.1} c",
+        "модель: {} слоёв, d={}, heads={}/{} kv, vocab={}, ctx={}, бэкенд {} ({} потоков) — загружена за {:.1} c",
         model.cfg.n_layers,
         model.cfg.d_model,
         model.cfg.n_heads,
@@ -609,6 +676,7 @@ fn generate(path: &str, args: Vec<String>) {
         model.cfg.n_vocab,
         model.cfg.ctx,
         model.backend_name(),
+        model.threads().max(1),
         load_s
     );
     eprintln!("промпт: {:?} → {} токенов", prompt, ids.len());
@@ -752,7 +820,7 @@ fn logits(path: &str, ids: &str, tail: Vec<String>) {
         eprintln!("нужен список id: fulcrum logits model.gguf 1,9038,2501");
         std::process::exit(2);
     }
-    let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb);
+    let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb, o.threads);
     let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
         Err(e) => {

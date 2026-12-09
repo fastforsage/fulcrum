@@ -188,7 +188,7 @@ pub struct LlamaModel {
 impl LlamaModel {
     /// Загрузить модель на CPU-эталоне (поведение E3-г без изменений).
     pub fn load(path: &std::path::Path) -> Result<LlamaModel, String> {
-        Self::load_with_backend(path, Box::new(CpuBackend))
+        Self::load_with_backend(path, Box::new(CpuBackend::default()))
     }
 
     /// Загрузить модель на выбранном бэкенде.
@@ -206,7 +206,7 @@ impl LlamaModel {
     }
 
     pub fn from_gguf(g: &GgufFile, data: Vec<u8>) -> Result<LlamaModel, String> {
-        Self::from_gguf_with_backend(g, data, Box::new(CpuBackend))
+        Self::from_gguf_with_backend(g, data, Box::new(CpuBackend::default()))
     }
 
     pub fn from_gguf_with_backend(
@@ -289,6 +289,11 @@ impl LlamaModel {
     /// Сколько байт весов сейчас в памяти устройства (CPU — 0).
     pub fn vram_used(&self) -> usize {
         self.backend.vram_used()
+    }
+
+    /// Сколько потоков считает GEMV (0 — GPU).
+    pub fn threads(&self) -> usize {
+        self.backend.threads()
     }
 
     /// y = W · x. Работу делает бэкенд; сюда ошибки попадать не должны
