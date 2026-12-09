@@ -9,6 +9,35 @@
 
 ### Добавлено
 
+- **E4-а: шов под GPU и HIP через `dlopen`.** CPU остаётся дефолтом, сборка без
+  ROCm не меняется.
+  - `fulcrum-runtime::backend` — `Gemv`, `trait Backend`, `CpuBackend`;
+    `dequant_row` переехал сюда (одна копия на весь проект). Поведение CPU не
+    изменилось: логиты TinyLlama те же.
+  - `fulcrum-runtime::hip` — `HipBackend`: кэш весов в VRAM, слоты `x`/`y`,
+    запуск `gemv_f32` (grid `ceil(n_out/64)`, block 64), `describe()`.
+  - Крейт `fulcrum-hip` (без зависимостей и без линковки с ROCm):
+    `dlopen`/`dlsym`, `Hip::{load, load_lib, devices, alloc, copy_h2d/d2h,
+    sync, module}`, `Buffer`, `Module`, `Kernel::launch`. Чужая библиотека
+    диагностируется списком отсутствующих символов; `LibNotFound` — мягкая
+    ошибка с подсказкой про `FULCRUM_HIP_LIB`.
+  - CLI: `--backend cpu|hip|auto`, `--hsaco FILE`, `FULCRUM_HIP_MODULE`,
+    `FULCRUM_HIP_LIB`; новая команда `fulcrum devices`. Явный `hip` без карты —
+    exit 1 с причиной, `auto` — откат на CPU с объяснением.
+  - Отказ при загрузке, если бэкенд не умеет формат хотя бы одного тензора
+    (сообщение содержит имя тензора и подсказку `--backend cpu`).
+  - Ядро `crates/fulcrum-runtime/kernels/hip/gemv_f32.hip` и
+    `scripts/build-hip.sh` (`--genco --offload-arch=gfx906`, понятная ошибка без
+    ROCm). **На реальной карте не запускалось** — см. [docs/HIP.md](docs/HIP.md).
+  - Тесты: **109 → 133** (+1 doctest = 134 проверки). 4 юнит-теста dlopen-обвязки,
+    5 сквозных на поддельной `libamdhip64.so` (считает настоящий `y = W·x`),
+    5 юнит-тестов шва бэкендов, 5 паритетных (`crates/fulcrum-runtime/tests/backends.rs`),
+    5 сквозных CLI на `devices`/`--backend`. Поддельная библиотека собирается
+    тестами через `gcc`; нет `gcc` — тест пропускается.
+  - Документация: [docs/HIP.md](docs/HIP.md) (устройство, контракт ядра, запуск,
+    чек-лист приёмки на железе, диагностика), обновлены PLAN (E4-а), ARCHITECTURE,
+    TESTING, README.
+
 - **Тесты: 38 → 109** (108 тестов + doctest). Юнит-тесты на непокрытые модули и отдельный слой
   регрессионных проверок.
   - `crates/fulcrum-runtime/tests/forward.rs` — 12 тестов прямого прохода:

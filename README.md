@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-109%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-133%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -19,9 +19,12 @@
 крейтах движка). Тестовый каркас `fulcrum-testkit` тоже без зависимостей и в
 релиз не попадает. Лицензия MIT.
 
-> **Статус (E0–E3-г):** закрыты каркас, GGUF, CPU-ядра, Docker и **форвард по
-> реальным весам**. Следующий этап — E4 (GPU/HIP). Подробно —
-> [docs/PLAN.md](docs/PLAN.md).
+> **Статус (E4-а):** закрыты каркас, GGUF, CPU-ядра, Docker, **форвард по
+> реальным весам** и **шов под GPU**: `--backend cpu|hip|auto`, HIP через
+> `dlopen` (сборка без ROCm), `fulcrum devices`. GPU-ядро `gemv_f32` написано и
+> проверено на поддельной `libamdhip64.so`, но **на реальной карте не
+> запускалось** — чек-лист в [docs/HIP.md](docs/HIP.md). Дальше — E4-б/в
+> (кванты и attention на GPU). Подробно — [docs/PLAN.md](docs/PLAN.md).
 
 ## Документация
 
@@ -31,6 +34,7 @@
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | как устроен движок: крейты, путь токена, KV-cache, деквант на лету, точки расширения под GPU ([схема](docs/architecture.png)) |
 | [docs/PLAN.md](docs/PLAN.md) | этапы E0–E5, роли (R1–R6), оценки, матрица ответственности, риски ([схема](docs/plan.png)) |
+| [docs/HIP.md](docs/HIP.md) | GPU-путь: `dlopen`, контракт ядра, запуск на ROCm, чек-лист приёмки на железе |
 | [docs/DEMO.md](docs/DEMO.md) | как поднять демо одной командой (Docker или локально) и что смотреть |
 | [docs/TESTING.md](docs/TESTING.md) | пирамида тестов, карта «какой тест что ловит», работа с численными эталонами |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | ветки, коммиты, стиль, обязательные тесты, PR и ревью, релизы |
@@ -47,10 +51,12 @@
  ┌────────────────────────────┐            │
  │ fulcrum-runtime            │◄───────────┘ (отдельно, без модели)
  │  llama.rs  — реальные веса │
- └──────┬──────────────┬──────┘
-        ▼              ▼
- fulcrum-kernels   fulcrum-tokenizer
-  деквант + ядра      SPM
+ │  backend.rs — Cpu/Hip      │
+ └──────┬──────┬───────┬──────┘
+        ▼      ▼       ▼
+ fulcrum-  fulcrum-  fulcrum-tokenizer
+ kernels    hip         SPM
+  деквант  dlopen
         └──────┬───────┘
                ▼
          fulcrum-gguf  →  *.gguf
@@ -87,6 +93,17 @@
 | `--run` | после сборки запустить монитор |
 | `--bind ADDR` | адрес монитора, по умолчанию `0.0.0.0:8090` |
 | `--install-bin` | скопировать бинарь в `~/.local/bin/fulcrum` |
+
+## GPU (HIP, gfx906) — статус
+
+| Что | Состояние |
+|---|---|
+| сборка без ROCm | работает, ROCm не нужен |
+| `dlopen("libamdhip64.so")`, память, модули, запуск ядра | готово, покрыто тестами на заглушке |
+| `gemv_f32` на gfx906 | написано (`kernels/hip/gemv_f32.hip`), **на железе не проверено** |
+| кванты (Q4_K/…) и attention на GPU | не сделано (E4-б/в) |
+
+Подробности, запуск и чек-лист приёмки на карте — [docs/HIP.md](docs/HIP.md).
 
 ## Требования
 
@@ -145,7 +162,20 @@ $BIN tensor /models/tinyllama.gguf blk.0.attn_q.weight 0
 # веб-монитор (см. ниже) — порт по умолчанию 8090
 $BIN serve                 # слушает 0.0.0.0:8090
 $BIN serve 0.0.0.0:9000    # свой порт
+
+# GPU: что видит HIP (без ROCm честно скажет «GPU: нет»)
+$BIN devices
+
+# GPU-путь (нужны ROCm и собранные ядра — docs/HIP.md)
+./scripts/build-hip.sh
+$BIN generate /models/model-f32.gguf "Hello" --backend hip --hsaco target/hip/gemv_f32.hsaco
+$BIN generate /models/model.gguf "Hello" --backend auto   # GPU → иначе CPU с объяснением
 ```
+
+`--backend cpu` — дефолт (CPU-эталон, работает всегда). `hip` без карты — exit 1
+с причиной; `auto` — откат на CPU с предупреждением. GPU пока умеет только
+`F32`-веса: модель с квантами отвергается при загрузке с именем тензора, а не
+считается молча в NaN.
 
 ## Поддержка квантов
 
@@ -240,8 +270,10 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**109 проверок** (108 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
-≈ 4 секунды, внешних зависимостей нет.
+**134 проверки** (133 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
+≈ 5 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
+`libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
+пропускается, а не падает).
 
 ```bash
 cargo test --workspace                              # всё (или ./install.sh — тесты входят в установку)
@@ -254,6 +286,7 @@ cargo test -p fulcrum-cli forward -- --nocapture    # по имени, с выв
 | юнит | ядра, разбор конфига, флаги CLI, JSON-схема | `src/**` → `mod tests` |
 | интеграционные | GGUF-выравнивание, KV-cache, HTTP-маршруты, byte-fallback | `crates/*/tests/parse.rs`, `forward.rs`, `edges.rs`, `http_edges.rs` |
 | регрессионные | деквант против **ggml** (`1e-6`), «золотые» логиты CLI | `tests/golden_dequant.rs`, `tests/golden_forward.rs` + `tests/data/` |
+| паритет бэкендов | CPU против независимой реализации и против HIP на заглушке (`1e-6`), отказ на неподдержанном кванте | `crates/fulcrum-runtime/tests/backends.rs` |
 | сквозные | коды возврата и форматы вывода бинарника | `crates/fulcrum-cli/tests/cli.rs` |
 
 Синтетическая модель и GGUF собираются крейтом `fulcrum-testkit` (dev-only),
@@ -290,7 +323,8 @@ llama.cpp на реальной модели — [docs/TESTING.md §6](docs/TEST
     ├── fulcrum-gguf/          # читатель GGUF v3 (+ tests/parse.rs)
     ├── fulcrum-tokenizer/     # SPM-токенизатор, BPE — E1.1 (+ tests/edges.rs)
     ├── fulcrum-kernels/       # GEMM/attention/softmax/rms/MoE + деквант (+ tests/golden_dequant.rs)
-    ├── fulcrum-runtime/       # forward Llama-архитектуры + KV-cache (+ tests/forward.rs)
+    ├── fulcrum-runtime/       # forward Llama + KV-cache + шов бэкендов (+ tests/forward.rs, backends.rs)
+    ├── fulcrum-hip/           # HIP через dlopen: память, модули, запуск ядер (без ROCm в сборке)
     ├── fulcrum-server/        # веб-монитор (std TCP HTTP) (+ tests/http_edges.rs)
     ├── fulcrum-cli/           # бинарь `fulcrum` (+ tests/cli.rs, tests/golden_forward.rs)
     └── fulcrum-testkit/       # тестовый каркас: GgufBuilder, Synth, временные файлы (dev-only)

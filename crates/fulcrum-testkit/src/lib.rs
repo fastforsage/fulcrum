@@ -374,3 +374,85 @@ impl Synth {
 fn norms(n: usize) -> Vec<f32> {
     lcg_f32(n, 7).iter().map(|v| 1.0 + 0.5 * v).collect()
 }
+
+/// Исходник поддельной `libamdhip64.so` (см. `hip_stub.c`).
+///
+/// Нужен, чтобы проверять HIP-путь без видеокарты: заглушка реализует
+/// hipInit/hipMalloc/hipMemcpy/модули, а `hipModuleLaunchKernel` для ядра
+/// `gemv_f32` честно считает `y = W·x`.
+pub fn hip_stub_source() -> &'static str {
+    include_str!("hip_stub.c")
+}
+
+/// Собрать заглушку в `.so` через `gcc`. `None` — gcc нет или сборка не удалась.
+///
+/// Тесты на этом не падают: без компилятора C они просто пропускаются.
+pub fn build_hip_stub() -> Option<std::path::PathBuf> {
+    use std::io::Write as _;
+    let tag = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = std::env::temp_dir();
+    let src = dir.join(format!("fulcrum-hip-stub-{tag}.c"));
+    let out = dir.join(format!("fulcrum-hip-stub-{tag}.so"));
+    {
+        let mut f = std::fs::File::create(&src).ok()?;
+        f.write_all(hip_stub_source().as_bytes()).ok()?;
+    }
+    let status = std::process::Command::new("gcc")
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .arg(&out)
+        .arg(&src)
+        .status()
+        .ok()?;
+    let _ = std::fs::remove_file(&src);
+    if !status.success() {
+        return None;
+    }
+    Some(out)
+}
+
+impl Synth {
+    /// Как `gguf()`, но все матрицы весов — квантованные блоки `dtype`,
+    /// заполненные нулями. Нужны только размеры строк: проверять на таких
+    /// весах результаты бессмысленно, а вот «бэкенд не умеет этот формат» —
+    /// самое то. Требование: `d_model` и `d_ff` кратны 256.
+    pub fn gguf_quantized(&self, dtype: u32) -> GgufBuilder {
+        let (d, ff, vocab) = (self.d_model, self.d_ff, self.n_vocab);
+        assert_eq!(d % 256, 0, "d_model должен быть кратен 256");
+        assert_eq!(ff % 256, 0, "d_ff должен быть кратен 256");
+        let dh = d / self.n_heads;
+
+        let norms = lcg_f32(d as usize, 7);
+        let zero = |dims: &[u64]| vec![0u8; tensor_bytes(dtype, dims)];
+        let mut b = GgufBuilder::new()
+            .llama_config(d, self.n_layers, self.n_heads, self.n_kv, ff, vocab, self.ctx)
+            .meta("tokenizer.ggml.model", MetaVal::Str("llama".into()))
+            .meta(
+                "tokenizer.ggml.tokens",
+                MetaVal::StrArray((0..vocab).map(|i| format!("t{i}")).collect()),
+            )
+            .tensor_raw("token_embd.weight", &[d, vocab], dtype, zero(&[d, vocab]))
+            .tensor_f32("output_norm.weight", &[d], &norms);
+
+        for i in 0..self.n_layers {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            b = b
+                .tensor_f32(&p("attn_norm.weight"), &[d], &norms)
+                .tensor_f32(&p("ffn_norm.weight"), &[d], &norms)
+                .tensor_raw(&p("attn_q.weight"), &[d, d], dtype, zero(&[d, d]))
+                .tensor_raw(&p("attn_k.weight"), &[d, self.n_kv * dh], dtype, zero(&[d, self.n_kv * dh]))
+                .tensor_raw(&p("attn_v.weight"), &[d, self.n_kv * dh], dtype, zero(&[d, self.n_kv * dh]))
+                .tensor_raw(&p("attn_output.weight"), &[d, d], dtype, zero(&[d, d]))
+                .tensor_raw(&p("ffn_gate.weight"), &[d, ff], dtype, zero(&[d, ff]))
+                .tensor_raw(&p("ffn_up.weight"), &[d, ff], dtype, zero(&[d, ff]))
+                .tensor_raw(&p("ffn_down.weight"), &[ff, d], dtype, zero(&[ff, d]));
+        }
+        b
+    }
+}

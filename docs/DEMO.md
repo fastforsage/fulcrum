@@ -90,6 +90,39 @@ mean -0.04273401 std 0.55551034
 (`llama.cpp`), а не «красивые числа». Именно ими ловились расхождения Q5_K и
 IQ2_XXS, см. [ARCHITECTURE.md §10](ARCHITECTURE.md#10-диагностика-и-сверка-с-эталоном-e3-г).
 
+### 2.1. GPU-путь без видеокарты
+
+Если карты нет, HIP-путь всё равно можно показать: тестовая заглушка
+(`crates/fulcrum-testkit/src/hip_stub.c`) — это настоящая разделяемая
+библиотека с теми же символами, и ядро `gemv_f32` в ней честно считает `y = W·x`.
+
+```console
+$ ./target/release/fulcrum devices
+== HIP ==
+GPU: нет
+  libamdhip64.so не найдена (искали: libamdhip64.so). GPU-путь выключен, CPU работает. …
+
+$ gcc -shared -fPIC -O2 -o /tmp/stub_hip.so crates/fulcrum-testkit/src/hip_stub.c
+$ printf STUB > /tmp/gemv_stub.hsaco          # содержимое заглушка не читает
+
+$ FULCRUM_HIP_LIB=/tmp/stub_hip.so ./target/release/fulcrum devices
+библиотека: /tmp/stub_hip.so
+версия HIP: 6.0.53112
+устройств: 2
+  [0] AMD Instinct MI50 (stub) — 60 CU, warp 64, 1725 МГц, VRAM 32.0 ГиБ …, ~13.2 Тфлоп/с FP32
+
+$ FULCRUM_HIP_LIB=/tmp/stub_hip.so FULCRUM_HIP_MODULE=/tmp/gemv_stub.hsaco \
+    ./target/release/fulcrum generate models/demo-tiny.gguf "Привет, мир" --n 12 --greedy --backend hip
+GPU: AMD Instinct MI50 (stub) (60 CU, 32 ГиБ VRAM, ~13.2 Тфлоп/с FP32), HIP 6.0.53112
+модель: … бэкенд hip — загружена за 0.0 c
+Привет, мир образПривет KV мир …        ← тот же текст, что и на CPU
+```
+
+Это не «эмуляция ради галочки»: так проверяется вся проводка — `dlopen`,
+`dlsym`, память, модуль, передача пяти аргументов ядру, сетка, копирование
+результата. Ограничение одно: в заглушке нет настоящего параллелизма, поэтому
+скорость на ней бессмысленна. Настоящая карта — [HIP.md §8](HIP.md#8-чек-лист-приёмки-на-железе).
+
 ## 3. Как это же выглядит в Docker
 
 ```bash

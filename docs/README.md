@@ -19,6 +19,7 @@
 | [architecture.png](architecture.png) | все | схема: зависимости крейтов + конвейер токена |
 | [PLAN.md](PLAN.md) | R4 (инфра), R6 (доки), владелец | этапы E0–E5, роли R1–R6, оценки, матрица ответственности, риски |
 | [plan.png](plan.png) | все | матрица «этапы × роли» с видами ответственности |
+| [HIP.md](HIP.md) | R3 (GPU), R4 (инфра), R6 | GPU-путь: `dlopen`, контракт ядра, запуск на ROCm, чек-лист приёмки на железе, диагностика |
 | [DEMO.md](DEMO.md) | все, кто «просто посмотреть» | демо одной командой: Docker и локально, что видно в мониторе, диагностика |
 | [TESTING.md](TESTING.md) | R5 (QA), авторы PR | пирамида тестов, карта тестов, работа с эталонами, что не покрыто |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | контрибьюторы | ветки, коммиты, стиль, обязательные тесты, PR, ревью, релизы |
@@ -32,7 +33,7 @@
 |---|---|
 | R1 — ядро и рантайм | ARCHITECTURE §3–§5, TESTING §2 (`runtime`, `kernels`) |
 | R2 — форматы и кванты | ARCHITECTURE §6, TESTING §5.1 (фикстуры против ggml) |
-| R3 — GPU/HIP gfx906 | ARCHITECTURE §7 (точки расширения), PLAN (E4) |
+| R3 — GPU/HIP gfx906 | HIP.md целиком, ARCHITECTURE §5.2/§7, PLAN (E4) |
 | R4 — инфра и релизы | CONTRIBUTING §Релизы, Docker в README, `.github/workflows/` |
 | R5 — QA и сверка с эталоном | TESTING полностью, PLAN (допуски) |
 | R6 — документация | этот индекс, ARCHITECTURE, PLAN |

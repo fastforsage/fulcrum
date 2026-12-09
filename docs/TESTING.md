@@ -4,9 +4,11 @@
 **как** поддерживать тесты в рабочем состоянии. Он же — инструкция для того,
 кто впервые ломает тест и не понимает, «эталон врёт или код».
 
-Сводка на текущий момент: **108 тестов + 1 doctest = 109 проверок**,
-`cargo test --workspace` ≈ 4 секунды,
+Сводка на текущий момент: **133 теста + 1 doctest = 134 проверки**,
+`cargo test --workspace` ≈ 5 секунд,
 внешних зависимостей нет (тестовый каркас `fulcrum-testkit` — тоже только std).
+GPU-путь проверяется на поддельной `libamdhip64.so`, которую тесты собирают
+через `gcc`; нет `gcc` — тест печатает «пропуск» и не падает.
 
 ---
 
@@ -14,13 +16,13 @@
 
 ```
         ┌───────────────────────────────┐
-        │ сквозные (CLI, HTTP, Docker)  │  18 тестов, секунды
+        │ сквозные (CLI, HTTP, Docker)  │  22 теста, секунды
         ├───────────────────────────────┤
         │ регрессионные («золотые»)     │  11 тестов, детерминированные
         ├───────────────────────────────┤
-        │ интеграционные по крейтам     │  36 тестов, синтетические GGUF
+        │ интеграционные по крейтам     │  40 тестов, синтетические GGUF
         ├───────────────────────────────┤
-        │ юнит-тесты модулей            │  49 тестов, миллисекунды
+        │ юнит-тесты модулей            │  60 тестов, миллисекунды
         └───────────────────────────────┘
 ```
 
@@ -33,7 +35,7 @@
 | юнит | `src/**.rs` → `#[cfg(test)] mod tests` | арифметика ядер, разбор конфига, парсинг флагов | мс |
 | интеграционный | `crates/*/tests/*.rs` | чтение GGUF, форму тензоров, KV-cache, HTTP-маршруты | мс–десятки мс |
 | регрессионный | `crates/*/tests/golden_*.rs` + `tests/data/`, `tests/fixtures/` | дрейф чисел относительно ggml и относительно прошлых коммитов | мс |
-| сквозной | `crates/fulcrum-cli/tests/cli.rs` | коды возврата, форматы вывода, отказы CLI | ~0.1 с |
+| сквозной | `crates/fulcrum-cli/tests/cli.rs` | коды возврата, форматы вывода, отказы CLI, выбор бэкенда | ~0.2 с |
 
 Отдельно: **сверка с llama.cpp на реальной модели** — не часть `cargo test`
 (35B и даже 1.1B в CI не качаем), а процедура приёмки этапа, см. §6.
@@ -44,20 +46,23 @@
 
 | Файл | Тестов | О чём |
 |---|---|---|
-| `crates/fulcrum-gguf/src/lib.rs` | 4 | шапка, типы метаданных, чтение тензора, чужой magic |
-| `crates/fulcrum-gguf/tests/parse.rs` | 9 | выравнивание data-секции (32/64/1024), смещения тензоров, размеры квантованных блоков, версия/magic/обрезка файла |
+| `crates/fulcrum-gguf/src/lib.rs` | 9 | шапка, типы метаданных, чтение тензора, чужой magic |
+| `crates/fulcrum-gguf/tests/parse.rs` | 4 | выравнивание data-секции (32/64/1024), смещения тензоров, размеры квантованных блоков, версия/magic/обрезка файла |
 | `crates/fulcrum-tokenizer/src/lib.rs` | 8 | SPM, byte-fallback, BOS/EOS |
 | `crates/fulcrum-tokenizer/tests/edges.rs` | 9 | multibyte, `<0xXX>`-края, `<unk>` вместо байта, спец-токены не матчатся из текста, отказ на BPE |
 | `crates/fulcrum-kernels/src/*` | 21 | GEMM/softmax/attention/RMSNorm/MoE + деквант K-квантов + инварианты таблиц IQ2_XXS |
 | `crates/fulcrum-kernels/tests/golden_dequant.rs` | 7 | **сверка с ggml**: Q2_K/Q4_K/Q5_K/IQ2_XXS на 8 блоках каждого типа, F16/BF16, `dequant_row_by_id` |
-| `crates/fulcrum-runtime/src/lib.rs` | 6 | forward эталонной f32-модели |
+| `crates/fulcrum-runtime/src/lib.rs` | 11 | forward эталонной f32-модели, шов `Backend`/`CpuBackend` (`dequant_row`, `Gemv::validate`), `HipBackend` (выбор ядра, раскладка сетки) |
+| `crates/fulcrum-runtime/tests/backends.rs` | 5 | **паритет бэкендов**: CPU против независимой реализации (`1e-5`), CPU против HIP на заглушке (`1e-6`, top-1), отказ на Q4_K при загрузке, текст ошибки без ROCm, дефолт `cpu` |
+| `crates/fulcrum-hip/src/lib.rs` | 4 | dlopen-обвязка: «библиотеки нет» — мягкая ошибка, чужая библиотека → список символов, декодирование версии, оценка Гфлоп/с для MI50 |
+| `crates/fulcrum-hip/tests/stub.rs` | 5 | сквозной путь на поддельной `libamdhip64.so`: две карты, alloc/copy/free, пустой модуль, неизвестное ядро по имени, **реальный матвек через `gemv_f32`** |
 | `crates/fulcrum-runtime/tests/forward.rs` | 12 | разбор конфига, tied-output, детерминизм, KV-cache = полный пересчёт, перестановка словаря, F16-веса, отказы |
 | `crates/fulcrum-server/src/lib.rs` | 4 | JSON-схема метрик, «страница лёгкая» |
 | `crates/fulcrum-server/tests/http_edges.rs` | 6 | query-строка, 404, POST, пустой запрос, Content-Length = тело |
 | `crates/fulcrum-cli/src/main.rs` | 6 | разбор `--n/--temp/--seed/--ctx/--greedy`, `trunc` по символам |
-| `crates/fulcrum-cli/tests/cli.rs` | 12 | `--help`, exit 2 на неизвестной команде, `inspect/tokenize/logits/tensor/generate`, воспроизводимость с `--seed`, отсутствие паники на закрытом пайпе |
+| `crates/fulcrum-cli/tests/cli.rs` | 18 | `--help`, exit 2 на неизвестной команде, `inspect/tokenize/logits/tensor/generate`, воспроизводимость с `--seed`, отсутствие паники на закрытом пайпе, `devices`, `--backend cpu/hip/auto`, опечатка в значении флага |
 | `crates/fulcrum-cli/tests/golden_forward.rs` | 4 | **«золотые» выводы** CLI на синтетической модели |
-| `crates/fulcrum-testkit/src/lib.rs` | 0 + doctest | каркас; пример в документации `GgufBuilder` — единственный doctest проекта |
+| `crates/fulcrum-testkit/src/lib.rs` | 0 + doctest | каркас; пример в документации `GgufBuilder` — единственный doctest проекта. Здесь же `build_hip_stub()` — сборка поддельной `libamdhip64.so` через `gcc` и `hip_stub.c` |
 
 Проверить актуальность таблицы:
 
@@ -71,12 +76,20 @@ cargo test --workspace            # итоговая строка: N passed
 ## 3. Как запускать
 
 ```bash
-cargo test --workspace                      # всё (≈4 с)
+cargo test --workspace                      # всё (≈5 с)
 cargo test -p fulcrum-runtime               # один крейт
 cargo test -p fulcrum-kernels --test golden_dequant   # один файл тестов
 cargo test -p fulcrum-cli forward -- --nocapture      # по имени + вывод
 cargo test --workspace -- --test-threads=1           # последовательно (отладка)
+cargo test -p fulcrum-hip                             # HIP-обвязка + заглушка (нужен gcc)
+cargo test -p fulcrum-runtime --test backends         # паритет CPU↔CPU и CPU↔HIP
 ```
+
+GPU-тесты сами собирают поддельную `libamdhip64.so` (`gcc -shared -fPIC`, файл
+во временном каталоге). Нет `gcc` — тест печатает «пропуск: нет gcc» и
+проходит: падение из-за отсутствия компилятора C было бы ложной тревогой.
+Тест «нет настоящего HIP» тоже мягкий: на машине с картой он просто печатает
+`describe()` и не проверяет ветку ошибки.
 
 CI (`.github/workflows/build.yml`) гоняет `cargo test --workspace --locked
 --all-targets`, затем `cargo build --release --locked` и smoke-проверку
@@ -96,6 +109,8 @@ CI (`.github/workflows/build.yml`) гоняет `cargo test --workspace --locked
 | `lcg_f32`/`lcg_bytes` | детерминированные «случайные» данные без внешнего `rand` |
 | `f16_bits`/`put_f16` | f16-байты для норм и блоков квантов |
 | `write_tmp` | временный файл в `$TMPDIR`, имя уникально для процесса |
+| `Synth::gguf_quantized(dtype)` | та же модель, но все матрицы — блоки заданного кванта (нули): проверка «бэкенд не умеет формат» без настоящих весов |
+| `build_hip_stub()` / `hip_stub_source()` | поддельная `libamdhip64.so` из `hip_stub.c`: две карты, память, модуль и честный `gemv_f32` |
 
 Правило: **новый тест не собирает GGUF вручную.** Если нужен тензор особой
 формы — добавляйте метод в `GgufBuilder`, а не байты в тест.
@@ -190,7 +205,9 @@ llama-cli -m model.gguf -st -no-warmup --ids 1,9038,2501 -n 0 ...
 | Q3_K/Q6_K/Q8_0/IQ2_XS/IQ3_XXS | форматы не подключены | тесты появятся вместе с деквантом |
 | переполнение ctx (`pos >= ctx`) | сейчас это паника индексации | решить в E4: ошибка `Result` или обрезка |
 | многопоточность / SIMD | кода ещё нет | эталонные тесты те же, допуск CPU↔CPU ≤1e-3 |
-| GPU-ядра gfx906 | нет карты в CI | оффлайн-стенд, эталон логитов F32-модели |
+| GPU-ядра gfx906 на реальном железе | карты в CI нет; в песочнице E4-а не было ни `/dev/kfd`, ни ROCm/`clang` | оффлайн-стенд по чек-листу [HIP.md §8](HIP.md#8-чек-лист-приёмки-на-железе): паритет логитов F32-модели, замер ток/с |
+| квантованный GEMV на GPU | не реализован (GPU умеет только `F32`) | тест «отказ при загрузке» уже есть; появится паритет Q4_K↔CPU вместе с ядром |
+| запуск настоящего `.hsaco` | нечем собрать (нет HIP-компилятора) | `scripts/build-hip.sh` на машине с ROCm; до тех пор контракт ядра зафиксирован заглушкой |
 | BPE-токенизатор | не реализован | тест на словаре GPT-2 рядом с реализацией |
 | Docker-образ | smoke в `docker.yml` на каждый PR: запуск контейнера, `/health`, `/api/stats`, страница, `inspect` на отсутствующем файле | демо-проверка «пользователь видит» — [DEMO.md](DEMO.md) |
 

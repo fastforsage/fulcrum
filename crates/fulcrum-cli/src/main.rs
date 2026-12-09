@@ -8,6 +8,8 @@
 use std::io::Write;
 
 use fulcrum_gguf::GgufFile;
+use fulcrum_runtime::backend::{Backend, CpuBackend};
+use fulcrum_runtime::hip::HipBackend;
 use fulcrum_runtime::llama::LlamaModel;
 use fulcrum_tokenizer::Tokenizer;
 
@@ -49,8 +51,16 @@ fn main() {
     match (cmd.as_deref(), arg, extra) {
         (Some("inspect"), Some(path), None) => inspect(&path),
         (Some("tokenize"), Some(path), Some(text)) => tokenize(&path, &text),
-        (Some("generate"), Some(path), rest) => generate(&path, rest, std::env::args().skip(4).collect()),
-        (Some("logits"), Some(path), Some(ids)) => logits(&path, &ids),
+        (Some("generate"), Some(path), rest) => {
+            let mut tail: Vec<String> = rest.into_iter().collect();
+            tail.extend(it);
+            generate(&path, tail)
+        }
+        (Some("logits"), Some(path), Some(ids)) => {
+            let tail: Vec<String> = it.collect();
+            logits(&path, &ids, tail)
+        }
+        (Some("devices"), None, None) => devices(),
         (Some("tensor"), Some(path), Some(name)) => tensor(&path, &name, it.next()),
         (Some("serve"), None, None) => serve("0.0.0.0:8090"),
         (Some("serve"), Some(bind), None) => serve(&bind),
@@ -67,6 +77,8 @@ fn usage() {
     out!("usage: fulcrum inspect <file.gguf>");
     out!("       fulcrum tokenize <file.gguf> <text>");
     out!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
+    out!("                        [--backend cpu|hip|auto] [--hsaco gemv.hsaco]");
+    out!("       fulcrum devices      (что видит HIP: устройства, VRAM, версия)");
     out!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
     out!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
     out!("       fulcrum serve [bind]        (default 0.0.0.0:8090)");
@@ -76,6 +88,8 @@ fn usage_short() {
     eprintln!("usage: fulcrum inspect <file.gguf>");
     eprintln!("       fulcrum tokenize <file.gguf> <text>");
     eprintln!("       fulcrum generate <file.gguf> [prompt] [--n N] [--temp T] [--seed S] [--greedy]");
+    eprintln!("                           [--backend cpu|hip|auto] [--hsaco FILE]");
+    eprintln!("       fulcrum devices");
     eprintln!("       fulcrum logits <file.gguf> <id,id,...>");
     eprintln!("       fulcrum tensor <file.gguf> <name> [row]");
     eprintln!("       fulcrum serve [bind]");
@@ -123,6 +137,15 @@ fn inspect(path: &str) {
     }
 }
 
+/// Какой бэкенд просили.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendKind {
+    Cpu,
+    Hip,
+    /// Пробуем GPU, при любой проблеме — CPU с предупреждением.
+    Auto,
+}
+
 struct GenOpts {
     prompt: String,
     n: usize,
@@ -130,10 +153,22 @@ struct GenOpts {
     seed: u64,
     ctx: usize,
     show_ids: bool,
+    backend: BackendKind,
+    /// Путь к `.hsaco`; пусто — берём FULCRUM_HIP_MODULE.
+    hsaco: Option<String>,
 }
 
 fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
-    let mut o = GenOpts { prompt: String::new(), n: 32, temp: 0.8, seed: 42, ctx: 0, show_ids: false };
+    let mut o = GenOpts {
+        prompt: String::new(),
+        n: 32,
+        temp: 0.8,
+        seed: 42,
+        ctx: 0,
+        show_ids: false,
+        backend: BackendKind::Cpu,
+        hsaco: None,
+    };
     let mut words: Vec<String> = Vec::new();
     let mut it = tail.into_iter();
     while let Some(a) = it.next() {
@@ -143,6 +178,14 @@ fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
             "--seed" | "-s" => o.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(42),
             "--ctx" => o.ctx = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--greedy" => o.temp = 0.0,
+            "--backend" => {
+                o.backend = match it.next().as_deref() {
+                    Some("hip") => BackendKind::Hip,
+                    Some("auto") => BackendKind::Auto,
+                    _ => BackendKind::Cpu,
+                }
+            }
+            "--hsaco" => o.hsaco = it.next(),
             "--show-ids" => o.show_ids = true,
             other => words.push(other.to_string()),
         }
@@ -151,12 +194,98 @@ fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
     o
 }
 
-fn generate(path: &str, first: Option<String>, tail: Vec<String>) {
-    let mut args = Vec::new();
-    if let Some(f) = first {
-        args.push(f);
+/// Куда идти за HSACO-ядром: флаг важнее переменной окружения.
+fn hsaco_path(flag: Option<&str>) -> Option<String> {
+    flag.map(|s| s.to_string())
+        .or_else(|| std::env::var("FULCRUM_HIP_MODULE").ok())
+        .filter(|s| !s.is_empty())
+}
+
+/// Открыть GPU-бэкенд (или вернуть текст, почему не вышло).
+///
+/// Сначала библиотека, потом ядра: самая частая причина — «ROCm не стоит», и
+/// сообщение должно говорить именно об этом, а не про отсутствующий `.hsaco`.
+fn open_hip(hsaco: Option<&str>) -> Result<HipBackend, String> {
+    let hip = fulcrum_hip::Hip::load().map_err(|e| e.to_string())?;
+    let path = hsaco_path(hsaco).ok_or_else(|| {
+        "не заданы ядра gfx906: укажите --hsaco FILE или FULCRUM_HIP_MODULE=... (см. docs/HIP.md)"
+            .to_string()
+    })?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let backend = HipBackend::open_with_hip(hip, &bytes)?;
+    eprintln!("GPU: {}", backend.describe());
+    Ok(backend)
+}
+
+/// Бэкенд по флагу. `hip` без GPU — ошибка (пользователь попросил явно),
+/// `auto` — откат на CPU с объяснением.
+fn make_backend(kind: BackendKind, hsaco: Option<&str>) -> Box<dyn Backend> {
+    match kind {
+        BackendKind::Cpu => Box::new(CpuBackend),
+        BackendKind::Hip => match open_hip(hsaco) {
+            Ok(b) => Box::new(b),
+            Err(e) => {
+                eprintln!("ошибка GPU: {e}");
+                std::process::exit(1);
+            }
+        },
+        BackendKind::Auto => match open_hip(hsaco) {
+            Ok(b) => Box::new(b),
+            Err(e) => {
+                eprintln!("GPU недоступен ({e}) — работаю на CPU");
+                Box::new(CpuBackend)
+            }
+        },
     }
-    args.extend(tail);
+}
+
+/// `fulcrum devices` — что видит HIP на этой машине.
+fn devices() {
+    out!("== HIP ==");
+    match fulcrum_hip::Hip::load() {
+        Ok(hip) => {
+            out!("библиотека: {}", hip.lib_path());
+            out!(
+                "версия HIP: {}",
+                hip.version_string().unwrap_or_else(|| "не сообщается".into())
+            );
+            match hip.devices() {
+                Ok(list) if !list.is_empty() => {
+                    out!("устройств: {}", list.len());
+                    for d in list {
+                        out!(
+                            "  [{}] {} — {} CU, warp {}, {} МГц, VRAM {:.1} ГиБ (свободно {:.1}), ~{:.1} Тфлоп/с FP32",
+                            d.index,
+                            d.name,
+                            d.multiprocessors,
+                            d.warp_size,
+                            d.clock_khz / 1000,
+                            d.vram_total as f64 / (1u64 << 30) as f64,
+                            d.vram_free as f64 / (1u64 << 30) as f64,
+                            d.fp32_gflops() / 1000.0
+                        );
+                    }
+                    out!("");
+                    out!("дальше: соберите ядра (docs/HIP.md) и запустите");
+                    out!("  fulcrum generate model.gguf \"prompt\" --backend hip --hsaco gemv.hsaco");
+                }
+                Ok(_) => out!("устройств нет"),
+                Err(e) => out!("устройства не читаются: {e}"),
+            }
+        }
+        Err(e) => {
+            out!("GPU: нет");
+            out!("  {e}");
+            out!("");
+            out!("это нормально: CPU-путь не требует ROCm.");
+            out!("проверка GPU на машине с ROCm: FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so fulcrum devices");
+        }
+    }
+    out!("");
+    out!("автовыбор: fulcrum generate model.gguf ... --backend auto");
+}
+
+fn generate(path: &str, args: Vec<String>) {
     let o = parse_gen_opts(args);
 
     let g = match GgufFile::open(path) {
@@ -175,8 +304,9 @@ fn generate(path: &str, first: Option<String>, tail: Vec<String>) {
     };
     drop(g);
 
+    let backend = make_backend(o.backend, o.hsaco.as_deref());
     let t0 = std::time::Instant::now();
-    let mut model = match LlamaModel::load(std::path::Path::new(path)) {
+    let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("ошибка: {e}");
@@ -206,13 +336,14 @@ fn generate(path: &str, first: Option<String>, tail: Vec<String>) {
     }
 
     eprintln!(
-        "модель: {} слоёв, d={}, heads={}/{} kv, vocab={}, ctx={} — загружена за {:.1} c",
+        "модель: {} слоёв, d={}, heads={}/{} kv, vocab={}, ctx={}, бэкенд {} — загружена за {:.1} c",
         model.cfg.n_layers,
         model.cfg.d_model,
         model.cfg.n_heads,
         model.cfg.n_kv_heads,
         model.cfg.n_vocab,
         model.cfg.ctx,
+        model.backend_name(),
         load_s
     );
     eprintln!("промпт: {:?} → {} токенов", prompt, ids.len());
@@ -328,7 +459,7 @@ fn tensor(path: &str, name: &str, row: Option<String>) {
 }
 
 /// Отладка: логиты после прогона заданных token-id (сверка с эталоном).
-fn logits(path: &str, ids: &str) {
+fn logits(path: &str, ids: &str, tail: Vec<String>) {
     let g = match GgufFile::open(path) {
         Ok(g) => g,
         Err(e) => {
@@ -344,6 +475,7 @@ fn logits(path: &str, ids: &str) {
         }
     };
     drop(g);
+    let o = parse_gen_opts(tail);
     let toks: Vec<u32> = ids
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
@@ -352,7 +484,8 @@ fn logits(path: &str, ids: &str) {
         eprintln!("нужен список id: fulcrum logits model.gguf 1,9038,2501");
         std::process::exit(2);
     }
-    let mut model = match LlamaModel::load(std::path::Path::new(path)) {
+    let backend = make_backend(o.backend, o.hsaco.as_deref());
+    let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("ошибка: {e}");

@@ -8,6 +8,7 @@ members = [
     "crates/fulcrum-server",
     "crates/fulcrum-cli",
     "crates/fulcrum-testkit",
+    "crates/fulcrum-hip",
 ]
 
 [workspace.package]

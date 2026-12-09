@@ -68,9 +68,10 @@
 ```
 
 Зависимости строго вниз: `cli → {runtime, server, tokenizer}`, `runtime →
-kernels → gguf`, `tokenizer → gguf`. Обратных зависимостей нет — поэтому
-GPU-бэкенд сможет появиться внутри `kernels`/`runtime`, не затрагивая формат
-файлов и CLI.
+{kernels, hip} → gguf`, `tokenizer → gguf`. Обратных зависимостей нет.
+GPU-бэкенд и появился именно так — внутри `runtime`, не затронув ни формат
+файлов, ни CLI: `fulcrum-hip` знает только про `dlopen`, `fulcrum-runtime`
+выбирает бэкенд, `cli` передаёт флаг.
 
 ---
 
@@ -81,7 +82,8 @@ GPU-бэкенд сможет появиться внутри `kernels`/`runtime
 | `fulcrum-gguf` | `lib.rs` | разбор шапки GGUF v3, метаданные во `Value`, таблица тензоров, `DType` (block/row_bytes), чтение байтов тензора | не деквантует, не знает про архитектуру модели |
 | `fulcrum-tokenizer` | `lib.rs` | SPM: словарь из метаданных, `encode`/`encode_prefixed`/`decode`, работа с `▁` | не считает логиты |
 | `fulcrum-kernels` | `lib.rs`, `quant.rs`, `iq2xxs_tables.rs` | деквант Q2_K/Q4_K/Q5_K/IQ2_XXS, GEMM/softmax/rms_norm/attention/MoE-гейт на f32, таблицы IQ2 | не читает файлы, не держит состояние |
-| `fulcrum-runtime` | `llama.rs`, `lib.rs` | `LlamaConfig` из метаданных, `Weight`, `LlamaModel`: загрузка, KV-cache, `forward`, `eval_tokens`, сэмплинг; плюс мини-GPT эталон E2 | не парсит CLI-аргументы |
+| `fulcrum-runtime` | `llama.rs`, `backend.rs`, `hip.rs`, `lib.rs` | `LlamaConfig` из метаданных, `Weight`, `LlamaModel`: загрузка, KV-cache, `forward`, `eval_tokens`, сэмплинг; шов бэкендов (`Gemv`, `Backend`, `CpuBackend`) и `HipBackend`; плюс мини-GPT эталон E2 | не парсит CLI-аргументы |
+| `fulcrum-hip` | `lib.rs` | HIP через `dlopen`: устройства, память, модули, запуск ядер; ничего не знает про GGUF | не линкуется с ROCm, не решает, что считать |
 | `fulcrum-server` | `lib.rs` | сбор метрик (GPU/CPU/RAM/uptime), HTML за <8 КБ, `/api/stats`, `/health` | не трогает модель |
 | `fulcrum-cli` | `main.rs` | разбор аргументов, все команды, форматирование вывода | не содержит математики |
 
@@ -153,6 +155,11 @@ Weight { dtype, in_dim, out_dim, row_bytes, abs_offset }   // runtime/llama.rs
 Одна и та же функция обслуживает `token_embd`, `q/k/v`, `Wo`, `Wg/Wu/Wd` и
 `Wout` — матриц разных типов в одном файле сколько угодно.
 
+С E4 этот участок спрятан за трейтом: `dequant_row` живёт в
+`runtime/src/backend.rs` и вызывается `CpuBackend`; `HipBackend` делает то же
+самое на GPU. Модель передаёт бэкенду `Gemv { name, dtype, rows, row_bytes,
+n_out, x }` и не знает, где считается. Подробности — [HIP.md](HIP.md).
+
 ### 5.3 KV-cache и GQA
 
 ```
@@ -217,7 +224,8 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 
 1. распараллелить `gemv` по строкам через `std::thread::scope` (ожидаемо ×N ядер);
 2. деквант блока один раз для нескольких выходных строк (переиспользование `h`);
-3. целевой `#[cfg(target_arch)]` SIMD/`f32x8`; на x86 — AVX2, на gfx906 — HIP-ядро E4.
+3. целевой `#[cfg(target_arch)]` SIMD/`f32x8`; на x86 — AVX2, на gfx906 — HIP-ядро
+   (E4-а: ядро и проводка есть, на железе не измерялось — [HIP.md](HIP.md)).
 
 ---
 
@@ -240,7 +248,8 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 |---|---|
 | `fulcrum inspect <gguf>` | шапка, метаданные, таблица тензоров |
 | `fulcrum tokenize <gguf> <text>` | id + куски |
-| `fulcrum generate <gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy] [--ctx N] [--show-ids]` | генерация |
+| `fulcrum generate <gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy] [--ctx N] [--show-ids] [--backend cpu\|hip\|auto] [--hsaco FILE]` | генерация |
+| `fulcrum devices` | что видит HIP: библиотека, устройства, VRAM, версия (без GPU — объяснение) |
 | `fulcrum logits <gguf> <id,id,…>` | отладка: `ids:`, `first8:`, `top5:` — сверка с эталоном |
 | `fulcrum tensor <gguf> <name> [row]` | отладка: деквант строки тензора (mean/std/first8) |
 | `fulcrum serve [addr]` | монитор на `0.0.0.0:8090`: `/`, `/api/stats`, `/health` |
@@ -282,7 +291,7 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 
 ---
 
-## 11. Куда встраивается GPU (E4)
+## 11. Куда встроен GPU (E4-а)
 
 Точки расширения выбраны так, чтобы CPU-путь остался эталоном:
 
@@ -292,9 +301,9 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
                  └──────────────┬───────────────┘
                                 │  gemv(w, x, y) / attention(...)
                  ┌──────────────▼───────────────┐
-                 │  trait Backend               │   ← появится в E4
+                 │  trait Backend               │   ← E4-а: есть gemv
                  │    fn gemv(&self, …)         │
-                 │    fn attention(&self, …)    │
+                 │    fn attention(&self, …)    │   ← E4-в, ещё нет
                  ├───────────────┬──────────────┤
                  │ CpuBackend    │ HipBackend   │
                  │ (текущий код) │ dlopen(libamdhip64.so), hsaco
@@ -306,6 +315,12 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 (3) каждое GPU-ядро обязано давать расхождение с CPU-эталоном в заданном
 допуске — иначе не мержится; (4) дефолт остаётся CPU, GPU — по флагу.
 
+Состояние на E4-а: сделаны (1) и (4) полностью, (3) — на поддельной
+`libamdhip64.so` (паритет `1e-6` против CPU, тот же top-1), (2) — скалярное
+ядро `gemv_f32` (`crates/fulcrum-runtime/kernels/hip/gemv_f32.hip`), на железе
+не проверено. Квантованный GEMV и attention — E4-б/в. Детали —
+[HIP.md](HIP.md).
+
 ---
 
 ## 12. Ограничения текущей версии
@@ -315,6 +330,8 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 * нет батчинга, стриминга (SSE), отмены генерации, `--parallel`;
 * сервер не отдаёт модель — только метрики;
 * скорость ~0.3 ток/с — это эталон, а не продукт;
+* GPU: только плотный `F32` и только GEMV; квантованный GEMV, attention и
+  KV-cache в VRAM — не сделаны, на реальной карте путь не запускался ([HIP.md](HIP.md));
 * модель читается в RAM целиком (mmap не используется: `std` без `unsafe`).
 
 ---
@@ -343,7 +360,9 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
     ├── fulcrum-gguf/          # читатель GGUF v3            (+ tests/parse.rs)
     ├── fulcrum-tokenizer/     # SPM                          (+ tests/edges.rs)
     ├── fulcrum-kernels/       # деквант + CPU-ядра (f32)      (+ tests/golden_dequant.rs)
-    ├── fulcrum-runtime/       # forward Llama + KV-cache      (+ tests/forward.rs)
+    ├── fulcrum-runtime/       # forward Llama + KV-cache + бэкенды (+ tests/forward.rs, backends.rs)
+    │                          # kernels/hip/gemv_f32.hip — ядро gfx906
+    ├── fulcrum-hip/           # HIP через dlopen (без ROCm в сборке) (+ tests/stub.rs)
     ├── fulcrum-server/        # веб-монитор                   (+ tests/http_edges.rs)
     ├── fulcrum-cli/           # бинарь fulcrum                (+ tests/cli.rs, golden_forward.rs)
     └── fulcrum-testkit/       # тестовый каркас: GgufBuilder, Synth (dev-only, в релиз не входит)

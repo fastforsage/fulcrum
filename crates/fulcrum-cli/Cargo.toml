@@ -16,6 +16,7 @@ fulcrum-gguf = { path = "../fulcrum-gguf" }
 fulcrum-tokenizer = { path = "../fulcrum-tokenizer" }
 fulcrum-kernels = { path = "../fulcrum-kernels" }
 fulcrum-runtime = { path = "../fulcrum-runtime" }
+fulcrum-hip = { path = "../fulcrum-hip" }
 fulcrum-server = { path = "../fulcrum-server" }
 
 [dev-dependencies]

@@ -1,0 +1,741 @@
+//! HIP через `dlopen` — без ROCm на этапе сборки.
+//!
+//! Зачем так: движок должен собираться и работать на машине **без** ROCm
+//! (`cargo build --release` на чистом образе, Docker на musl, CI без GPU).
+//! Поэтому `libamdhip64.so` не линкуется, а ищется в рантайме: если её нет —
+//! возвращаем понятную ошибку, и CPU-путь продолжает работать.
+//!
+//! Что здесь есть:
+//! * `Hip::load` — открыть библиотеку, разрешить символы, позвать `hipInit`;
+//! * `Hip::probe` — версия рантайма, список устройств (имя, CU/CU, VRAM);
+//! * `Buffer`/`Module`/`Kernel` — память, HSACO-модуль, запуск ядра;
+//! * ошибки на русском с именем функции и текстом из `hipGetErrorString`.
+//!
+//! Чего здесь нет: самих ядер. Код для gfx906 собирается `hipcc --genco`
+//! в `.hsaco` и грузится через `Hip::module` (см. docs/HIP.md).
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::fmt;
+
+// ------------------------------------------------------------------ dlopen
+
+const RTLD_NOW: i32 = 2;
+const RTLD_GLOBAL: i32 = 0x100;
+
+#[cfg_attr(target_env = "gnu", link(name = "dl"))]
+extern "C" {
+    fn dlopen(file: *const c_char, mode: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+    fn dlerror() -> *mut c_char;
+}
+
+/// Что не так с HIP. Все варианты — «мягкие»: вызывающий решает, падать или
+/// откатываться на CPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// Библиотека не найдена ни по одному из путей.
+    LibNotFound { candidates: Vec<String> },
+    /// Библиотека есть, но не открылась (нет зависимостей, битый файл).
+    OpenFailed { lib: String, reason: String },
+    /// Открылась, но в ней нет нужных символов — это не HIP или версия не та.
+    MissingSymbols { lib: String, missing: Vec<&'static str> },
+    /// `hipInit`/`hipGetDeviceCount` и т.п. вернули ошибку.
+    Call { func: &'static str, code: i32, msg: String },
+    /// Устройств нет (например, контейнер без `/dev/kfd`).
+    NoDevices,
+    /// Модуль/ядро не загрузились.
+    Module(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::LibNotFound { candidates } => write!(
+                f,
+                "libamdhip64.so не найдена (искали: {}). GPU-путь выключен, CPU работает. \
+                 Укажите путь явно: FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so",
+                candidates.join(", ")
+            ),
+            Error::OpenFailed { lib, reason } => {
+                write!(f, "не удалось открыть {lib}: {reason}")
+            }
+            Error::MissingSymbols { lib, missing } => write!(
+                f,
+                "в {lib} нет символов HIP: {} — это не libamdhip64 или слишком старая сборка",
+                missing.join(", ")
+            ),
+            Error::Call { func, code, msg } => {
+                write!(f, "{func} вернула {code} ({msg})")
+            }
+            Error::NoDevices => write!(
+                f,
+                "HIP-устройств нет (нет /dev/kfd или драйвера amdgpu). CPU работает"
+            ),
+            Error::Module(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+// ------------------------------------------------------------- HIP-функции
+
+type HipError = i32;
+type HipModule = *mut c_void;
+type HipFunction = *mut c_void;
+type HipStream = *mut c_void;
+
+/// `hipMemcpyKind`: 1 = host→device, 2 = device→host.
+const MEMCPY_H2D: i32 = 1;
+const MEMCPY_D2H: i32 = 2;
+
+/// Атрибуты из `hipDeviceAttribute_t` (значения стабильны с HIP 3).
+const ATTR_MAX_THREADS_PER_BLOCK: i32 = 1;
+const ATTR_WARP_SIZE: i32 = 10;
+const ATTR_CLOCK_RATE: i32 = 13;
+const ATTR_MULTIPROCESSOR_COUNT: i32 = 16;
+
+/// Обязательные символы: без любого из них путь бесполезен.
+const REQUIRED: &[&str] = &[
+    "hipInit",
+    "hipRuntimeGetVersion",
+    "hipGetErrorString",
+    "hipGetLastError",
+    "hipGetDeviceCount",
+    "hipDeviceGetName",
+    "hipDeviceGetAttribute",
+    "hipMemGetInfo",
+    "hipMalloc",
+    "hipFree",
+    "hipMemcpy",
+    "hipDeviceSynchronize",
+    "hipModuleLoadData",
+    "hipModuleUnload",
+    "hipModuleGetFunction",
+    "hipModuleLaunchKernel",
+];
+
+type FnInit = unsafe extern "C" fn(u32) -> HipError;
+type FnRuntimeVersion = unsafe extern "C" fn(*mut i32) -> HipError;
+type FnErrorString = unsafe extern "C" fn(HipError) -> *const c_char;
+type FnLastError = unsafe extern "C" fn() -> HipError;
+type FnDeviceCount = unsafe extern "C" fn(*mut i32) -> HipError;
+type FnDeviceName = unsafe extern "C" fn(*mut c_char, i32, i32) -> HipError;
+type FnDeviceAttr = unsafe extern "C" fn(*mut i32, i32, i32) -> HipError;
+type FnMemInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> HipError;
+type FnMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> HipError;
+type FnFree = unsafe extern "C" fn(*mut c_void) -> HipError;
+type FnMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> HipError;
+type FnSync = unsafe extern "C" fn() -> HipError;
+type FnModuleLoad = unsafe extern "C" fn(*mut HipModule, *const c_void) -> HipError;
+type FnModuleUnload = unsafe extern "C" fn(HipModule) -> HipError;
+type FnGetFunction = unsafe extern "C" fn(*mut HipFunction, HipModule, *const c_char) -> HipError;
+pub type FnLaunch = unsafe extern "C" fn(
+    HipFunction,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    HipStream,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> HipError;
+
+struct Fns {
+    error_string: FnErrorString,
+    last_error: FnLastError,
+    device_count: FnDeviceCount,
+    device_name: FnDeviceName,
+    device_attr: FnDeviceAttr,
+    mem_info: FnMemInfo,
+    malloc: FnMalloc,
+    free: FnFree,
+    memcpy: FnMemcpy,
+    sync: FnSync,
+    module_load: FnModuleLoad,
+    module_unload: FnModuleUnload,
+    get_function: FnGetFunction,
+    launch: FnLaunch,
+}
+
+/// Открытая библиотека HIP.
+pub struct Hip {
+    /// Хэндл dlopen держим, чтобы библиотека не выгрузилась (см. комментарий
+    /// про отсутствие `dlclose` ниже).
+    #[allow(dead_code)]
+    handle: *mut c_void,
+    lib: String,
+    f: Fns,
+    /// Версия рантайма (как `HIP_VERSION`), если её отдаёт библиотека.
+    pub runtime_version: Option<i32>,
+    device_count: i32,
+}
+
+// Библиотека HIP потокобезопасна сама по себе; указатели на функции неизменны.
+unsafe impl Send for Hip {}
+unsafe impl Sync for Hip {}
+
+impl fmt::Debug for Hip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hip")
+            .field("lib", &self.lib)
+            .field("runtime_version", &self.runtime_version)
+            .field("device_count", &self.device_count)
+            .finish()
+    }
+}
+
+/// Кандидаты на `libamdhip64.so` в порядке проверки.
+fn candidates() -> Vec<String> {
+    if let Ok(p) = std::env::var("FULCRUM_HIP_LIB") {
+        if !p.is_empty() {
+            return vec![p];
+        }
+    }
+    vec![
+        "libamdhip64.so".to_string(),
+        "libamdhip64.so.7".to_string(),
+        "libamdhip64.so.6".to_string(),
+        "libamdhip64.so.5".to_string(),
+        "/opt/rocm/lib/libamdhip64.so".to_string(),
+    ]
+}
+
+impl Hip {
+    /// Загрузить HIP: `FULCRUM_HIP_LIB`, затем стандартные имена и `/opt/rocm`.
+    pub fn load() -> Result<Hip, Error> {
+        let cands = candidates();
+        let mut last: Option<Error> = None;
+        for lib in &cands {
+            match Hip::load_lib(lib) {
+                Ok(h) => return Ok(h),
+                // «нет символов» — это чужая библиотека; пробуем дальше, но
+                // причину запомним: она полезнее, чем «не найдена»
+                Err(e @ Error::MissingSymbols { .. }) => last = Some(e),
+                Err(e) => {
+                    if last.is_none() {
+                        last = Some(e);
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or(Error::LibNotFound { candidates: cands }))
+    }
+
+    /// Загрузить конкретную библиотеку (для тестов и `FULCRUM_HIP_LIB`).
+    pub fn load_lib(path: &str) -> Result<Hip, Error> {
+        let cpath = CString::new(path).map_err(|_| Error::OpenFailed {
+            lib: path.to_string(),
+            reason: "в пути есть нулевой байт".to_string(),
+        })?;
+        // SAFETY: dlopen ожидает C-строку; RTLD_NOW|RTLD_GLOBAL — стандартный
+        // режим для драйверных библиотек (нужны символы из зависимостей).
+        let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+        if handle.is_null() {
+            let reason = unsafe { dl_error() }.unwrap_or_else(|| "dlopen вернул NULL".to_string());
+            // отличаем «нет файла» от «файл есть, но не открылся»
+            return Err(if reason.contains("No such file") || reason.contains("not found") {
+                Error::LibNotFound { candidates: vec![path.to_string()] }
+            } else {
+                Error::OpenFailed { lib: path.to_string(), reason }
+            });
+        }
+
+        // Сначала проверяем наличие всех обязательных символов: так ошибка
+        // перечисляет сразу всё, что не так, а не первое попавшееся.
+        let mut missing = Vec::new();
+        for name in REQUIRED {
+            if unsafe { dl_sym(handle, name) }.is_none() {
+                missing.push(*name);
+            }
+        }
+        if !missing.is_empty() {
+            // SAFETY: handle открыт выше и ещё не закрыт — закрываем, чтобы не течь
+            unsafe {
+                dlclose(handle);
+            }
+            return Err(Error::MissingSymbols { lib: path.to_string(), missing });
+        }
+
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let p = unsafe { dl_sym(handle, $name) }.expect("наличие проверено выше");
+                // SAFETY: сигнатуры объявлены в hip_runtime_api.h; проверить тип
+                // в рантайме нельзя — это контракт ABI HIP, и его нарушение
+                // возможно только на несовместимой библиотеке.
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(p) }
+            }};
+        }
+
+        let f = Fns {
+            error_string: sym!("hipGetErrorString", FnErrorString),
+            last_error: sym!("hipGetLastError", FnLastError),
+            device_count: sym!("hipGetDeviceCount", FnDeviceCount),
+            device_name: sym!("hipDeviceGetName", FnDeviceName),
+            device_attr: sym!("hipDeviceGetAttribute", FnDeviceAttr),
+            mem_info: sym!("hipMemGetInfo", FnMemInfo),
+            malloc: sym!("hipMalloc", FnMalloc),
+            free: sym!("hipFree", FnFree),
+            memcpy: sym!("hipMemcpy", FnMemcpy),
+            sync: sym!("hipDeviceSynchronize", FnSync),
+            module_load: sym!("hipModuleLoadData", FnModuleLoad),
+            module_unload: sym!("hipModuleUnload", FnModuleUnload),
+            get_function: sym!("hipModuleGetFunction", FnGetFunction),
+            launch: sym!("hipModuleLaunchKernel", FnLaunch),
+        };
+        let init: FnInit = sym!("hipInit", FnInit);
+        let version_fn: FnRuntimeVersion = sym!("hipRuntimeGetVersion", FnRuntimeVersion);
+
+        let mut hip = Hip { handle, lib: path.to_string(), f, runtime_version: None, device_count: 0 };
+
+        // SAFETY: сигнатуры совпадают с HIP; 0 — флаги «по умолчанию».
+        let rc = unsafe { init(0) };
+        if rc != 0 {
+            return Err(hip.call_error("hipInit", rc));
+        }
+        let mut version = 0i32;
+        // SAFETY: указатель на локальную переменную, HIP пишет туда одно int.
+        if unsafe { version_fn(&mut version) } == 0 {
+            hip.runtime_version = Some(version);
+        }
+        let mut count = 0i32;
+        // SAFETY: то же — out-параметр.
+        let rc = unsafe { (hip.f.device_count)(&mut count) };
+        if rc != 0 {
+            return Err(hip.call_error("hipGetDeviceCount", rc));
+        }
+        hip.device_count = count;
+        Ok(hip)
+    }
+
+    /// Путь, с которого загрузились.
+    pub fn lib_path(&self) -> &str {
+        &self.lib
+    }
+
+    /// Версия в виде «6.1.2», если известна.
+    pub fn version_string(&self) -> Option<String> {
+        self.runtime_version.map(|v| {
+            format!("{}.{}.{}", v / 10000000, (v / 100000) % 100, v % 100000)
+        })
+    }
+
+    /// Сколько устройств видит рантайм.
+    pub fn device_count(&self) -> i32 {
+        self.device_count
+    }
+
+    fn call_error(&self, func: &'static str, code: i32) -> Error {
+        let mut msg = format!("код {code}");
+        // SAFETY: hipGetErrorString возвращает статическую C-строку.
+        let p = unsafe { (self.f.error_string)(code) };
+        if !p.is_null() {
+            if let Ok(s) = unsafe { CStr::from_ptr(p) }.to_str() {
+                msg = s.to_string();
+            }
+        }
+        let _ = unsafe { (self.f.last_error)() };
+        Error::Call { func, code, msg }
+    }
+
+    /// Список устройств: имя, CU, warp, частота, VRAM.
+    pub fn devices(&self) -> Result<Vec<DeviceInfo>, Error> {
+        if self.device_count <= 0 {
+            return Err(Error::NoDevices);
+        }
+        let mut out = Vec::with_capacity(self.device_count as usize);
+        for i in 0..self.device_count {
+            let mut name = [0 as c_char; 256];
+            // SAFETY: буфер принадлежит нам, длина передана честно.
+            let rc = unsafe { (self.f.device_name)(name.as_mut_ptr(), 256, i) };
+            if rc != 0 {
+                return Err(self.call_error("hipDeviceGetName", rc));
+            }
+            // SAFETY: HIP гарантирует NUL-терминацию в пределах буфера.
+            let name = unsafe { CStr::from_ptr(name.as_ptr()) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+
+            let attr = |a: i32| -> i32 {
+                let mut v = 0i32;
+                // SAFETY: out-параметр типа int.
+                if unsafe { (self.f.device_attr)(&mut v, a, i) } == 0 {
+                    v
+                } else {
+                    0
+                }
+            };
+            let (mut free, mut total) = (0usize, 0usize);
+            // SAFETY: два out-параметра size_t, оба локальные.
+            let rc = unsafe { (self.f.mem_info)(&mut free, &mut total) };
+            if rc != 0 {
+                return Err(self.call_error("hipMemGetInfo", rc));
+            }
+            out.push(DeviceInfo {
+                index: i,
+                name,
+                multiprocessors: attr(ATTR_MULTIPROCESSOR_COUNT),
+                max_threads_per_block: attr(ATTR_MAX_THREADS_PER_BLOCK),
+                warp_size: attr(ATTR_WARP_SIZE),
+                clock_khz: attr(ATTR_CLOCK_RATE),
+                vram_total: total,
+                vram_free: free,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Выделить память на устройстве.
+    pub fn alloc(&self, bytes: usize) -> Result<Buffer, Error> {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        // SAFETY: out-параметр; HIP либо вернёт указатель, либо код ошибки.
+        let rc = unsafe { (self.f.malloc)(&mut p, bytes.max(1)) };
+        if rc != 0 || p.is_null() {
+            return Err(self.call_error("hipMalloc", rc));
+        }
+        Ok(Buffer { ptr: p, size: bytes, free: self.f.free })
+    }
+
+    /// host → device.
+    pub fn copy_h2d(&self, dst: &Buffer, src: &[u8]) -> Result<(), Error> {
+        if src.len() > dst.size {
+            return Err(Error::Module(format!(
+                "copy_h2d: {} байт не влезает в буфер на {}",
+                src.len(),
+                dst.size
+            )));
+        }
+        // SAFETY: dst.ptr валиден и >= src.len(), src — живой срез.
+        let rc = unsafe {
+            (self.f.memcpy)(dst.ptr, src.as_ptr() as *const c_void, src.len(), MEMCPY_H2D)
+        };
+        if rc != 0 {
+            return Err(self.call_error("hipMemcpy(H2D)", rc));
+        }
+        Ok(())
+    }
+
+    /// device → host.
+    pub fn copy_d2h(&self, dst: &mut [u8], src: &Buffer) -> Result<(), Error> {
+        if dst.len() > src.size {
+            return Err(Error::Module(format!(
+                "copy_d2h: {} байт больше буфера {}",
+                dst.len(),
+                src.size
+            )));
+        }
+        // SAFETY: границы проверены выше, оба буфера живые.
+        let rc = unsafe {
+            (self.f.memcpy)(dst.as_mut_ptr() as *mut c_void, src.ptr, dst.len(), MEMCPY_D2H)
+        };
+        if rc != 0 {
+            return Err(self.call_error("hipMemcpy(D2H)", rc));
+        }
+        Ok(())
+    }
+
+    /// Дождаться выполнения всех ядер в очереди по умолчанию.
+    pub fn sync(&self) -> Result<(), Error> {
+        // SAFETY: без аргументов.
+        let rc = unsafe { (self.f.sync)() };
+        if rc != 0 {
+            return Err(self.call_error("hipDeviceSynchronize", rc));
+        }
+        Ok(())
+    }
+
+    /// Загрузить HSACO-код (`.hsaco`, gfx906) как модуль.
+    pub fn module(&self, image: &[u8]) -> Result<Module, Error> {
+        if image.is_empty() {
+            return Err(Error::Module("пустой HSACO-образ".to_string()));
+        }
+        let mut m: HipModule = std::ptr::null_mut();
+        // SAFETY: HIP читает образ синхронно при загрузке; образ остаётся жив
+        // на всё время вызова.
+        let rc = unsafe { (self.f.module_load)(&mut m, image.as_ptr() as *const c_void) };
+        if rc != 0 || m.is_null() {
+            return Err(self.call_error("hipModuleLoadData", rc));
+        }
+        Ok(Module {
+            handle: m,
+            unload: self.f.module_unload,
+            get_function: self.f.get_function,
+            launch: self.f.launch,
+        })
+    }
+}
+
+// Библиотеку HIP намеренно **не выгружаем**.
+//
+// `dlclose` здесь — источник SIGSEGV: `Buffer`, `Module` и `Kernel` держат
+// указатели на функции из этой библиотеки и переживают `Hip` (например, кэш
+// буферов в `HipBackend` уничтожается после поля с рантаймом). Выгружать
+// драйверную библиотеку, пока живы её объекты, нельзя, а порядок разрушения
+// полей задаёт компилятор. Поэтому, как и CUDA-рантайм, оставляем библиотеку
+// загруженной до конца процесса — ОС освободит её сама.
+impl Hip {
+    /// Явная выгрузка не поддерживается, но метод есть для читаемости кода,
+    /// который ожидает «закрыть рантайм».
+    pub fn leak_library(&self) {}
+}
+
+/// Описание устройства.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub index: i32,
+    pub name: String,
+    pub multiprocessors: i32,
+    pub max_threads_per_block: i32,
+    pub warp_size: i32,
+    pub clock_khz: i32,
+    pub vram_total: usize,
+    pub vram_free: usize,
+}
+
+impl DeviceInfo {
+    /// Грубая оценка: пиковый FP32 ≈ 2 × CU × 64 × 2 × частота (FMA = 2 flop).
+    pub fn fp32_gflops(&self) -> f64 {
+        let lanes = self.max_threads_per_block.min(256) as f64;
+        let cu = self.multiprocessors as f64;
+        let clk = self.clock_khz as f64 * 1e3;
+        if cu <= 0.0 || clk <= 0.0 {
+            return 0.0;
+        }
+        // gfx906: 64 FP32-линии на CU
+        let per_cu = 64f64.max(lanes / 4.0);
+        2.0 * cu * per_cu * clk / 1e9
+    }
+}
+
+/// Буфер в памяти устройства; освобождается в `Drop`.
+pub struct Buffer {
+    ptr: *mut c_void,
+    size: usize,
+    free: FnFree,
+}
+
+// SAFETY: указатель на память устройства, к которой обращается только HIP;
+// сам по себе он не даёт доступа к памяти процесса. Синхронизацию вызовов
+// делает наш кэш буферов (Mutex в HipBackend).
+unsafe impl Send for Buffer {}
+unsafe impl Sync for Buffer {}
+
+impl fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Buffer({:p}, {} Б)", self.ptr, self.size)
+    }
+}
+
+impl Buffer {
+    pub fn len(&self) -> usize {
+        self.size
+    }
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    /// Адрес памяти устройства — нужен как аргумент ядра
+    /// (`hipModuleLaunchKernel` принимает именно указатели).
+    pub fn device_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: ptr получен из hipMalloc этого же рантайма.
+            unsafe {
+                (self.free)(self.ptr);
+            }
+        }
+    }
+}
+
+/// Загруженный HSACO-модуль.
+pub struct Module {
+    handle: HipModule,
+    unload: FnModuleUnload,
+    get_function: FnGetFunction,
+    launch: FnLaunch,
+}
+
+// HIP-хэндлы неизменяемы после создания, а вызовы HIP потокобезопасны
+// (это гарантирует сам рантайм: у него внутренняя синхронизация).
+unsafe impl Send for Module {}
+unsafe impl Sync for Module {}
+
+impl fmt::Debug for Module {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Module({:p})", self.handle)
+    }
+}
+
+impl Module {
+    /// Найти ядро по имени (extern "C" в исходнике ядра).
+    pub fn kernel(&self, name: &str) -> Result<Kernel, Error> {
+        let cname = CString::new(name).map_err(|_| Error::Module("имя ядра с NUL".into()))?;
+        let mut f: HipFunction = std::ptr::null_mut();
+        // SAFETY: строковое имя живёт до конца вызова.
+        let rc = unsafe { (self.get_function)(&mut f, self.handle, cname.as_ptr()) };
+        if rc != 0 || f.is_null() {
+            return Err(Error::Module(format!(
+                "в модуле нет ядра «{name}» (код {rc}); соберён ли .hsaco под gfx906?"
+            )));
+        }
+        Ok(Kernel { func: f, launch: self.launch })
+    }
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: handle получен из hipModuleLoadData.
+            unsafe {
+                (self.unload)(self.handle);
+            }
+        }
+    }
+}
+
+/// Ядро из модуля.
+#[derive(Debug, Clone, Copy)]
+pub struct Kernel {
+    func: HipFunction,
+    launch: FnLaunch,
+}
+
+unsafe impl Send for Kernel {}
+unsafe impl Sync for Kernel {}
+
+impl Kernel {
+    /// Запустить ядро. `params` — массив указателей на аргументы (как в HIP C).
+    ///
+    /// ```ignore
+    /// let mut p_w = w.as_ptr(); let mut p_n = 64i32;
+    /// let mut params = [&mut p_w as *mut _ as *mut c_void, &mut p_n as *mut _ as *mut c_void];
+    /// kern.launch((64, 1, 1), (1, 1, 1), 0, &mut params)?;
+    /// ```
+    pub fn launch(
+        &self,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared: u32,
+        params: &mut [*mut c_void],
+    ) -> Result<(), Error> {
+        // SAFETY: все аргументы — значения; params живёт на время вызова.
+        let rc = unsafe {
+            (self.launch)(
+                self.func,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                shared,
+                std::ptr::null_mut(),
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(Error::Call {
+                func: "hipModuleLaunchKernel",
+                code: rc,
+                msg: format!("запуск ядра отклонён (код {rc})"),
+            });
+        }
+        Ok(())
+    }
+}
+
+// --------------------------------------------------------------- утилиты dl
+
+unsafe fn dl_error() -> Option<String> {
+    // SAFETY: dlerror возвращает C-строку или NULL и сбрасывает состояние.
+    let p = unsafe { dlerror() };
+    if p.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().trim().to_string())
+}
+
+unsafe fn dl_sym(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
+    let cname = CString::new(name).ok()?;
+    // SAFETY: handle открыт dlopen, имя — валидная C-строка.
+    let p = unsafe { dlsym(handle, cname.as_ptr()) };
+    if p.is_null() {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+/// Есть ли вообще смысл пытаться (быстрый тест для CLI и логов).
+pub fn available() -> Result<Hip, Error> {
+    Hip::load()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_library_is_a_soft_error() {
+        let e = Hip::load_lib("/nonexistent/libamdhip64.so").unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("не найдена") || msg.contains("не удалось открыть"),
+            "неожиданная ошибка: {msg}"
+        );
+    }
+
+    #[test]
+    fn foreign_library_reports_missing_symbols() {
+        // libc точно есть, но HIP-символов в ней нет — сообщение должно быть
+        // про символы, а не про «библиотека не найдена»
+        let e = Hip::load_lib("libc.so.6").unwrap_err();
+        match e {
+            Error::MissingSymbols { ref missing, .. } => {
+                assert!(missing.contains(&"hipInit"), "{missing:?}");
+                assert!(e.to_string().contains("символов HIP"));
+            }
+            // на musl/иной libc файла может не быть — тогда это LibNotFound
+            Error::LibNotFound { .. } => {}
+            other => panic!("ожидали MissingSymbols, получили {other:?}"),
+        }
+    }
+
+    #[test]
+    fn version_decoding() {
+        // 6.1.2 в терминах HIP_VERSION
+        let v = 6 * 10_000_000 + 1 * 100_000 + 2;
+        assert_eq!(
+            format!("{}.{}.{}", v / 10000000, (v / 100000) % 100, v % 100000),
+            "6.1.2"
+        );
+    }
+
+    #[test]
+    fn fp32_estimate_is_sane_for_mi50() {
+        // MI50: 60 CU, 1725 МГц → ~13.3 TFLOPS FP32
+        let d = DeviceInfo {
+            index: 0,
+            name: "MI50".into(),
+            multiprocessors: 60,
+            max_threads_per_block: 1024,
+            warp_size: 64,
+            clock_khz: 1_725_000,
+            vram_total: 32 << 30,
+            vram_free: 30 << 30,
+        };
+        let g = d.fp32_gflops();
+        assert!((12_000.0..15_000.0).contains(&g), "оценка {g} Гфлоп/с");
+    }
+}

@@ -6,6 +6,8 @@
 //! придут с mmap-весами следующим кирпичом. Правильность: сверка
 //! кэшного прогона с прогоном «с нуля» и детерминированный greedy.
 
+pub mod backend;
+pub mod hip;
 pub mod llama;
 
 use fulcrum_kernels::{attention_f32, rms_norm};
