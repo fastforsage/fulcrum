@@ -1,14 +1,18 @@
-//! HIP-бэкенд (E4-а): GEMV на устройстве через `dlopen`-обвязку `fulcrum-hip`.
+//! HIP-бэкенд (E4-а/б): GEMV на устройстве через `dlopen`-обвязку `fulcrum-hip`.
 //!
 //! Что делает:
 //! * при открытии — находит `libamdhip64.so`, берёт устройство 0, грузит
 //!   HSACO-модуль (`hipModuleLoadData`) и достаёт из него ядро `gemv_f32`;
-//! * на каждый `gemv` — загружает веса в VRAM **один раз** (кэш по адресу
-//!   тензора: модель в памяти не двигается), гоняет ядро, читает результат.
+//! * на каждый `gemv` — держит веса в VRAM: загрузка один раз, повторные токены
+//!   платят только за `x`, запуск ядра и чтение `y`.
 //!
-//! Что пока не делает (E4-б): квантованные ядра. Сейчас `supports` true только
-//! для `F32`, поэтому загрузка квантованной модели с `--backend hip` честно
-//! откажется с текстом «hip не умеет Q4_K …», а не посчитает мусор.
+//! Квантованные веса (E4-б) на первом токене деквантуются **на CPU** в плотный
+//! f32 и уезжают в VRAM ([`docs/HIP.md`] §7). Это честный компромисс: ядро
+//! декванта ещё не написано, зато загрузка квантованной модели на GPU уже
+//! работает и проверяется паритетом с CPU. Плата — VRAM: `n_out·n_in·4` байт на
+//! матрицу, поэтому кэш ограничен бюджетом ([`DEFAULT_VRAM_MB`],
+//! `FULCRUM_VRAM_MB`), а матрицы, которые в бюджет не влезли, считаются через
+//! стейджинг-буфер без кэширования (медленнее, но корректно).
 //!
 //! ABI ядра `gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out)`:
 //! `grid = ceil(n_out / 64)`, `block = 64`, одна рабочая единица на строку,
@@ -16,28 +20,126 @@
 //! заглушке `crates/fulcrum-testkit/src/hip_stub.c`, поэтому проводка
 //! проверяется в CI без видеокарты.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use fulcrum_gguf::DType;
 use fulcrum_hip::{Buffer, DeviceInfo, Hip, Kernel, Module};
 
-use crate::backend::{Backend, Gemv};
+use crate::backend::{dequant_row, dequant_supported, Backend, Gemv};
 
 /// Ядро в HSACO и размер блока (кратен волне gfx906: 64).
 pub const KERNEL_NAME: &str = "gemv_f32";
 pub const BLOCK: u32 = 64;
 
-/// Кэш буферов устройства.
-#[derive(Default)]
+/// Сколько VRAM разрешено занять кэшу весов по умолчанию (МиБ).
+/// Переопределяется переменной окружения `FULCRUM_VRAM_MB`.
+pub const DEFAULT_VRAM_MB: usize = 4096;
+
+/// Ключ кэша: (адрес весов в памяти модели, длина, формат).
+///
+/// Адрес годится, потому что `Vec<u8>` с файлом модели создаётся один раз при
+/// загрузке и не перевыделяется: у каждой матрицы свой срез.
+type Key = (usize, usize, u32);
+
+struct Entry {
+    buf: Arc<Buffer>,
+    bytes: usize,
+}
+
+/// Состояние VRAM под один бэкенд.
 struct Cache {
-    /// Веса: (адрес тензора в файле, длина) → буфер в VRAM.
-    weights: HashMap<(usize, usize), Arc<Buffer>>,
+    /// Плотные f32-матрицы в VRAM.
+    weights: HashMap<Key, Entry>,
+    /// Порядок для вытеснения: спереди — самая давняя матрица.
+    order: VecDeque<Key>,
+    used: usize,
+    budget: usize,
+    /// Матрицы, не влезшие в бюджет: один переиспользуемый буфер.
+    staging: Option<(usize, Arc<Buffer>)>,
+    /// Слоты `x` и `y` (размеры меняются только при смене слоя).
     x: Option<(usize, Buffer)>,
     y: Option<(usize, Buffer)>,
+    /// Хост-буфер для декванта (чтобы не выделять десятки МБ на каждый токен).
+    scratch: Vec<f32>,
 }
 
 impl Cache {
+    fn new(budget: usize) -> Cache {
+        Cache {
+            weights: HashMap::new(),
+            order: VecDeque::new(),
+            used: 0,
+            budget,
+            staging: None,
+            x: None,
+            y: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Взять матрицу из кэша (и отметить её как «свежую»).
+    fn get(&mut self, key: &Key) -> Option<Arc<Buffer>> {
+        let buf = self.weights.get(key).map(|e| Arc::clone(&e.buf))?;
+        self.order.retain(|k| k != key);
+        self.order.push_back(*key);
+        Some(buf)
+    }
+
+    /// Вытеснить самые давние матрицы, пока не освободится `bytes`.
+    fn evict_for(&mut self, bytes: usize) {
+        let plan = eviction_plan(&self.order, self.used, self.budget, bytes, |k| {
+            self.weights.get(k).map(|e| e.bytes).unwrap_or(0)
+        });
+        for key in plan {
+            if let Some(e) = self.weights.remove(&key) {
+                self.used -= e.bytes;
+            }
+            self.order.retain(|k| *k != key);
+        }
+    }
+
+    /// Положить плотную f32-матрицу в VRAM: в кэш, если влезает, иначе в
+    /// стейджинг-буфер (считать будет можно, но следующий токен снова пошлёт
+    /// данные по PCIe).
+    fn place(
+        &mut self,
+        key: Key,
+        bytes: usize,
+        hip: &Hip,
+        data: &[u8],
+    ) -> Result<Arc<Buffer>, String> {
+        debug_assert_eq!(bytes, data.len());
+        if bytes <= self.budget {
+            self.evict_for(bytes);
+            if self.used + bytes <= self.budget {
+                let buf = Arc::new(hip.alloc(bytes).map_err(|e| e.to_string())?);
+                hip.copy_h2d(&buf, data).map_err(|e| e.to_string())?;
+                self.used += bytes;
+                self.weights.insert(key, Entry { buf: Arc::clone(&buf), bytes });
+                self.order.push_back(key);
+                return Ok(buf);
+            }
+        }
+        let buf = self.staging(bytes, hip)?;
+        hip.copy_h2d(&buf, data).map_err(|e| e.to_string())?;
+        Ok(buf)
+    }
+
+    fn staging(&mut self, bytes: usize, hip: &Hip) -> Result<Arc<Buffer>, String> {
+        if let Some((cap, buf)) = &self.staging {
+            if *cap >= bytes {
+                return Ok(Arc::clone(buf));
+            }
+        }
+        // Растим с запасом: смена размера — это новая аллокация в VRAM.
+        let cap = bytes.max(1 << 20);
+        let buf = Arc::new(hip.alloc(cap).map_err(|e| e.to_string())?);
+        self.staging = Some((cap, Arc::clone(&buf)));
+        Ok(buf)
+    }
+
+    /// Слот фиксированного размера (x/y): переиспользуется, если размер тот же.
     fn slot<'a>(
         slot: &'a mut Option<(usize, Buffer)>,
         size: usize,
@@ -50,6 +152,30 @@ impl Cache {
         }
         Ok(&slot.as_ref().expect("слот только что заполнен").1)
     }
+}
+
+/// Какие матрицы вытеснить, чтобы освободить `need` байт (чистая арифметика,
+/// поэтому и тестируется без HIP).
+fn eviction_plan(
+    order: &VecDeque<Key>,
+    used: usize,
+    budget: usize,
+    need: usize,
+    size_of: impl Fn(&Key) -> usize,
+) -> Vec<Key> {
+    let mut out = Vec::new();
+    let mut freed = 0usize;
+    if need > budget {
+        return out;
+    }
+    for key in order {
+        if used + need <= budget + freed {
+            break;
+        }
+        freed += size_of(key);
+        out.push(*key);
+    }
+    out
 }
 
 /// GPU-бэкенд.
@@ -67,6 +193,7 @@ impl std::fmt::Debug for HipBackend {
         f.debug_struct("HipBackend")
             .field("device", &self.device.name)
             .field("lib", &self.hip.lib_path())
+            .field("cached_bytes", &self.cached_bytes())
             .finish()
     }
 }
@@ -88,12 +215,45 @@ impl HipBackend {
             .ok_or_else(|| "HIP не вернул ни одного устройства".to_string())?;
         let module = hip.module(hsaco).map_err(|e| e.to_string())?;
         let kernel = module.kernel(KERNEL_NAME).map_err(|e| e.to_string())?;
-        Ok(HipBackend { hip, device, _module: module, kernel, cache: Mutex::new(Cache::default()) })
+        let budget = std::env::var("FULCRUM_VRAM_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_VRAM_MB)
+            * 1024
+            * 1024;
+        Ok(HipBackend {
+            hip,
+            device,
+            _module: module,
+            kernel,
+            cache: Mutex::new(Cache::new(budget)),
+        })
+    }
+
+    /// Ограничить кэш весов (в МиБ). Веса сверх бюджета считаются через
+    /// стейджинг, без кэширования: медленнее, но корректно.
+    pub fn with_vram_budget(self, mb: usize) -> HipBackend {
+        if let Ok(mut c) = self.cache.lock() {
+            c.budget = mb.max(1) * 1024 * 1024;
+            c.evict_for(0);
+        }
+        self
     }
 
     /// Описание устройства (для логов и `fulcrum devices`).
     pub fn device(&self) -> &DeviceInfo {
         &self.device
+    }
+
+    /// Сколько байт весов сейчас лежит в VRAM (для логов и тестов).
+    pub fn cached_bytes(&self) -> usize {
+        self.cache.lock().map(|c| c.used).unwrap_or(0)
+    }
+
+    /// Бюджет кэша весов в байтах.
+    pub fn vram_budget(&self) -> usize {
+        self.cache.lock().map(|c| c.budget).unwrap_or(0)
     }
 
     /// Строка для stderr: «AMD Instinct MI50, 60 CU, 32 ГиБ».
@@ -107,6 +267,30 @@ impl HipBackend {
             self.hip.version_string().unwrap_or_else(|| "?".into()),
         )
     }
+
+    /// Плотные f32-байты матрицы: как есть для F32, деквант для остальных.
+    ///
+    /// Возвращает `None`, если данные остались в `g.rows` (F32 — копировать
+    /// нечего, шлём прямо из памяти модели), и `Some(len)` после декванта в
+    /// `scratch` (тогда вызывающий берёт `&scratch[..len]`).
+    fn dense_prepare(
+        g: &Gemv<'_>,
+        in_dim: usize,
+        scratch: &mut Vec<f32>,
+    ) -> Result<Option<usize>, String> {
+        if g.dtype == DType::F32 {
+            return Ok(None);
+        }
+        let n = g.n_out * in_dim;
+        scratch.clear();
+        scratch.resize(n, 0.0);
+        for (r, chunk) in scratch.chunks_mut(in_dim).enumerate() {
+            let row = &g.rows[r * g.row_bytes..(r + 1) * g.row_bytes];
+            dequant_row(g.dtype, row, chunk)
+                .map_err(|e| format!("{}: строка {r}: {e}", g.name))?;
+        }
+        Ok(Some(n))
+    }
 }
 
 impl Backend for HipBackend {
@@ -115,19 +299,24 @@ impl Backend for HipBackend {
     }
 
     fn supports(&self, dtype: DType) -> bool {
-        // E4-а: только плотный f32 (ядро gemv_f32). Кванты — E4-б.
-        matches!(dtype, DType::F32)
+        // E4-б: поддерживаются все форматы, которые умеет CPU-деквант — веса
+        // деквантуются на CPU и уезжают в VRAM плотными (см. docs/HIP.md §7).
+        dequant_supported(dtype)
     }
 
     fn is_gpu(&self) -> bool {
         true
     }
 
+    fn vram_used(&self) -> usize {
+        self.cached_bytes()
+    }
+
     fn gemv(&self, g: &Gemv<'_>, y: &mut [f32]) -> Result<(), String> {
         g.validate()?;
         if !self.supports(g.dtype) {
             return Err(format!(
-                "{}: на GPU пока только F32 (получено {})",
+                "{}: формат {} не поддержан (см. docs/HIP.md)",
                 g.name,
                 g.dtype.name()
             ));
@@ -136,30 +325,42 @@ impl Backend for HipBackend {
             return Err(format!("{}: y короче, чем n_out", g.name));
         }
 
-        let mut cache = self.cache.lock().map_err(|_| "кэш буферов отравлен".to_string())?;
-        let key = (g.rows.as_ptr() as usize, g.rows.len());
-        let wbuf = match cache.weights.get(&key) {
-            Some(b) => Arc::clone(b),
+        let in_dim = g.in_dim();
+        let key: Key = (g.rows.as_ptr() as usize, g.rows.len(), g.dtype as u32);
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "кэш буферов отравлен".to_string())?;
+
+        let wbuf = match cache.get(&key) {
+            Some(buf) => buf,
             None => {
-                let b = Arc::new(self.hip.alloc(g.rows.len()).map_err(|e| e.to_string())?);
-                self.hip.copy_h2d(&b, g.rows).map_err(|e| e.to_string())?;
-                cache.weights.insert(key, Arc::clone(&b));
-                b
+                let mut scratch = std::mem::take(&mut cache.scratch);
+                let placed = match HipBackend::dense_prepare(g, in_dim, &mut scratch)? {
+                    None => cache.place(key, g.rows.len(), &self.hip, g.rows),
+                    Some(n) => {
+                        let nbytes = n * 4;
+                        cache.place(key, nbytes, &self.hip, as_bytes(&scratch[..n]))
+                    }
+                };
+                cache.scratch = scratch;
+                placed?
             }
         };
 
         let x_bytes = std::mem::size_of_val(g.x);
         let y_bytes = g.n_out * 4;
-        let Cache { x: xslot, y: yslot, .. } = &mut *cache;
-        let xbuf = Cache::slot(xslot, x_bytes, &self.hip)?;
-        self.hip.copy_h2d(xbuf, as_bytes(g.x)).map_err(|e| e.to_string())?;
-        let ybuf = Cache::slot(yslot, y_bytes, &self.hip)?;
+        let xbuf = Cache::slot(&mut cache.x, x_bytes, &self.hip)?;
+        let copied = self.hip.copy_h2d(xbuf, as_bytes(g.x));
+        let xptr = xbuf.device_ptr();
+        copied.map_err(|e| e.to_string())?;
+        let ybuf = Cache::slot(&mut cache.y, y_bytes, &self.hip)?;
 
         // Аргументы ядра: адреса значений (контракт hipModuleLaunchKernel).
         let mut p_w = wbuf.device_ptr();
-        let mut p_x = xbuf.device_ptr();
+        let mut p_x = xptr;
         let mut p_y = ybuf.device_ptr();
-        let mut p_in = g.in_dim() as i32;
+        let mut p_in = in_dim as i32;
         let mut p_out = g.n_out as i32;
         let mut params: [*mut std::ffi::c_void; 5] = [
             &mut p_w as *mut _ as *mut _,
@@ -174,7 +375,7 @@ impl Backend for HipBackend {
             .map_err(|e| format!("{}: {e}", g.name))?;
         self.hip.sync().map_err(|e| e.to_string())?;
         self.hip
-            .copy_d2h(as_bytes_mut(y), ybuf)
+            .copy_d2h(as_bytes_mut(&mut y[..g.n_out]), ybuf)
             .map_err(|e| format!("{}: {e}", g.name))?;
         Ok(())
     }
@@ -208,5 +409,28 @@ mod tests {
             let grid = (n as u32).div_ceil(BLOCK);
             assert!(grid as usize * BLOCK as usize >= n, "n={n}");
         }
+    }
+
+    #[test]
+    fn eviction_frees_the_oldest_first() {
+        let order: VecDeque<Key> = [(0, 0, 0), (1, 0, 0), (2, 0, 0)].into_iter().collect();
+        // бюджет 100, занято 80, нужно ещё 40 → мало вытеснить одну (80+40-20=100)
+        let plan = eviction_plan(&order, 80, 100, 40, |_| 20);
+        assert_eq!(plan, vec![(0, 0, 0)]);
+        // 80 + 60 = 140 > 100: двух по 20 Б хватает (140 − 40 = 100)
+        let plan = eviction_plan(&order, 80, 100, 60, |_| 20);
+        assert_eq!(plan, vec![(0, 0, 0), (1, 0, 0)]);
+        let plan = eviction_plan(&order, 80, 100, 100, |_| 20);
+        assert_eq!(plan, vec![(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
+        // то, что больше бюджета, кэшировать нельзя вообще — план пуст
+        assert!(eviction_plan(&order, 0, 100, 200, |_| 20).is_empty());
+    }
+
+    #[test]
+    fn cache_starts_empty_with_budget() {
+        let c = Cache::new(1024);
+        assert_eq!(c.budget, 1024);
+        assert_eq!(c.used, 0);
+        assert!(c.weights.is_empty());
     }
 }

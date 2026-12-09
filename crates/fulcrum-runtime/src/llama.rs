@@ -286,6 +286,11 @@ impl LlamaModel {
         self.backend.name()
     }
 
+    /// Сколько байт весов сейчас в памяти устройства (CPU — 0).
+    pub fn vram_used(&self) -> usize {
+        self.backend.vram_used()
+    }
+
     /// y = W · x. Работу делает бэкенд; сюда ошибки попадать не должны
     /// (форматы проверены при загрузке), но если попали — честный NaN.
     fn gemv(&self, w: &Weight, x: &[f32], y: &mut [f32]) {

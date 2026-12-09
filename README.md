@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-133%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-141%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -101,7 +101,9 @@
 | сборка без ROCm | работает, ROCm не нужен |
 | `dlopen("libamdhip64.so")`, память, модули, запуск ядра | готово, покрыто тестами на заглушке |
 | `gemv_f32` на gfx906 | написано (`kernels/hip/gemv_f32.hip`), **на железе не проверено** |
-| кванты (Q4_K/…) и attention на GPU | не сделано (E4-б/в) |
+| квантованные веса (Q2_K/Q4_K/Q5_K/IQ2_XXS, F16/BF16) | работают: деквант на CPU → плотный f32 в VRAM, бюджет `--vram-mb` |
+| `fulcrum bench`, приёмка одной командой | готово: `scripts/gpu-acceptance.sh` |
+| attention и KV-cache в VRAM | не сделано (осознанно: <10 % FLOP, см. `docs/HIP.md` §7) |
 
 Подробности, запуск и чек-лист приёмки на карте — [docs/HIP.md](docs/HIP.md).
 
@@ -170,6 +172,13 @@ $BIN devices
 ./scripts/build-hip.sh
 $BIN generate /models/model-f32.gguf "Hello" --backend hip --hsaco target/hip/gemv_f32.hsaco
 $BIN generate /models/model.gguf "Hello" --backend auto   # GPU → иначе CPU с объяснением
+
+# замер: сколько Гфлоп/с даёт железо (и на CPU тоже)
+$BIN bench --device cpu --size 2048
+$BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
+
+# вся приёмка GPU на карте одной командой
+./scripts/gpu-acceptance.sh /models/model-f32.gguf
 ```
 
 `--backend cpu` — дефолт (CPU-эталон, работает всегда). `hip` без карты — exit 1
@@ -270,10 +279,11 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**134 проверки** (133 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
+**142 проверки** (141 тест + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 5 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
-пропускается, а не падает).
+пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`
+и запускаются `./scripts/gpu-acceptance.sh`.
 
 ```bash
 cargo test --workspace                              # всё (или ./install.sh — тесты входят в установку)
@@ -286,7 +296,8 @@ cargo test -p fulcrum-cli forward -- --nocapture    # по имени, с выв
 | юнит | ядра, разбор конфига, флаги CLI, JSON-схема | `src/**` → `mod tests` |
 | интеграционные | GGUF-выравнивание, KV-cache, HTTP-маршруты, byte-fallback | `crates/*/tests/parse.rs`, `forward.rs`, `edges.rs`, `http_edges.rs` |
 | регрессионные | деквант против **ggml** (`1e-6`), «золотые» логиты CLI | `tests/golden_dequant.rs`, `tests/golden_forward.rs` + `tests/data/` |
-| паритет бэкендов | CPU против независимой реализации и против HIP на заглушке (`1e-6`), отказ на неподдержанном кванте | `crates/fulcrum-runtime/tests/backends.rs` |
+| паритет бэкендов | CPU против независимой реализации и против HIP на заглушке (`1e-6`) для F32 и Q4_K, отказ на неподдержанном кванте | `crates/fulcrum-runtime/tests/backends.rs` |
+| на железе | паритет F32/Q4_K на реальной карте, VRAM без утечек, замер Гфлоп/с | `crates/fulcrum-runtime/tests/gpu_hardware.rs` (`--ignored`) |
 | сквозные | коды возврата и форматы вывода бинарника | `crates/fulcrum-cli/tests/cli.rs` |
 
 Синтетическая модель и GGUF собираются крейтом `fulcrum-testkit` (dev-only),
@@ -313,6 +324,8 @@ llama.cpp на реальной модели — [docs/TESTING.md §6](docs/TEST
 ├── Cargo.lock                 # зафиксированные версии (deps нет, но lock в git)
 ├── rust-toolchain.toml        # единый тулчейн для локальной сборки и CI
 ├── scripts/demo.sh            # демо: модель → контейнер/процесс → health → подсказки
+├── scripts/build-hip.sh       # HSACO-ядра gfx906 (нужен ROCm)
+├── scripts/gpu-acceptance.sh  # приёмка GPU на карте одной командой
 ├── CONTRIBUTING.md            # правила участия, стиль, тесты, релизы
 ├── SECURITY.md                # модель угроз и раскрытие уязвимостей
 ├── CHANGELOG.md               # история версий
