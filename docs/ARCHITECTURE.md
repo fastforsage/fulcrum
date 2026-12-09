@@ -275,7 +275,10 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
   RoPE не крутится, и кажется, что расходится attention.
 
 Регрессии на найденные баги: `q5_k_layout_qh_before_qs`,
-`iq2_xxs_group_stride_is_8_bytes` (`crates/fulcrum-kernels/src/quant.rs`).
+`iq2_xxs_group_stride_is_8_bytes` (`crates/fulcrum-kernels/src/quant.rs`), а также
+`golden_dequant` (`crates/fulcrum-kernels/tests/`) — сверка всех четырёх квантов
+с `ggml` на зафиксированных блоках. Методика и допуски — в
+[TESTING.md](TESTING.md).
 
 ---
 
@@ -321,21 +324,49 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 ```
 .
 ├── README.md                  # установка, запуск, Docker, кванты
+├── CONTRIBUTING.md            # правила участия, тесты, релизы
+├── SECURITY.md / CODE_OF_CONDUCT.md / CHANGELOG.md
 ├── docs/
+│   ├── README.md              # индекс документации по ролям
 │   ├── ARCHITECTURE.md        # этот файл
 │   ├── architecture.png       # схема (этот документ, §2)
 │   ├── PLAN.md                # этапы, роли, оценки, риски
 │   ├── plan.png               # матрица «этапы × роли»
-│   └── tools/                 # генераторы картинок (docs-only, нужен Pillow)
+│   ├── TESTING.md             # пирамида тестов, эталоны, допуски
+│   └── tools/                 # генераторы картинок и фикстур (docs-only)
 ├── install.sh                 # первичная установка
 ├── Dockerfile                 # rust:1-alpine → alpine:3.21
 ├── docker-compose.yml
-├── Cargo.toml                 # workspace, без внешних зависимостей
+├── rust-toolchain.toml        # единый тулчейн (stable) для локальной сборки и CI
+├── Cargo.toml                 # workspace, MSRV 1.73, без внешних зависимостей
 └── crates/
-    ├── fulcrum-gguf/          # читатель GGUF v3
-    ├── fulcrum-tokenizer/     # SPM
-    ├── fulcrum-kernels/       # деквант + CPU-ядра (f32)
-    ├── fulcrum-runtime/       # forward реальной Llama + KV-cache
-    ├── fulcrum-server/        # веб-монитор
-    └── fulcrum-cli/           # бинарь fulcrum
+    ├── fulcrum-gguf/          # читатель GGUF v3            (+ tests/parse.rs)
+    ├── fulcrum-tokenizer/     # SPM                          (+ tests/edges.rs)
+    ├── fulcrum-kernels/       # деквант + CPU-ядра (f32)      (+ tests/golden_dequant.rs)
+    ├── fulcrum-runtime/       # forward Llama + KV-cache      (+ tests/forward.rs)
+    ├── fulcrum-server/        # веб-монитор                   (+ tests/http_edges.rs)
+    ├── fulcrum-cli/           # бинарь fulcrum                (+ tests/cli.rs, golden_forward.rs)
+    └── fulcrum-testkit/       # тестовый каркас: GgufBuilder, Synth (dev-only, в релиз не входит)
 ```
+
+---
+
+## 14. Тесты как часть архитектуры
+
+Тестовая стратегия вынесена в [TESTING.md](TESTING.md), здесь — то, что важно
+для понимания устройства:
+
+* **Эталон живёт отдельно от кода.** `crates/fulcrum-kernels/tests/fixtures/`
+  содержит значения, посчитанные `ggml`, а не нами; совпадение требуется с
+  точностью `1e-6`. Изменение декванта без изменения эталона — регресс.
+* **«Золотые» выводы фиксируют поведение целиком.** Синтетическая модель из
+  `fulcrum-testkit` (`Synth::tiny()`) одинакова на всех машинах, поэтому
+  `logits`/`tensor`/`tokenize`/`generate` сравниваются построчно
+  (`crates/fulcrum-cli/tests/data/`). Обновление — только через
+  `FULCRUM_BLESS=1` и с просмотром диффа.
+* **Инварианты вместо примеров.** Например, tied-output обязан давать те же
+  логиты, что явный `output.weight`; перестановка строк словаря обязана
+  переставлять логиты ровно так же; `reset()` + повторный прогон обязан
+  совпасть с инкрементальным проходом через KV-cache.
+* **Тестовая модель — данные, а не код.** `fulcrum-testkit` собирает валидный
+  GGUF v3 в памяти, поэтому тесты не требуют ни сети, ни скачанных весов.

@@ -1,0 +1,85 @@
+# История изменений
+
+Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
+нумерация — [семантическое версионирование](https://semver.org/lang/ru/).
+Проект в стадии `0.x`: ломающие изменения возможны в минорной версии и
+описываются в разделе «Изменено».
+
+## [Unreleased]
+
+### Добавлено
+
+- **Тесты: 38 → 108** (107 тестов + doctest). Юнит-тесты на непокрытые модули и отдельный слой
+  регрессионных проверок.
+  - `crates/fulcrum-runtime/tests/forward.rs` — 12 тестов прямого прохода:
+    разбор конфига, tied-output, детерминизм, KV-cache против полного
+    пересчёта, эквивариантность перестановки словаря, F16-веса, отказы.
+  - `crates/fulcrum-kernels/tests/golden_dequant.rs` — сверка декванта
+    Q2_K/Q4_K/Q5_K/IQ2_XXS с эталоном **ggml** (8 блоков на формат, `1e-6`).
+  - `crates/fulcrum-gguf/tests/parse.rs` — выравнивание (32/64/1024),
+    смещения тензоров, обрезка файла, чужая версия/magic.
+  - `crates/fulcrum-tokenizer/tests/edges.rs` — byte-fallback, `<0xXX>`,
+    спец-токены, отказ на BPE.
+  - `crates/fulcrum-cli/tests/cli.rs` — сквозные проверки CLI: коды возврата,
+    форматы вывода, воспроизводимость при фиксированном `--seed`.
+  - `crates/fulcrum-cli/tests/golden_forward.rs` — «золотые» выводы на
+    синтетической модели, обновление через `FULCRUM_BLESS=1`.
+  - `crates/fulcrum-server/tests/http_edges.rs` — query-строка, 404, POST,
+    пустой запрос, `Content-Length` = тело.
+- Крейт `fulcrum-testkit` (dev-only, std): `GgufBuilder`, `Synth::tiny()`,
+  детерминированные генераторы, f16-утилиты, временные файлы.
+- Документация: `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`,
+  `docs/TESTING.md` (пирамида, карта тестов, работа с эталонами),
+  `docs/README.md` (индекс), шаблон PR и шаблоны issue.
+- CI: `cargo test --workspace --locked --all-targets`, кэш cargo, smoke-проверка
+  релизного бинарника, отмена устаревших прогонов; `rust-toolchain.toml`.
+
+### Изменено
+
+- В `Cargo.toml` объявлен MSRV `rust-version = "1.73"`, крейты наследуют
+  `repository` и `rust-version` из workspace.
+- Убраны предупреждения сборки: `#[allow(non_camel_case_types)]` для `DType`
+  (имена обязаны совпадать с ggml), удалён неиспользуемый код в рантайме.
+- README: бейджи CI, актуальные ссылки на `docs/`, раздел про тесты и участие.
+
+## [0.1.0] — 2026-12-09
+
+Первый работающий срез: **форвард реальной модели на CPU**.
+
+### Добавлено
+
+- `fulcrum-gguf` — читатель GGUF v1–v3: метаданные, таблица тензоров,
+  выравнивание data-секции, потоковое чтение тензоров.
+- `fulcrum-tokenizer` — SPM-токенизатор (llama): жадный longest-match,
+  byte-fallback, BOS/EOS, chat-template.
+- `fulcrum-kernels` — CPU-эталон f32: tiled GEMM, numerically-stable softmax,
+  single-head attention с causal-маской, RMSNorm, top-k MoE-гейт;
+  деквант `F32/F16/BF16/Q2_K/Q4_K/Q5_K/IQ2_XXS` (порт из llama.cpp).
+- `fulcrum-runtime` — прямой проход Llama-архитектуры (GQA, RoPE, SwiGLU,
+  tied output) с KV-cache; `LlamaModel::load/forward/eval_tokens`.
+- `fulcrum-server` — веб-монитор на std TCP: HTML-страница <8 КБ,
+  `GET /api/stats`, `GET /health`, метрики amdgpu/sysfs и `/proc`.
+- `fulcrum-cli` — `inspect`, `tokenize`, `generate`, `logits`, `tensor`, `serve`.
+- `install.sh` — первичная установка: тулчейн → сборка `--locked` → тесты,
+  опции `--debug/--no-test/--check/--run/--bind/--install-bin`.
+- Docker: сборка на `rust:1-alpine` (musl, статический бинарь), рантайм
+  `alpine:3.21`, non-root uid 10001, `HEALTHCHECK`; публикация образа
+  `fastforsage/fulcrum` через GitHub Actions (теги `latest`, ветка, `sha-*`,
+  `pr-*`, `X.Y.Z`).
+- Документация: `docs/ARCHITECTURE.md` (со схемой), `docs/PLAN.md`
+  (этапы E0–E5, роли R1–R6, матрица ответственности), `README.md`.
+
+### Проверено
+
+- TinyLlama 1.1B IQ2_XXS (2.06 bpw, 322 МБ) генерирует осмысленный текст;
+  ~0.3 ток/с на 2 ядрах (≈2.2 Гфлоп/токен) — скалярный эталон без SIMD.
+- Деквант строк сверен с `ggml` побайтово; логиты на F32-модели совпадают с
+  llama.cpp в пределах `1e-4` (только порядок суммирования).
+
+### Известные ограничения
+
+- `Q3_K`, `Q6_K`, `Q8_0`, `IQ2_XS`, `IQ3_XXS` не подключены — `generate`
+  на таких файлах вернёт ошибку.
+- GPU (gfx906/HIP) не начат — этап E4.
+- Переполнение `ctx` в `forward` — паника индексации, а не `Result`.
+- BPE-токенизатор не реализован (только SPM).

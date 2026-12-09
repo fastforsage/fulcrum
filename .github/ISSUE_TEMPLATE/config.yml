@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Уязвимость (приватно)
+    url: https://github.com/fastforsage/fulcrum/security/advisories/new
+    about: Не создавайте публичный issue — см. SECURITY.md
+  - name: Как участвовать
+    url: https://github.com/fastforsage/fulcrum/blob/main/CONTRIBUTING.md
+    about: Ветки, коммиты, тесты и правила ревью

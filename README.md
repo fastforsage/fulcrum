@@ -1,21 +1,41 @@
-# Fulcrum — установка и запуск
+# Fulcrum
 
-Собственный инференс-движок для AMD `gfx906` (MI50/MI60/Radeon VII):
-Rust + ассемблер, план и этапы — [PLAN-fulcrum.md](https://github.com/fastforsage/restrata/blob/main/docs/PLAN-fulcrum.md)
-(в репозитории `restrata`, откуда перенесён код).
-Лицензия MIT. Внешних библиотек и крейтов нет — только Rust std.
+[![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
+[![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
+![tests](https://img.shields.io/badge/tests-108%20passing-brightgreen)
+![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
+![deps](https://img.shields.io/badge/dependencies-0-success)
+![license](https://img.shields.io/badge/license-MIT-blue)
 
-> **Статус (E0–E3г):** ридер GGUF, токенизатор, CPU-ядра, рантайм с KV-cache,
-> веб-монитор, Docker-образ. **Форвард по реальным весам работает**: TinyLlama
-> 1.1B в IQ2_XXS (2.06 bpw) генерирует осмысленный текст. Следующий этап — E4 (GPU/HIP).
+**Собственный инференс-движок на Rust без единой внешней зависимости.**
+
+- **Цель:** AMD `gfx906` (MI50 / MI60 / Radeon VII), 35B-модели в 2–5 битах.
+- **Сейчас:** CPU-форвард реальных весов — TinyLlama 1.1B в IQ2_XXS (2.06 bpw,
+  322 МБ) генерирует осмысленный текст; GGUF, SPM-токенизатор, деквант на лету,
+  KV-cache, веб-монитор, Docker-образ.
+- **Дальше:** E4 — GPU/HIP-ядра gfx906 (`trait Backend`, `dlopen(libamdhip64.so)`).
+
+Внешних библиотек и крейтов нет — только Rust std (`[dependencies]` пуст во всех
+крейтах движка). Тестовый каркас `fulcrum-testkit` тоже без зависимостей и в
+релиз не попадает. Лицензия MIT.
+
+> **Статус (E0–E3-г):** закрыты каркас, GGUF, CPU-ядра, Docker и **форвард по
+> реальным весам**. Следующий этап — E4 (GPU/HIP). Подробно —
+> [docs/PLAN.md](docs/PLAN.md).
 
 ## Документация
+
+Полный индекс — [docs/README.md](docs/README.md). Коротко:
 
 | Документ | О чём |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | как устроен движок: крейты, путь токена, KV-cache, деквант на лету, точки расширения под GPU ([схема](docs/architecture.png)) |
 | [docs/PLAN.md](docs/PLAN.md) | этапы E0–E5, роли (R1–R6), оценки, матрица ответственности, риски ([схема](docs/plan.png)) |
-| [README.md](README.md) | эта страница: установка, запуск, Docker, кванты |
+| [docs/TESTING.md](docs/TESTING.md) | пирамида тестов, карта «какой тест что ловит», работа с численными эталонами |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | ветки, коммиты, стиль, обязательные тесты, PR и ревью, релизы |
+| [SECURITY.md](SECURITY.md) | модель угроз, как сообщить об уязвимости, сроки, hardening |
+| [CHANGELOG.md](CHANGELOG.md) | что изменилось между версиями (Keep a Changelog) |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | нормы общения в проекте |
 
 Коротко, как всё связано:
 
@@ -208,30 +228,59 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
+**108 проверок** (107 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
+≈ 4 секунды, внешних зависимостей нет.
+
 ```bash
-cargo test --workspace      # или ./install.sh (тесты по умолчанию входят в установку)
+cargo test --workspace                              # всё (или ./install.sh — тесты входят в установку)
+cargo test -p fulcrum-runtime --test forward        # один файл
+cargo test -p fulcrum-cli forward -- --nocapture    # по имени, с выводом
 ```
 
-Те же тесты гоняются в CI на каждый PR и пуш в `main` (`.github/workflows/build.yml`).
+| Слой | Что проверяет | Где |
+|---|---|---|
+| юнит | ядра, разбор конфига, флаги CLI, JSON-схема | `src/**` → `mod tests` |
+| интеграционные | GGUF-выравнивание, KV-cache, HTTP-маршруты, byte-fallback | `crates/*/tests/parse.rs`, `forward.rs`, `edges.rs`, `http_edges.rs` |
+| регрессионные | деквант против **ggml** (`1e-6`), «золотые» логиты CLI | `tests/golden_dequant.rs`, `tests/golden_forward.rs` + `tests/data/` |
+| сквозные | коды возврата и форматы вывода бинарника | `crates/fulcrum-cli/tests/cli.rs` |
+
+Синтетическая модель и GGUF собираются крейтом `fulcrum-testkit` (dev-only),
+поэтому тесты не зависят от скачанных весов. Эталоны обновляются осознанно:
+
+```bash
+FULCRUM_BLESS=1 cargo test -p fulcrum-cli --test golden_forward   # затем git diff — глазами
+```
+
+Те же команды гоняются в CI на каждый PR и пуш в `main`
+(`.github/workflows/build.yml`: `cargo test --workspace --locked --all-targets`,
+`cargo build --release --locked`, smoke-проверка бинарника). Методика сверки с
+llama.cpp на реальной модели — [docs/TESTING.md §6](docs/TESTING.md#6-сверка-с-llamacpp-на-реальной-модели-приёмка-этапа).
 
 ## Структура
 
 ```text
 .
-├── docs/                      # архитектура и план проекта
+├── docs/                      # архитектура, план, тестовая стратегия, схемы, tools/
 ├── install.sh                 # первичная установка: тулчейн → сборка → тесты
 ├── Dockerfile                 # сборка на rust:1-alpine → alpine:3.21
 ├── docker-compose.yml         # развёртывание: порт 8090, /sys для GPU
-├── Cargo.toml                 # workspace
+├── Cargo.toml                 # workspace (MSRV 1.73, без внешних крейтов)
 ├── Cargo.lock                 # зафиксированные версии (deps нет, но lock в git)
-├── .github/workflows/         # CI: cargo test + build
+├── rust-toolchain.toml        # единый тулчейн для локальной сборки и CI
+├── CONTRIBUTING.md            # правила участия, стиль, тесты, релизы
+├── SECURITY.md                # модель угроз и раскрытие уязвимостей
+├── CHANGELOG.md               # история версий
+├── CODE_OF_CONDUCT.md         # нормы общения
+├── .github/workflows/         # CI: тесты + сборка, публикация Docker-образа
+├── .github/ISSUE_TEMPLATE/    # шаблоны багов и предложений
 └── crates/
-    ├── fulcrum-gguf/          # читатель GGUF v3
-    ├── fulcrum-tokenizer/     # SPM-токенизатор (BPE — E1.1)
-    ├── fulcrum-kernels/       # GEMM/attention/softmax/rms/MoE + деквант K-квантов
-    ├── fulcrum-runtime/       # forward реальной Llama-архитектуры + KV-cache
-    ├── fulcrum-server/        # веб-монитор (std TCP HTTP)
-    └── fulcrum-cli/           # бинарь `fulcrum`
+    ├── fulcrum-gguf/          # читатель GGUF v3 (+ tests/parse.rs)
+    ├── fulcrum-tokenizer/     # SPM-токенизатор, BPE — E1.1 (+ tests/edges.rs)
+    ├── fulcrum-kernels/       # GEMM/attention/softmax/rms/MoE + деквант (+ tests/golden_dequant.rs)
+    ├── fulcrum-runtime/       # forward Llama-архитектуры + KV-cache (+ tests/forward.rs)
+    ├── fulcrum-server/        # веб-монитор (std TCP HTTP) (+ tests/http_edges.rs)
+    ├── fulcrum-cli/           # бинарь `fulcrum` (+ tests/cli.rs, tests/golden_forward.rs)
+    └── fulcrum-testkit/       # тестовый каркас: GgufBuilder, Synth, временные файлы (dev-only)
 ```
 
 ## Куда дальше
@@ -254,3 +303,27 @@ cargo test --workspace      # или ./install.sh (тесты по умолча�
 | Страница монитора пуста | сервер не запущен или firewall; curl-проверка: `curl http://127.0.0.1:8090/health` |
 | Нет GPU-метрик | см. sysfs-проверку выше; на виртуалках/без драйвера amdgpu — ожидаемо `"gpu":null` |
 | `self-contained linker ... wasn't found` | нестандартный тулчейн без `rust-lld` → сборка с системным линкером: `RUSTFLAGS="-C link-self-contained=no" cargo build --release` |
+
+## Участие в проекте
+
+Проект открыт для PR: правила — [CONTRIBUTING.md](CONTRIBUTING.md), задачи для
+первого вклада помечены `good first issue`. Коротко:
+
+- одна тема — одна ветка от `main`, коммиты в стиле Conventional Commits (на русском);
+- новая функциональность приходит с тестами, багфикс — с тестом, который падал до фикса;
+- новые зависимости в `[dependencies]` не добавляются: движок собирается на одном std;
+- `cargo test --workspace --locked --all-targets` и `cargo build --release --locked`
+  должны быть зелёными до ревью;
+- общение — по [кодексу поведения](CODE_OF_CONDUCT.md).
+
+## Безопасность
+
+Не создавайте публичный issue об уязвимости: канал, сроки и модель угроз —
+в [SECURITY.md](SECURITY.md). Веб-монитор не имеет аутентификации, поэтому по
+умолчанию его слушают локально (`fulcrum serve 127.0.0.1:8090`) и ставят за
+reverse-proxy.
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE). Порт таблиц квантов и формул декванта из
+llama.cpp (`ggml-common.h`, MIT) — с указанием источника в шапках файлов.
