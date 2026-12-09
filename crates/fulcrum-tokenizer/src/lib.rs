@@ -60,8 +60,10 @@ fn meta_array<'a>(g: &'a GgufFile, key: &'static str) -> Result<&'a Vec<Value>, 
 impl Tokenizer {
     /// Словарь из метаданных открытого GGUF.
     pub fn from_gguf(g: &GgufFile) -> Result<Tokenizer, Error> {
+        // llama.cpp пишет `tokenizer.ggml.model`, старые конвертеры — `...type`
         let ttype = g
             .str_meta("tokenizer.ggml.type")
+            .or_else(|| g.str_meta("tokenizer.ggml.model"))
             .ok_or(Error::Missing("tokenizer.ggml.type"))?;
         match ttype {
             "llama" | "spm" | "sentencepiece" => {}
@@ -121,19 +123,32 @@ impl Tokenizer {
 
     /// SPM: пробел → `▁`, жадный longest-match, byte-fallback.
     pub fn encode(&self, text: &str, add_bos: bool) -> Result<Vec<u32>, Error> {
+        self.encode_full(text, add_bos, false)
+    }
+
+    /// То же, но с «dummy prefix»: первое слово получает `▁`, как в llama.cpp
+    /// (`add_space_prefix`). Нужно для совпадения с эталонным токенайзером.
+    pub fn encode_prefixed(&self, text: &str, add_bos: bool) -> Result<Vec<u32>, Error> {
+        self.encode_full(text, add_bos, true)
+    }
+
+    fn encode_full(&self, text: &str, add_bos: bool, add_space_prefix: bool) -> Result<Vec<u32>, Error> {
         match self.kind {
-            Kind::Spm => Ok(self.encode_spm(text, add_bos)),
+            Kind::Spm => Ok(self.encode_spm(text, add_bos, add_space_prefix)),
         }
     }
 
-    fn encode_spm(&self, text: &str, add_bos: bool) -> Vec<u32> {
+    fn encode_spm(&self, text: &str, add_bos: bool, add_space_prefix: bool) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() + 1);
         if add_bos {
             if let Some(b) = self.bos_id {
                 out.push(b);
             }
         }
-        let norm: String = text.replace(' ', "\u{2581}");
+        let mut norm: String = text.replace(' ', "\u{2581}");
+        if add_space_prefix && !norm.starts_with(SP) {
+            norm.insert(0, SP);
+        }
         let chars: Vec<char> = norm.chars().collect();
         let mut i = 0;
         while i < chars.len() {
@@ -315,6 +330,18 @@ mod tests {
         assert_eq!(t.token_str(ids[0]), Some("Привет"));
         assert_eq!(t.token_str(ids[1]), Some("▁мир"));
         assert_eq!(t.decode(&ids), "Привет мир");
+    }
+
+    #[test]
+    fn space_prefix_matches_llama() {
+        let t = tok();
+        let ids = t.encode_prefixed("Привет мир", false).unwrap();
+        assert_eq!(t.token_str(ids[0]), Some("▁Привет"));
+        assert_eq!(t.token_str(ids[1]), Some("▁мир"));
+        // «▁» декодируется в пробел, поэтому префикс виден и в декоде
+        assert_eq!(t.decode(&ids), " Привет мир");
+        // без флага поведение прежнее
+        assert_eq!(t.token_str(t.encode("Привет мир", false).unwrap()[0]), Some("Привет"));
     }
 
     #[test]

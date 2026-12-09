@@ -5,9 +5,35 @@ Rust + ассемблер, план и этапы — [PLAN-fulcrum.md](https://
 (в репозитории `restrata`, откуда перенесён код).
 Лицензия MIT. Внешних библиотек и крейтов нет — только Rust std.
 
-> **Статус (E0–E3в в main):** ридер GGUF, токенизатор, CPU-ядра,
-> рантайм с KV-cache, веб-монитор. **Генерации текста пока нет** —
-> следующие этапы: E3-г (прогон реальной модели) и E4 (GPU/HIP).
+> **Статус (E0–E3г):** ридер GGUF, токенизатор, CPU-ядра, рантайм с KV-cache,
+> веб-монитор, Docker-образ. **Форвард по реальным весам работает**: TinyLlama
+> 1.1B в IQ2_XXS (2.06 bpw) генерирует осмысленный текст. Следующий этап — E4 (GPU/HIP).
+
+## Документация
+
+| Документ | О чём |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | как устроен движок: крейты, путь токена, KV-cache, деквант на лету, точки расширения под GPU ([схема](docs/architecture.png)) |
+| [docs/PLAN.md](docs/PLAN.md) | этапы E0–E5, роли (R1–R6), оценки, матрица ответственности, риски ([схема](docs/plan.png)) |
+| [README.md](README.md) | эта страница: установка, запуск, Docker, кванты |
+
+Коротко, как всё связано:
+
+```
+ fulcrum (cli)                          fulcrum-server (:8090)
+   │  generate / logits / tensor           │ sysfs + /proc → HTML/JSON
+   ▼                                       │
+ ┌────────────────────────────┐            │
+ │ fulcrum-runtime            │◄───────────┘ (отдельно, без модели)
+ │  llama.rs  — реальные веса │
+ └──────┬──────────────┬──────┘
+        ▼              ▼
+ fulcrum-kernels   fulcrum-tokenizer
+  деквант + ядра      SPM
+        └──────┬───────┘
+               ▼
+         fulcrum-gguf  →  *.gguf
+```
 
 ## Быстрый старт
 
@@ -78,10 +104,42 @@ $BIN inspect /models/ornith-35b-Q4_K.gguf
 # токенизация (SPM-словарь из GGUF)
 $BIN tokenize /models/ornith-35b-Q4_K.gguf "Привет, мир"
 
+# генерация (жадно; без --greedy — сэмплинг с температурой/top-k)
+$BIN generate /models/tinyllama.gguf "Once upon a time" --n 32 --greedy
+
+# отладка: логиты по заданным token-id (сверка с эталоном) и деквант строки тензора
+$BIN logits /models/tinyllama.gguf 1,9038,2501
+$BIN tensor /models/tinyllama.gguf blk.0.attn_q.weight 0
+
 # веб-монитор (см. ниже) — порт по умолчанию 8090
 $BIN serve                 # слушает 0.0.0.0:8090
 $BIN serve 0.0.0.0:9000    # свой порт
 ```
+
+## Поддержка квантов
+
+Сейчас читаются и деквантируются на лету (CPU, f32-аккумулятор):
+
+| Тип | Байт на 256 весов | Где встречается |
+|---|---|---|
+| `F32`, `F16`, `BF16` | — | нормы, эмбеддинги в f32/bf16-моделях |
+| `Q2_K` | 84 | `token_embd`, `ffn_down` в 2-битных моделях |
+| `Q4_K` | 144 | `attn_v`, часть матриц 4-битных моделей |
+| `Q5_K` | 176 | `output.weight` в 2-битных смешанных моделях |
+| `IQ2_XXS` | 66 | `attn_q/k`, `ffn_gate/up` в i-quant моделях |
+
+`Q3_K`, `Q6_K`, `Q8_0`, `IQ2_XS`, `IQ3_XXS` пока не подключены —
+на таких файлах `inspect` покажет тип, а `generate`/`logits` вернут ошибку.
+
+Проверка корректности (методика E3-г): деквант каждой строки сверяется
+побайтово с `ggml` из llama.cpp (`dequantize_row_*`), а логиты — с
+`llama.cpp` на той же модели. На F32-модели расхождение ≤1e-4 (различия
+только от порядка суммирования), на квантованной — порядка 1e-3…1e-1,
+потому что llama.cpp квантует *активации* в Q8_K в квантованном matmul;
+у нас активации всегда f32 (точнее, но не побитово совпадает).
+
+Скорость CPU-эталона: ~0.3 ток/с на 2 ядрах для TinyLlama 1.1B (≈2.2 Гфлоп
+на токен) — это намеренно простой скалярный код, оптимизация будет позже.
 
 ## Веб-монитор
 
@@ -160,6 +218,7 @@ cargo test --workspace      # или ./install.sh (тесты по умолча�
 
 ```text
 .
+├── docs/                      # архитектура и план проекта
 ├── install.sh                 # первичная установка: тулчейн → сборка → тесты
 ├── Dockerfile                 # сборка на rust:1-alpine → alpine:3.21
 ├── docker-compose.yml         # развёртывание: порт 8090, /sys для GPU
@@ -169,11 +228,21 @@ cargo test --workspace      # или ./install.sh (тесты по умолча�
 └── crates/
     ├── fulcrum-gguf/          # читатель GGUF v3
     ├── fulcrum-tokenizer/     # SPM-токенизатор (BPE — E1.1)
-    ├── fulcrum-kernels/       # GEMM/attention/softmax/rms/MoE (CPU, f32)
-    ├── fulcrum-runtime/       # forward + KV-cache (мини-GPT, синтетвеса)
+    ├── fulcrum-kernels/       # GEMM/attention/softmax/rms/MoE + деквант K-квантов
+    ├── fulcrum-runtime/       # forward реальной Llama-архитектуры + KV-cache
     ├── fulcrum-server/        # веб-монитор (std TCP HTTP)
     └── fulcrum-cli/           # бинарь `fulcrum`
 ```
+
+## Куда дальше
+
+Этапы и роли — в [docs/PLAN.md](docs/PLAN.md). Коротко:
+
+| Этап | Что | Статус |
+|---|---|---|
+| E0–E3-г | каркас, GGUF, CPU-ядра, Docker, форвард реальной модели | сделано |
+| E4 | GPU/HIP на gfx906 (`trait Backend`, `dlopen(libamdhip64.so)`, ядра) | следующий |
+| E5 | остальные кванты, потоки/SIMD, стриминг-API, MoE, релиз v1.0 | запланирован |
 
 ## Troubleshooting
 

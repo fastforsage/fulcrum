@@ -1,9 +1,14 @@
-//! Fulcrum CLI — E0/E1: `fulcrum inspect|tokenize`.
+//! Fulcrum CLI: `inspect|tokenize|generate|serve`.
 //!
 //! inspect — шапка, метаданье и таблица тензоров (без чтения данных);
-//! tokenize — SPM-токенизация текста словарём из GGUF.
+//! tokenize — SPM-токенизация текста словарём из GGUF;
+//! generate — генерация текста реальной llama-моделью (E3-г);
+//! serve — веб-монитор.
+
+use std::io::Write;
 
 use fulcrum_gguf::GgufFile;
+use fulcrum_runtime::llama::LlamaModel;
 use fulcrum_tokenizer::Tokenizer;
 
 fn main() {
@@ -16,21 +21,36 @@ fn main() {
     match (cmd.as_deref(), arg, extra) {
         (Some("inspect"), Some(path), None) => inspect(&path),
         (Some("tokenize"), Some(path), Some(text)) => tokenize(&path, &text),
+        (Some("generate"), Some(path), rest) => generate(&path, rest, std::env::args().skip(4).collect()),
+        (Some("logits"), Some(path), Some(ids)) => logits(&path, &ids),
+        (Some("tensor"), Some(path), Some(name)) => tensor(&path, &name, it.next()),
         (Some("serve"), None, None) => serve("0.0.0.0:8090"),
         (Some("serve"), Some(bind), None) => serve(&bind),
-        (Some("-h") | Some("--help"), None, None) | (None, None, None) => {
-            println!("fulcrum — E0..E3");
-            println!("usage: fulcrum inspect <file.gguf>");
-            println!("       fulcrum tokenize <file.gguf> <text>");
-            println!("       fulcrum serve [bind]        (default 0.0.0.0:8090)");
-        }
+        (Some("-h") | Some("--help"), None, None) | (None, None, None) => usage(),
         _ => {
-            eprintln!("usage: fulcrum inspect <file.gguf>");
-            eprintln!("       fulcrum tokenize <file.gguf> <text>");
-            eprintln!("       fulcrum serve [bind]");
+            usage_short();
             std::process::exit(2);
         }
     }
+}
+
+fn usage() {
+    println!("fulcrum — GGUF/токенизатор/llama-рантайм/монитор");
+    println!("usage: fulcrum inspect <file.gguf>");
+    println!("       fulcrum tokenize <file.gguf> <text>");
+    println!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
+    println!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
+    println!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
+    println!("       fulcrum serve [bind]        (default 0.0.0.0:8090)");
+}
+
+fn usage_short() {
+    eprintln!("usage: fulcrum inspect <file.gguf>");
+    eprintln!("       fulcrum tokenize <file.gguf> <text>");
+    eprintln!("       fulcrum generate <file.gguf> [prompt] [--n N] [--temp T] [--seed S] [--greedy]");
+    eprintln!("       fulcrum logits <file.gguf> <id,id,...>");
+    eprintln!("       fulcrum tensor <file.gguf> <name> [row]");
+    eprintln!("       fulcrum serve [bind]");
 }
 
 fn serve(bind: &str) {
@@ -73,6 +93,255 @@ fn inspect(path: &str) {
         let nbytes = t.nbytes().map(|n| n.to_string()).unwrap_or_else(|| "quant".to_string());
         println!("  {:<40} {:<18} {:<6} {}", trunc(&t.name, 40), trunc(&shape, 18), dt, nbytes);
     }
+}
+
+struct GenOpts {
+    prompt: String,
+    n: usize,
+    temp: f32,
+    seed: u64,
+    ctx: usize,
+    show_ids: bool,
+}
+
+fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
+    let mut o = GenOpts { prompt: String::new(), n: 32, temp: 0.8, seed: 42, ctx: 0, show_ids: false };
+    let mut words: Vec<String> = Vec::new();
+    let mut it = tail.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--n" | "-n" => o.n = it.next().and_then(|v| v.parse().ok()).unwrap_or(32),
+            "--temp" | "-t" => o.temp = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.8),
+            "--seed" | "-s" => o.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(42),
+            "--ctx" => o.ctx = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--greedy" => o.temp = 0.0,
+            "--show-ids" => o.show_ids = true,
+            other => words.push(other.to_string()),
+        }
+    }
+    o.prompt = words.join(" ");
+    o
+}
+
+fn generate(path: &str, first: Option<String>, tail: Vec<String>) {
+    let mut args = Vec::new();
+    if let Some(f) = first {
+        args.push(f);
+    }
+    args.extend(tail);
+    let o = parse_gen_opts(args);
+
+    let g = match GgufFile::open(path) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ошибка: {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let tok = match Tokenizer::from_gguf(&g) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ошибка: {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    drop(g);
+
+    let t0 = std::time::Instant::now();
+    let mut model = match LlamaModel::load(std::path::Path::new(path)) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("ошибка: {e}");
+            std::process::exit(1);
+        }
+    };
+    let load_s = t0.elapsed().as_secs_f32();
+
+    if o.ctx > 0 {
+        model.cfg.ctx = o.ctx.min(model.cfg.ctx);
+    }
+    let ctx_left = model.cfg.ctx.saturating_sub(o.n + 2);
+    let mut prompt = o.prompt.clone();
+    if prompt.is_empty() {
+        prompt = "Once upon a time".to_string();
+    }
+
+    let mut ids = match tok.encode_prefixed(&prompt, true) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ошибка токенизации: {e}");
+            std::process::exit(1);
+        }
+    };
+    if ids.len() > ctx_left {
+        ids.truncate(ctx_left);
+    }
+
+    eprintln!(
+        "модель: {} слоёв, d={}, heads={}/{} kv, vocab={}, ctx={} — загружена за {:.1} c",
+        model.cfg.n_layers,
+        model.cfg.d_model,
+        model.cfg.n_heads,
+        model.cfg.n_kv_heads,
+        model.cfg.n_vocab,
+        model.cfg.ctx,
+        load_s
+    );
+    eprintln!("промпт: {:?} → {} токенов", prompt, ids.len());
+
+    print!("{prompt}");
+    std::io::stdout().flush().ok();
+
+    if o.show_ids {
+        let probe = ids.clone();
+        let lg = model.eval_tokens(&probe);
+        let nan = lg.iter().filter(|v| v.is_nan()).count();
+        let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mn = lg.iter().cloned().fold(f32::INFINITY, f32::min);
+        eprintln!("[debug] logits: min={mn:.4} max={mx:.4} nan={nan} из {}", lg.len());
+        let mut top: Vec<(usize, f32)> = lg.iter().cloned().enumerate().collect();
+        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (i, v) in top.iter().take(5) {
+            eprintln!("[debug]   id={i} logit={v:.4} token={:?}", tok.token_str(*i as u32).unwrap_or("?"));
+        }
+    }
+
+    let generated = generate_loop(&mut model, &tok, &mut ids, &o);
+    println!();
+    eprintln!("сгенерировано: {} токенов", generated);
+}
+
+fn generate_loop(
+    model: &mut LlamaModel,
+    tok: &Tokenizer,
+    ids: &mut Vec<u32>,
+    o: &GenOpts,
+) -> usize {
+    let mut seed = o.seed;
+    let start = std::time::Instant::now();
+    let mut produced = 0usize;
+
+    // префилл: промпт целиком, берём логиты последнего токена
+    let mut pos = 0usize;
+    let mut logits = Vec::new();
+    for &t in ids.iter() {
+        logits = model.forward(t, pos);
+        pos += 1;
+    }
+
+    for _ in 0..o.n {
+        let next = fulcrum_runtime::llama::sample(&logits, o.temp, 40, &mut seed);
+        if Some(next) == tok.eos_id {
+            break;
+        }
+        if o.show_ids {
+            eprintln!("  id={next} token={:?}", tok.token_str(next).unwrap_or("?"));
+        }
+        print!("{}", tok.decode(&[next]));
+        std::io::stdout().flush().ok();
+        produced += 1;
+        ids.push(next);
+
+        if pos + 1 >= model.cfg.ctx {
+            eprintln!("\n[упёрлись в ctx]");
+            break;
+        }
+        logits = model.forward(next, pos);
+        pos += 1;
+    }
+
+    let dt = start.elapsed().as_secs_f32();
+    if dt > 0.0 && produced > 0 {
+        eprintln!("скорость: {:.2} ток/с ({:.2} c на токен)", produced as f32 / dt, dt / produced as f32);
+    }
+    produced
+}
+
+/// Отладка: деквант строки тензора — сверка с эталонным деквантом (ggml).
+fn tensor(path: &str, name: &str, row: Option<String>) {
+    let g = match GgufFile::open(path) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ошибка: {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let t = match g.tensors.iter().find(|t| t.name == name) {
+        Some(t) => t.clone(),
+        None => {
+            eprintln!("нет тензора {name}");
+            std::process::exit(1);
+        }
+    };
+    let data = std::fs::read(path).unwrap_or_default();
+    let dtype = t.dtype_enum().expect("неизвестный dtype");
+    let n_in = t.dims[0] as usize;
+    let n_out: usize = t.dims.iter().skip(1).product::<u64>() as usize;
+    let row_bytes = dtype.row_bytes(n_in as u64).expect("размер строки") as usize;
+    let r: usize = row.and_then(|v| v.parse().ok()).unwrap_or(0);
+    let start = (g.data_offset + t.offset) as usize + r * row_bytes;
+    let mut vals = vec![0f32; n_in];
+    if let Err(e) = fulcrum_kernels::quant::dequant_row_by_id(t.dtype, &data[start..start + row_bytes], &mut vals) {
+        eprintln!("dequant: {e}");
+        std::process::exit(1);
+    }
+    println!("name {} dtype {} dims {:?} rows {}", t.name, dtype.name(), t.dims, n_out);
+    println!(
+        "first8: {}",
+        vals.iter().take(8).map(|v| format!("{v:.7}")).collect::<Vec<_>>().join(" ")
+    );
+    let n = vals.len() as f64;
+    let mean = vals.iter().map(|v| *v as f64).sum::<f64>() / n;
+    let var = vals.iter().map(|v| (*v as f64 - mean).powi(2)).sum::<f64>() / n;
+    println!("mean {mean:.8} std {:.8}", var.sqrt());
+}
+
+/// Отладка: логиты после прогона заданных token-id (сверка с эталоном).
+fn logits(path: &str, ids: &str) {
+    let g = match GgufFile::open(path) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ошибка: {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let tok = match Tokenizer::from_gguf(&g) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ошибка: {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    drop(g);
+    let toks: Vec<u32> = ids
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    if toks.is_empty() {
+        eprintln!("нужен список id: fulcrum logits model.gguf 1,9038,2501");
+        std::process::exit(2);
+    }
+    let mut model = match LlamaModel::load(std::path::Path::new(path)) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("ошибка: {e}");
+            std::process::exit(1);
+        }
+    };
+    let lg = model.eval_tokens(&toks);
+    println!("ids: {}", toks.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    println!(
+        "first8: {}",
+        lg.iter().take(8).map(|v| format!("{v:.6}")).collect::<Vec<_>>().join(" ")
+    );
+    let mut top: Vec<(usize, f32)> = lg.iter().cloned().enumerate().collect();
+    top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let items: Vec<String> = top
+        .iter()
+        .take(5)
+        .map(|(i, v)| format!("[{i}]={v:.6} {:?}", tok.token_str(*i as u32).unwrap_or("?")))
+        .collect();
+    println!("top5: {}", items.join("  "));
 }
 
 fn trunc(s: &str, max: usize) -> String {

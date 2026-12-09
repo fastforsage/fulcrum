@@ -18,7 +18,10 @@ use std::path::Path;
 
 pub const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" LE
 pub const GGUF_VERSION: u32 = 3;
-pub const DEFAULT_ALIGNMENT: u64 = 1024;
+/// Дефолт из спецификации GGUF (llama.cpp: `GGUF_DEFAULT_ALIGNMENT`).
+/// Файл без `general.alignment` — это 32, а не 1024: иначе все тензоры
+/// читаются со сдвигом (проверено на реальной TinyLlama).
+pub const DEFAULT_ALIGNMENT: u64 = 32;
 
 /// Типы данных GGUF (значения — по спецификации).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +41,9 @@ pub enum DType {
     Q5_K = 13,
     Q6_K = 14,
     Q8_K = 15,
+    IQ2_XXS = 16,
+    IQ2_XS = 17,
+    IQ3_XXS = 18,
     I8 = 24,
     I16 = 25,
     I32 = 26,
@@ -63,6 +69,9 @@ impl DType {
             13 => DType::Q5_K,
             14 => DType::Q6_K,
             15 => DType::Q8_K,
+            16 => DType::IQ2_XXS,
+            17 => DType::IQ2_XS,
+            18 => DType::IQ3_XXS,
             24 => DType::I8,
             25 => DType::I16,
             26 => DType::I32,
@@ -87,6 +96,40 @@ impl DType {
         })
     }
 
+    /// Блочная раскладка: (элементов в блоке, байт в блоке).
+    /// Деквант k-квантов и IQ — `fulcrum_kernels::quant`.
+    pub fn block(self) -> Option<(u64, u64)> {
+        Some(match self {
+            DType::F32 => (1, 4),
+            DType::F16 | DType::BF16 => (1, 2),
+            DType::F64 | DType::I64 => (1, 8),
+            DType::I8 => (1, 1),
+            DType::I16 => (1, 2),
+            DType::I32 => (1, 4),
+            DType::Q4_0 => (32, 18),
+            DType::Q4_1 => (32, 20),
+            DType::Q5_0 => (32, 22),
+            DType::Q5_1 => (32, 24),
+            DType::Q8_0 => (32, 34),
+            DType::Q8_1 => (32, 36),
+            DType::Q2_K => (256, 84),
+            DType::Q3_K => (256, 110),
+            DType::Q4_K => (256, 144),
+            DType::Q5_K => (256, 176),
+            DType::Q6_K => (256, 210),
+            DType::Q8_K => (256, 292),
+            DType::IQ2_XXS => (256, 66),
+            DType::IQ2_XS => (256, 74),
+            DType::IQ3_XXS => (256, 98),
+        })
+    }
+
+    /// Байт на одну строку из `n` элементов (n кратно блоку).
+    pub fn row_bytes(self, n: u64) -> Option<u64> {
+        let (be, bb) = self.block()?;
+        (n % be == 0).then(|| n / be * bb)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             DType::F32 => "f32",
@@ -103,6 +146,9 @@ impl DType {
             DType::Q5_K => "q5_k",
             DType::Q6_K => "q6_k",
             DType::Q8_K => "q8_k",
+            DType::IQ2_XXS => "iq2_xxs",
+            DType::IQ2_XS => "iq2_xs",
+            DType::IQ3_XXS => "iq3_xxs",
             DType::I8 => "i8",
             DType::I16 => "i16",
             DType::I32 => "i32",
@@ -181,9 +227,9 @@ impl TensorInfo {
         self.dims.iter().product()
     }
 
-    /// Размер данных в байтах; None — квантовый блочный тип (E2).
+    /// Размер данных в байтах (с учётом блочных квантов), если тип известен.
     pub fn nbytes(&self) -> Option<u64> {
-        self.dtype_enum()?.bytes().map(|b| b * self.numel())
+        self.dtype_enum()?.row_bytes(self.numel())
     }
 }
 
@@ -397,8 +443,8 @@ mod tests {
         put_u64(&mut b, 4);
         put_u32(&mut b, 0); // F32
         put_u64(&mut b, 0);
-        // padding до1024
-        while b.len() % 1024 != 0 {
+        // padding до выравнивания (дефолт 32)
+        while b.len() % DEFAULT_ALIGNMENT as usize != 0 {
             b.push(0);
         }
         // data:16 × f32 =64 байта
@@ -426,7 +472,8 @@ mod tests {
 
     #[test]
     fn parse_header_metadata_tensors() {
-        let path = write_tmp(&build_synthetic());
+        let bytes = build_synthetic();
+        let path = write_tmp(&bytes);
         let g = GgufFile::open(&path).unwrap();
         assert_eq!(g.version, GGUF_VERSION);
         assert_eq!(g.str_meta("general.architecture"), Some("llama"));
@@ -439,7 +486,8 @@ mod tests {
         assert_eq!(t.dtype_enum(), Some(DType::F32));
         assert_eq!(t.numel(), 16);
         assert_eq!(t.nbytes(), Some(64));
-        assert_eq!(g.data_offset, 1024);
+        assert_eq!(g.data_offset % DEFAULT_ALIGNMENT, 0);
+        assert_eq!(g.data_offset as usize, bytes.len() - 64);
         let _ = std::fs::remove_file(path);
     }
 

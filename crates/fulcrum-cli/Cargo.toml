@@ -12,4 +12,6 @@ path = "src/main.rs"
 [dependencies]
 fulcrum-gguf = { path = "../fulcrum-gguf" }
 fulcrum-tokenizer = { path = "../fulcrum-tokenizer" }
+fulcrum-kernels = { path = "../fulcrum-kernels" }
+fulcrum-runtime = { path = "../fulcrum-runtime" }
 fulcrum-server = { path = "../fulcrum-server" }

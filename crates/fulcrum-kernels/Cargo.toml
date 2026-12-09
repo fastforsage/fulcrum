@@ -6,3 +6,4 @@ license.workspace = true
 description = "Fulcrum E2: CPU-эталон — GEMM/attention/softmax/rms_norm/MoE-гейт (f32)"
 
 [dependencies]
+fulcrum-gguf = { path = "../fulcrum-gguf" }
