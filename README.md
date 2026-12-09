@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-237%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-253%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -252,7 +252,7 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 | Карточка | Источник |
 |---|---|
 | GPU load / temp / power | sysfs amdgpu: `gpu_busy_percent`, hwmon `temp1_input`, `power1_average` |
-| VRAM used/total | `mem_info_vram_used` / `mem_info_vram_total` |
+| VRAM used/total | `mem_info_vram_used` / `mem_info_vram_total` — **с дискретной карты**, не с iGPU |
 | CPU load | `/proc/loadavg` (1 min) |
 | RAM | `/proc/meminfo` (MemTotal − MemAvailable) |
 | Uptime | `/proc/uptime` |
@@ -428,7 +428,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**238 проверок** (237 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
+**254 проверки** (253 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`

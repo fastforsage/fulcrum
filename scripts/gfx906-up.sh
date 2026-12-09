@@ -4,6 +4,7 @@
 #   ./scripts/gfx906-up.sh                       # собрать образ и поднять монитор
 #   ./scripts/gfx906-up.sh --model qwen3.gguf    # сразу с моделью (файл в ./models)
 #   ./scripts/gfx906-up.sh --model /home/me/models/qwen3.gguf
+#   ./scripts/gfx906-up.sh --rebuild              # пересобрать образ (после git pull)
 #   ./scripts/gfx906-up.sh --no-build            # образ уже собран
 #   ./scripts/gfx906-up.sh --vram-mb 12288       # бюджет VRAM (иначе 8192)
 #   ./scripts/gfx906-up.sh --port 9000           # порт на хосте (иначе 8090)
@@ -22,6 +23,7 @@ cd "$(dirname "$0")/.."
 
 MODEL=""
 BUILD=1
+REBUILD=0
 PORT="${PORT:-8090}"
 VRAM_MB="${VRAM_MB:-8192}"
 CTX="${CTX:-4096}"
@@ -36,6 +38,7 @@ while [ "$#" -gt 0 ]; do
         --vram-mb) VRAM_MB="${2:?--vram-mb требует число}"; shift 2 ;;
         --ctx)     CTX="${2:?--ctx требует число}"; shift 2 ;;
         --threads) THREADS="${2:?--threads требует число}"; shift 2 ;;
+        --rebuild)  REBUILD=1; shift ;;
         --no-build) BUILD=0; shift ;;
         -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "неизвестный аргумент: $1 (см. --help)" >&2; exit 2 ;;
@@ -69,7 +72,18 @@ RENDER_GID="$(getent group render | cut -d: -f3 || true)"
 echo "→ группы хоста: video=$VIDEO_GID render=$RENDER_GID"
 
 # ---------- 3. каталог моделей и имя файла ----------
-MODELS_DIR="${MODELS_DIR:-./models}"
+# Каталог моделей: если не задан явно — берём тот, где реально лежат *.gguf:
+# ./models, затем ~/models (частая раскладка, когда репозиторий отдельно от
+# моделей). Пустой каталог даёт пустую вкладку «анализ» — лучше найти самому.
+if [ -z "${MODELS_DIR:-}" ]; then
+    for cand in ./models "$HOME/models"; do
+        if [ -d "$cand" ] && ls "$cand"/*.gguf >/dev/null 2>&1; then
+            MODELS_DIR="$cand"
+            break
+        fi
+    done
+    MODELS_DIR="${MODELS_DIR:-./models}"
+fi
 MODEL_FILE=""
 if [ -n "$MODEL" ]; then
     if [ -f "$MODEL" ]; then
@@ -84,6 +98,13 @@ if [ -n "$MODEL" ]; then
     fi
 fi
 mkdir -p "$MODELS_DIR"
+if ! ls "$MODELS_DIR"/*.gguf >/dev/null 2>&1; then
+    cat >&2 <<TXT
+предупреждение: в $MODELS_DIR нет ни одного *.gguf — вкладка «анализ» будет пустой.
+  положите модели туда или задайте каталог явно:
+    MODELS_DIR=$HOME/models ./scripts/gfx906-up.sh
+TXT
+fi
 
 cat > "$ENVFILE" <<EOF
 # создано scripts/gfx906-up.sh — правьте свободно
@@ -100,7 +121,11 @@ echo "→ $ENVFILE: модели из $MODELS_DIR${MODEL_FILE:+, модель $M
 
 # ---------- 4. образ ----------
 if [ "$BUILD" -eq 1 ]; then
-    if docker image inspect fulcrum:gfx906 >/dev/null 2>&1; then
+    if [ "$REBUILD" -eq 1 ]; then
+        echo "→ пересборка fulcrum:gfx906 (--rebuild)"
+        ROCM_BASE="${ROCM_BASE:-mixa3607/rocm-gfx906:10.1-complete}"
+        ./scripts/build-image.sh --target gfx906 --tag fulcrum:gfx906 --build-arg "ROCM_BASE=$ROCM_BASE"
+    elif docker image inspect fulcrum:gfx906 >/dev/null 2>&1; then
         echo "→ образ fulcrum:gfx906 уже есть (пересобрать: --build принудительно)"
     else
         ROCM_BASE="${ROCM_BASE:-mixa3607/rocm-gfx906:10.1-complete}"

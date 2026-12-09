@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod mlock;
+pub mod sysinfo;
 pub mod plan;
 pub mod hip;
 pub mod llama;

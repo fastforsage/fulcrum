@@ -356,6 +356,27 @@ docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
 
 ## 4а. GPU на реальном железе (MI50/gfx906)
 
+### Первое, что стоит запустить: `doctor`
+
+```bash
+docker compose --env-file .env.gfx906 -f docker-compose.gfx906.yml exec fulcrum fulcrum doctor
+```
+
+Печатает по строке на проверку — ✅/⚠️/❌ и рецепт:
+
+```
+✅ модели     /models: 3 файл(ов), 17.2 ГиБ · qwen3.gguf (17.1 ГиБ)
+✅ GPU        card0: 0.5 ГиБ, card1: 16.0 ГиБ (выбрана card1) · 39 °C
+✅ devices    /dev/kfd открывается, renderD128
+✅ HIP        libamdhip64 10.1 · AMD Instinct MI50 (16.0 ГиБ)
+⚠️ hsaco      /usr/local/lib/fulcrum/gemv_f32.hsaco: No such file or directory
+             └─ соберите ядро: `./scripts/build-hip.sh` и задайте FULCRUM_HSACO
+✅ mlock      лимит без лимита, 1 МиБ фиксируется
+✅ RAM        11.2 ГиБ свободно из 30.4 ГиБ, своп 0.0/29.0 ГиБ
+```
+
+`--json` — то же машинно-читаемо. Код возврата 1, если есть хоть один ❌.
+
 ### Короткий путь: одна команда
 
 ```bash
