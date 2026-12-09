@@ -14,7 +14,8 @@
   322 МБ) генерирует осмысленный текст; GGUF, SPM-токенизатор, деквант на лету,
   KV-cache, веб-монитор, Docker-образ. Плюс **MoE**: `qwen3moe` (Qwen3-30B-A3B
   и файнтюны) с маршрутизацией top-k, QK-нормами и `mmap` — см.
-  [docs/MOE.md](docs/MOE.md).
+  [docs/MOE.md](docs/MOE.md); план раскладки на карте (кэш экспертов, префетч,
+  CPU только для маршрутизации) — [docs/MOE-GPU.md](docs/MOE-GPU.md).
 - **Дальше:** E4 — GPU/HIP-ядра gfx906 (`trait Backend`, `dlopen(libamdhip64.so)`).
 
 Внешних библиотек и крейтов нет — только Rust std (`[dependencies]` пуст во всех
