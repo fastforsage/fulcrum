@@ -356,7 +356,40 @@ docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
 
 ## 4а. GPU на реальном железе (MI50/gfx906)
 
-Что нужно на хосте:
+### Короткий путь: одна команда
+
+```bash
+cd ~/fulcrum && git pull
+./scripts/gfx906-up.sh                    # собрать образ и поднять монитор
+./scripts/gfx906-up.sh --model ./models/qwen3-30b-a3b-q4_k_m.gguf --vram-mb 12288
+```
+
+Скрипт сам: проверяет `docker`, `/dev/kfd`, `/dev/dri`; выясняет gid групп
+`video`/`render` и пишет `.env.gfx906`; собирает `fulcrum:gfx906` (если образа
+ещё нет); прогоняет `devices` (HIP должен увидеть MI50); поднимает
+`docker-compose.gfx906.yml` и печатает адрес.
+
+Первый запуск **без** `--model` — это монитор с вкладкой «анализ»: там виден
+список `*.gguf` из смонтированного каталога, раскладка по VRAM/RAM и оценка
+ток/с по одной только шапке файла. Отсюда и берётся `--vram-mb` (свободная
+VRAM минус ~1 ГиБ на резерв).
+
+Вручную то же самое:
+
+```bash
+cd ~/fulcrum
+docker build --target gfx906 -t fulcrum:gfx906 .
+{ echo "VIDEO_GID=$(getent group video | cut -d: -f3)"; \
+  echo "RENDER_GID=$(getent group render | cut -d: -f3)"; } > .env.gfx906
+echo "MODEL_FILE=qwen3-30b-a3b-q4_k_m.gguf" >> .env.gfx906
+docker compose --env-file .env.gfx906 -f docker-compose.gfx906.yml up -d
+```
+
+Если `getent group render` ничего не вернул — это нормально, в compose
+подставится 109. Если `permission denied` на `/dev/kfd` — образ работает от
+`USER 10001`, добавьте в сервис `user: "0:0"`.
+
+### Что нужно на хосте
 
 1. Драйвер `amdgpu` и работающая ROCm (`rocminfo` видит карту, `hipcc` есть).
 2. Права на `/dev/kfd` и `/dev/dri` (обычно группа `video`/`render`).

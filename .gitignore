@@ -8,3 +8,6 @@
 # собранные образы (артефакт, не исходник)
 /fulcrum-*.tar.gz
 /fulcrum-*.tar.gz.sha256
+
+# env-файл от scripts/gfx906-up.sh (gid групп и пути этой машины)
+/.env.gfx906

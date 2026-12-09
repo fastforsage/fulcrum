@@ -387,6 +387,7 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 
 # сборка вручную (нужен демон docker)
 ./scripts/build-image.sh --tag fulcrum:dev --save --check
+./scripts/gfx906-up.sh --model ./models/qwen3.gguf   # MI50: образ + compose + проверки
 
 # сборка БЕЗ docker (песочница, CI без Docker-in-Docker) — тот же формат
 cargo build --release --locked && ./scripts/mkimage.py --tag fulcrum:dev

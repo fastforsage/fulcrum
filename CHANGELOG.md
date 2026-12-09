@@ -9,6 +9,13 @@
 
 ### Добавлено
 
+- **MI50 одной командой:** `./scripts/gfx906-up.sh` — проверки железа, gid групп
+  → `.env.gfx906`, сборка `fulcrum:gfx906`, `devices` (HIP видит карту),
+  `docker compose up -d` и адрес монитора. `docker-compose.gfx906.yml`
+  переписан под переменные (`MODEL_FILE`, `MODELS_DIR`, `PORT`, `VRAM_MB`,
+  `CTX`, `THREADS`): без `MODEL_FILE` поднимается монитор с вкладкой «анализ»,
+  с ним — генерация; `--mlock` включён, `ulimits.memlock: -1` на месте.
+  `scripts/build-image.sh` научился цели `gfx906`.
 - **Вкладка «анализ» в веб-мониторе.** `fulcrum serve` теперь отдаёт
   `GET /api/models` (список `.gguf` из `FULCRUM_MODELS_DIR`, по умолчанию
   `/models`) и `GET /api/plan?file=…&ctx=…&kv=…&vram_mb=…` — тот же расчёт,
