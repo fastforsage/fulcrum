@@ -75,6 +75,20 @@ pub struct Engine {
     last_micros: AtomicU64,
 }
 
+impl Engine {
+    /// Зафиксировать веса модели в RAM (`mlock`).
+    ///
+    /// Для MoE фиксируются только эксперты — именно они «холодные» и именно
+    /// они читаются на каждом промахе кэша; для плотной модели — весь файл.
+    pub fn lock_weights(&self) -> fulcrum_runtime::mlock::Report {
+        match self.model.lock() {
+            Ok(m) if m.cfg.is_moe() => m.lock_experts(),
+            Ok(m) => m.lock_all(),
+            Err(_) => fulcrum_runtime::mlock::Report::default(),
+        }
+    }
+}
+
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine").field("id", &self.id).finish()

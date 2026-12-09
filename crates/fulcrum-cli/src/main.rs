@@ -118,8 +118,10 @@ fn usage() {
     out!("         окружение: FULCRUM_BIND/MODEL/BACKEND/THREADS/CTX/HSACO/VRAM_MB");
     out!("       fulcrum serve [bind] [--model model.gguf] [--n 32]");
     out!("                        [--backend cpu|hip|auto] [--threads N] [--ctx N]");
-    out!("                        [--hsaco gemv.hsaco] [--vram-mb N]");
-    out!("                            (монитор; с --model ещё и HTTP-API: /v1/completions)");
+    out!("                        [--hsaco gemv.hsaco] [--vram-mb N] [--mlock]");
+    out!("                            (монитор + вкладка «анализ»: /api/models, /api/plan;");
+    out!("                             с --model ещё и HTTP-API: /v1/completions)");
+    out!("                            каталог моделей — FULCRUM_MODELS_DIR (по умолчанию /models)");
 }
 
 fn usage_short() {
@@ -220,6 +222,7 @@ fn serve(args: Vec<String>) {
     let mut hsaco: Option<String> = env_nonempty("FULCRUM_HSACO")
         .or_else(|| env_nonempty("FULCRUM_HIP_MODULE"));
     let mut ctx: Option<usize> = env_nonempty("FULCRUM_CTX").and_then(|v| v.parse().ok());
+    let mut mlock = std::env::var("FULCRUM_MLOCK").map(|v| v == "1" || v == "true").unwrap_or(false);
 
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -236,6 +239,7 @@ fn serve(args: Vec<String>) {
             "--vram-mb" => vram_mb = it.next().and_then(|v| v.parse().ok()),
             "--hsaco" => hsaco = it.next(),
             "--ctx" => ctx = it.next().and_then(|v| v.parse().ok()),
+            "--mlock" => mlock = true,
             other if other.starts_with('-') => {
                 eprintln!("serve: неизвестный флаг {other}");
                 std::process::exit(2);
@@ -247,7 +251,13 @@ fn serve(args: Vec<String>) {
     let engine = model.map(|path| {
         let backend = make_backend(kind, hsaco.as_deref(), vram_mb, threads);
         match fulcrum_server::Engine::open(std::path::Path::new(&path), backend, ctx) {
-            Ok(e) => std::sync::Arc::new(e),
+            Ok(e) => {
+                if mlock {
+                    let rep = e.lock_weights();
+                    eprintln!("{}", rep.describe());
+                }
+                std::sync::Arc::new(e)
+            }
             Err(e) => {
                 eprintln!("ошибка: {path}: {e}");
                 std::process::exit(1);
@@ -284,6 +294,8 @@ struct GenOpts {
     vram_mb: Option<usize>,
     /// Сколько потоков считать на CPU (иначе FULCRUM_THREADS / все ядра).
     threads: Option<usize>,
+    /// Зафиксировать веса в RAM (`mlock`): иначе своп и вытеснение съедают кэш.
+    mlock: bool,
 }
 
 fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
@@ -298,6 +310,7 @@ fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
         hsaco: None,
         vram_mb: None,
         threads: None,
+        mlock: std::env::var("FULCRUM_MLOCK").map(|v| v == "1" || v == "true").unwrap_or(false),
     };
     let mut words: Vec<String> = Vec::new();
     let mut it = tail.into_iter();
@@ -320,6 +333,7 @@ fn parse_gen_opts(tail: Vec<String>) -> GenOpts {
             // `-t` занят температурой в generate, поэтому только длинная форма
             "--threads" => o.threads = it.next().and_then(|v| v.parse().ok()),
             "--show-ids" => o.show_ids = true,
+            "--mlock" => o.mlock = true,
             other => words.push(other.to_string()),
         }
     }
@@ -704,6 +718,15 @@ fn generate(path: &str, args: Vec<String>) {
         }
     };
     let load_s = t0.elapsed().as_secs_f32();
+
+    if o.mlock {
+        let rep = if model.cfg.is_moe() {
+            model.lock_experts()
+        } else {
+            model.lock_all()
+        };
+        eprintln!("{}", rep.describe());
+    }
 
     if o.ctx > 0 {
         model.cfg.ctx = o.ctx.min(model.cfg.ctx);

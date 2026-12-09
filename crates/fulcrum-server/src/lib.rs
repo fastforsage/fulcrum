@@ -19,6 +19,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub mod analyze;
 pub mod engine;
 
 pub use engine::{Engine, GenOpts};
@@ -194,8 +195,23 @@ textarea{width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;borde
 button{margin-top:8px;background:#238636;color:#fff;border:0;border-radius:6px;padding:6px 14px;font-size:13px;cursor:pointer}
 button:disabled{background:#30363d;color:#8b949e;cursor:default}
 #out{white-space:pre-wrap;font:13px/1.45 ui-monospace,monospace;margin-top:8px;color:#c9d1d9;min-height:1.4em}
+nav{display:flex;gap:6px;padding:8px 16px 0}
+nav button{margin:0;background:#161b22;border:1px solid #30363d;color:#8b949e;border-radius:6px;padding:5px 12px}
+nav button.on{background:#1f6feb;border-color:#1f6feb;color:#fff}
+label{display:inline-block;color:#8b949e;font-size:12px;margin:8px 12px 0 0}
+input,select{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:4px 6px;font:13px ui-monospace,monospace}
+input[type=number]{width:90px}
+#an-res{margin:10px 16px}
+.row{display:flex;justify-content:space-between;gap:12px;padding:3px 0;border-bottom:1px solid #21262d}
+.row span:first-child{color:#8b949e}
+.advice{margin:8px 0 0;padding-left:18px;color:#c9d1d9}
+.advice li{margin:2px 0}
+.warn,.warn span{color:#d29922}
+.bad,.bad span{color:#f85149}
 </style>
 <h1>FULCRUM · monitor</h1>
+<nav><button id="tab-mon" class="on">монитор</button><button id="tab-an">анализ</button></nav>
+<div id="view-mon">
 <div class="g" id="cards">loading…</div>
 <div class="err" id="err"></div>
 <div class="p" id="gen" hidden>
@@ -203,6 +219,23 @@ button:disabled{background:#30363d;color:#8b949e;cursor:default}
  <textarea id="prompt" rows="2">Once upon a time</textarea>
  <button id="go">сгенерировать</button>
  <div id="out"></div>
+</div>
+</div>
+<div id="view-an" hidden>
+<div class="p">
+ <div class="k">модель из каталога</div>
+ <label>файл <select id="an-file"></select></label>
+ <button id="an-reload">обновить</button>
+ <div style="margin-top:6px">
+  <label>ctx <input type="number" id="an-ctx" placeholder="как в модели" min="0"></label>
+  <label>kv <select id="an-kv"><option value="q8_0">q8_0</option><option value="f32">f32</option></select></label>
+  <label>VRAM МиБ <input type="number" id="an-vram" placeholder="свободно"></label>
+  <label>RAM МиБ <input type="number" id="an-ram" placeholder="свободно"></label>
+  <button id="an-go">проанализировать</button>
+ </div>
+ <div id="an-err" class="err" style="padding:0"></div>
+</div>
+<div id="an-res"></div>
 </div>
 <script>
 const F=n=>n==null?"—":n;
@@ -260,6 +293,83 @@ go.onclick=async()=>{
   }
  }catch(e){out.textContent="ошибка запроса: "+e}
  finally{go.disabled=false}
+};
+
+// ---- вкладки ----
+const views={mon:document.getElementById("view-mon"),an:document.getElementById("view-an")};
+function show(v){
+ for(const k in views)views[k].hidden=(k!==v);
+ document.getElementById("tab-mon").classList.toggle("on",v==="mon");
+ document.getElementById("tab-an").classList.toggle("on",v==="an");
+ if(v==="an")loadModels();
+}
+document.getElementById("tab-mon").onclick=()=>show("mon");
+document.getElementById("tab-an").onclick=()=>show("an");
+
+// ---- анализ ----
+const anFile=document.getElementById("an-file"),anErr=document.getElementById("an-err"),
+      anRes=document.getElementById("an-res"),anGo=document.getElementById("an-go");
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const row=(k,v)=>`<div class="row"><span>${esc(k)}</span><span>${v}</span></div>`;
+async function loadModels(){
+ anErr.textContent="";
+ try{
+  const j=await(await fetch("/api/models")).json();
+  anFile.innerHTML=(j.models||[]).map(m=>`<option value="${esc(m.name)}">${esc(m.name)} — ${GiB(m.bytes)}</option>`).join("");
+  if(!j.models||!j.models.length){anFile.innerHTML="<option value=\"\">—</option>";anErr.textContent=j.hint||"в каталоге нет .gguf"}
+ }catch(e){anErr.textContent="нет связи: "+e}
+}
+document.getElementById("an-reload").onclick=loadModels;
+anGo.onclick=async()=>{
+ const q=new URLSearchParams();
+ if(anFile.value)q.set("file",anFile.value);
+ const ctx=document.getElementById("an-ctx").value.trim();
+ const vram=document.getElementById("an-vram").value.trim();
+ const ram=document.getElementById("an-ram").value.trim();
+ if(ctx)q.set("ctx",ctx);
+ if(vram)q.set("vram_mb",vram);
+ if(ram)q.set("ram_mb",ram);
+ q.set("kv",document.getElementById("an-kv").value);
+ anGo.disabled=true;anErr.textContent="";anRes.textContent="считаю…";
+ try{
+  const r=await fetch("/api/plan?"+q);
+  const j=await r.json();
+  if(!r.ok||j.error){anRes.textContent="";anErr.textContent=j.error||("HTTP "+r.status);return}
+  let h="";
+  h+=`<div class="p"><div class="k">модель</div>`+
+     row("файл",esc(j.file))+
+     row("архитектура",esc(j.arch)+(j.supported_arch?"":" <span class=\"bad\">· движок не умеет</span>"))+
+     (j.arch_note?`<div class="row warn"><span>заметка</span><span>${esc(j.arch_note)}</span></div>`:"")+
+     row("поддержано",j.supported_arch?"<span>да</span>":"<span>нет — считать не будем</span>")+
+     row("слои / эксперты",`${j.layers} / ${j.experts} (активных ${j.experts_used})`)+
+     row("размер файла",GiB(j.file_bytes))+
+     row("плотная часть",GiB(j.dense_bytes))+row("эксперты",GiB(j.experts_total*j.expert_bytes))+
+     row("роутеры",GiB(j.router_bytes))+
+     (j.unsupported&&j.unsupported.length?`<div class="row bad"><span>не поддержано</span><span>${esc(j.unsupported.join(", "))}</span></div>`:"")+
+     `</div>`;
+  h+=`<div class="p"><div class="k">раскладка</div>`+
+     row("режим",`<b>${esc(j.placement)}</b>`)+
+     row("VRAM",`${GiB(j.vram_mb*1048576)} (резерв ${j.reserve_mb} МиБ)`)+
+     row("RAM",GiB(j.ram_mb*1048576))+
+     row("в VRAM постоянно",GiB(j.fixed_vram))+
+     row("экспертов в VRAM",`${j.expert_slots} / ${j.experts_total}`)+
+     row("экспертов в RAM",j.experts_in_ram)+
+     row("нужно RAM",GiB(j.ram_needed))+
+     row("байт на токен",(j.bytes_per_token/1048576).toFixed(1)+" МиБ")+
+     `</div>`;
+  const tps=x=>x==null?"—":`${x.toFixed(1)} ток/с`;
+  h+=`<div class="p"><div class="k">скорость (оценка, не замер)</div>`+
+     row("при этой раскладке",`<b>${tps(j.tps_plan)}</b>`)+
+     row("если всё в VRAM",tps(j.tps_all_vram))+
+     row("если промахи считать на CPU",tps(j.tps_cpu_branch))+
+     row("КПД полосы",(j.eff*100).toFixed(0)+"%")+
+     `<div class="k" style="margin-top:10px">что даст больше всего</div><ol class="advice">`+
+     (j.advice||[]).map(a=>`<li>${esc(a)}</li>`).join("")+`</ol>`+
+     `<div class="k" style="margin-top:10px">допущения</div><ul class="advice">`+
+     (j.hardware||[]).map(a=>`<li>${esc(a)}</li>`).join("")+`</ul></div>`;
+  anRes.innerHTML=h;
+ }catch(e){anRes.textContent="";anErr.textContent="ошибка запроса: "+e}
+ finally{anGo.disabled=false}
 };
 </script>"#;
 
@@ -399,6 +509,28 @@ pub fn handle_with(stream: &mut TcpStream, engine: Option<&Engine>) -> io::Resul
             &stats_json_with(&collect_sys(), engine),
         ),
         (_, "/health") => respond(stream, "200 OK", "application/json", "{\"ok\":true}"),
+        (_, "/api/models") => respond(
+            stream,
+            "200 OK",
+            "application/json; charset=utf-8",
+            &analyze::models_json(&analyze::models_dir()),
+        ),
+        (_, "/api/plan") => {
+            let q = parse_query(&req.query);
+            let (code, body) = analyze::plan_for(
+                &analyze::models_dir(),
+                &q,
+                plan_defaults(),
+                hardware_notes(),
+            );
+            let status = match code {
+                200 => "200 OK",
+                400 => "400 Bad Request",
+                404 => "404 Not Found",
+                _ => "500 Internal Server Error",
+            };
+            respond(stream, status, "application/json; charset=utf-8", &body)
+        }
         ("GET", "/v1/models") => match engine {
             Some(e) => respond(
                 stream,
@@ -422,6 +554,50 @@ pub fn handle_with(stream: &mut TcpStream, engine: Option<&Engine>) -> io::Resul
         },
         _ => respond(stream, "404 Not Found", "text/plain; charset=utf-8", "404"),
     }
+}
+
+/// Что подставить, если `vram_mb`/`ram_mb` не передали: свободная память
+/// машины (GPU — из sysfs, RAM — из `/proc/meminfo`).
+fn plan_defaults() -> fulcrum_runtime::plan::PlanOpts {
+    let sys = collect_sys();
+    let free_ram_mb = (sys.mem_total_kib.saturating_sub(sys.mem_used_kib) / 1024).max(512);
+    let free_vram_mb = collect_gpu()
+        .map(|g| {
+            let total = g.vram_total.unwrap_or(0) / (1024 * 1024);
+            let used = g.vram_used.unwrap_or(0) / (1024 * 1024);
+            total.saturating_sub(used)
+        })
+        .unwrap_or(0);
+    fulcrum_runtime::plan::PlanOpts {
+        vram_mb: free_vram_mb,
+        ram_mb: free_ram_mb,
+        ..Default::default()
+    }
+}
+
+/// Человеческие строки про железо — их же показывает вкладка «Анализ».
+fn hardware_notes() -> Vec<String> {
+    let mut v = Vec::new();
+    match collect_gpu() {
+        Some(g) => {
+            let mib = 1024.0 * 1024.0;
+            let total = g.vram_total.unwrap_or(0);
+            let free = total.saturating_sub(g.vram_used.unwrap_or(0));
+            v.push(format!(
+                "GPU: {:.1} ГиБ всего, свободно {:.1} ГиБ",
+                total as f64 / mib,
+                free as f64 / mib
+            ));
+        }
+        None => v.push("GPU: sysfs amdgpu не найден — считаем, что VRAM нет".to_string()),
+    }
+    let sys = collect_sys();
+    v.push(format!(
+        "RAM: {:.1} ГиБ доступно из {:.1} ГиБ",
+        sys.mem_total_kib.saturating_sub(sys.mem_used_kib) as f64 / (1024.0 * 1024.0),
+        sys.mem_total_kib as f64 / (1024.0 * 1024.0)
+    ));
+    v
 }
 
 fn no_model(stream: &mut TcpStream) -> io::Result<()> {
@@ -633,8 +809,11 @@ mod tests {
     #[test]
     fn page_is_light() {
         // одна страница, без внешних ресурсов — быстрая загрузка
-        assert!(PAGE.len() < 8 * 1024, "страница тяжелее8КБ: {}", PAGE.len());
+        // (вкладка «анализ» добавляет ~2 КБ: инлайн-JS, но всё ещё без CDN)
+        assert!(PAGE.len() < 16 * 1024, "страница тяжелее16КБ: {}", PAGE.len());
         assert!(PAGE.contains("/api/stats"));
+        assert!(PAGE.contains("/api/models") && PAGE.contains("/api/plan"));
+        assert!(PAGE.contains("id=\"view-an\""), "нет вкладки анализа");
         assert!(!PAGE.contains("http://") && !PAGE.contains("https://"), "внешние ссылки");
     }
 
@@ -661,6 +840,17 @@ mod tests {
         assert!(root.starts_with("HTTP/1.1 200"));
         assert!(root.contains("text/html"));
         assert!(root.contains("FULCRUM"));
+
+        let models = get("/api/models");
+        assert!(models.starts_with("HTTP/1.1 200"), "{models}");
+        assert!(models.contains("\"models\":["), "{models}");
+
+        // без файла / с чужим путём — 400, и это JSON, а не паника
+        let bad = get("/api/plan");
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        assert!(bad.contains("\"error\""), "{bad}");
+        let trav = get("/api/plan?file=..%2Fetc%2Fpasswd.gguf");
+        assert!(trav.starts_with("HTTP/1.1 400"), "{trav}");
 
         let api = get("/api/stats");
         assert!(api.starts_with("HTTP/1.1 200"));

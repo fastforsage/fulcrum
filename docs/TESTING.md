@@ -4,7 +4,7 @@
 **как** поддерживать тесты в рабочем состоянии. Он же — инструкция для того,
 кто впервые ломает тест и не понимает, «эталон врёт или код».
 
-Сводка на текущий момент: **210 тестов + 1 doctest = 211 проверок**, ещё
+Сводка на текущий момент: **237 тестов + 1 doctest = 238 проверок**, ещё
 **5 тестов помечены `#[ignore]`** — они запускаются только на настоящей карте
 (`scripts/gpu-acceptance.sh`). `cargo test --workspace` ≈ 7 секунд,
 внешних зависимостей нет (тестовый каркас `fulcrum-testkit` — тоже только std).
@@ -57,18 +57,20 @@ GPU-путь проверяется на поддельной `libamdhip64.so`, 
 | `crates/fulcrum-gguf/tests/parse.rs` | 4 | выравнивание data-секции (32/64/1024), смещения тензоров, размеры квантованных блоков, версия/magic/обрезка файла |
 | `crates/fulcrum-tokenizer/src/lib.rs` | 8 | SPM, byte-fallback, BOS/EOS |
 | `crates/fulcrum-tokenizer/tests/edges.rs` | 9 | multibyte, `<0xXX>`-края, `<unk>` вместо байта, спец-токены не матчатся из текста, отказ на BPE |
-| `crates/fulcrum-kernels/src/*` | 21 | GEMM/softmax/attention/RMSNorm/MoE + деквант K-квантов + инварианты таблиц IQ2_XXS |
-| `crates/fulcrum-kernels/tests/golden_dequant.rs` | 7 | **сверка с ggml**: Q2_K/Q4_K/Q5_K/IQ2_XXS на 8 блоках каждого типа, F16/BF16, `dequant_row_by_id` |
+| `crates/fulcrum-kernels/src/*` | 29 | GEMM/softmax/attention/RMSNorm/MoE + деквант всех ходовых квантов (K-кванты, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_K`) + инварианты таблиц IQ2_XXS |
+| `crates/fulcrum-kernels/tests/golden_dequant.rs` | 14 | **сверка с ggml**: `Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K`, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0`, IQ2_XXS — по 8 блоков каждого, плюс F16/BF16 и `dequant_row_by_id` |
+| `crates/fulcrum-runtime/src/mlock.rs` | 4 | `mlock`: выравнивание диапазонов по страницам, «просили/зафиксировали» без вранья, текст отказа с `ulimits: memlock: -1` |
 | `crates/fulcrum-runtime/src/plan.rs` | 10 | **Планировщик раскладки**: размер эксперта (а не сумма по слоям), KV f32/q8_0, слотов экспертов в бюджете VRAM, `Hybrid/RamOnly/TooBig`, чтение на токен, оценки ток/с (HBM2, PCIe, CPU-ветка), советы, сверка с примером из `docs/MOE.md` |
 | `crates/fulcrum-runtime/tests/plan.rs` | 3 | факты из настоящей шапки GGUF: размер эксперта = три матрицы одного слоя, `AllVram`/`RamOnly` по бюджету, разница KV f32−q8_0 ровно равна KV-части |
 | `crates/fulcrum-runtime/src/lib.rs` | 13 | forward эталонной f32-модели, шов `Backend`/`CpuBackend` (`dequant_row`, `Gemv::validate`), `HipBackend` (выбор ядра, раскладка сетки) |
-| `crates/fulcrum-runtime/tests/moe.rs` | 6 | **MoE**: конфиг `qwen3moe` из GGUF (эксперты, top-k, `head_dim` из внимания), детерминизм forward, **эквивалентность плотной llama при одном эксперте** (Δ<1e-4), эксперты в `Q4_K`/`Q6_K`, веса роутера нормированы и отсортированы |
+| `crates/fulcrum-runtime/tests/moe.rs` | 8 | **MoE**: конфиг `qwen3moe` из GGUF (эксперты, top-k, `head_dim` из внимания), детерминизм forward, **эквивалентность плотной llama при одном эксперте** (Δ<1e-4), эксперты в `Q4_K`/`Q6_K`, веса роутера нормированы и отсортированы |
 | `crates/fulcrum-runtime/tests/backends.rs` | 8 | **паритет бэкендов**: CPU против независимой реализации (`1e-5`), CPU против HIP на заглушке (`1e-6`, top-1) для F32 и **Q4_K** (ненулевые веса, кэш VRAM не растёт), отказ на Q3_K, текст ошибки без ROCm, дефолт `cpu`, **числа при 1 и 4 потоках совпадают побитово** (`to_bits`), 32 потока при 2 строках не ломают результат |
 | `crates/fulcrum-runtime/tests/gpu_hardware.rs` | 5 `#[ignore]` | **приёмка на настоящей карте**: устройство и его числа, паритет F32 и Q4_K с CPU, GPU не в разы медленнее CPU, 20 генераций не растят VRAM. Запуск — `FULCRUM_REQUIRE_GPU=1 … --ignored` (без него падение, а не пропуск) |
 | `crates/fulcrum-hip/src/lib.rs` | 13 | dlopen-обвязка: «библиотеки нет» — мягкая ошибка, чужая библиотека → список символов, декодирование версии, оценка Гфлоп/с для MI50; **разбор `dlerror`** (`is_missing_self`: нет файла / нет зависимости / другая glibc), битый симлинк, подсказки про `gfx906`, `LD_LIBRARY_PATH` и монтирование; разбор «нет зависимости `libfmt.so.12`» и её поиск рядом с библиотекой/в `/opt/rocm`/в системе |
 | `crates/fulcrum-hip/tests/stub.rs` | 5 | сквозной путь на поддельной `libamdhip64.so`: две карты, alloc/copy/free, пустой модуль, неизвестное ядро по имени, **реальный матвек через `gemv_f32`** |
 | `crates/fulcrum-runtime/tests/forward.rs` | 12 | разбор конфига, tied-output, детерминизм, KV-cache = полный пересчёт, перестановка словаря, F16-веса, отказы |
-| `crates/fulcrum-server/src/lib.rs` | 4 | JSON-схема метрик, «страница лёгкая» |
+| `crates/fulcrum-server/src/lib.rs` | 5 | JSON-схема метрик, «страница лёгкая» (без CDN, вкладка анализа), роуты `/api/models` и `/api/plan` отвечают JSON, а не паникой |
+| `crates/fulcrum-server/src/analyze.rs` | 5 | вкладка «анализ»: список только `*.gguf` по размеру, отказ `../`/подкаталогов и не-`.gguf` (400) и отсутствующего файла (404), настоящий GGUF → план с экспертами/ctx/бюджетами, чужая архитектура → `supported_arch:false`, незнакомая → `arch_note` |
 | `crates/fulcrum-server/src/engine.rs` | 10 | движок API: разбор JSON-полей (`json_str`/`json_num`/`json_bool`, вложенный ключ не подменяет верхний уровень), экранирование и обратный разбор, argmax при `temperature=0`, частота веток при горячем сэмплинге, общий префикс по границе символов |
 | `crates/fulcrum-server/tests/api.rs` | 9 | **HTTP-API генерации**: форма `/v1/models`; `/v1/completions` без потока детерминирован при `temperature:0` и совпадает с прямым вызовом `Engine::generate`; SSE-кадры (Content-Type, нет `Content-Length`, `finish_reason`, `[DONE]`); поток и обычный ответ склеиваются в один текст; `/api/stats` с блоком `model` и ток/с; **503 без модели при живом мониторе**; **отмена** колбэком (`reason:"cancelled"`); промпт длиннее ctx → 400 |
 | `crates/fulcrum-server/tests/http_edges.rs` | 6 | query-строка, 404, POST, пустой запрос, Content-Length = тело |
@@ -140,11 +142,18 @@ CI (`.github/workflows/build.yml`) гоняет `cargo test --workspace --locked
 `crates/fulcrum-kernels/tests/fixtures/` — по 8 случайных блоков на формат:
 
 ```
-q2_k.bin / q2_k.f32      84 Б блока  → 2048 значений
-q4_k.bin / q4_k.f32     144 Б
-q5_k.bin / q5_k.f32     176 Б
+q4_0.bin  / q4_0.f32     18 Б блока, 32 значения   (так же q4_1, q5_0, q5_1, q8_0)
+q2_k.bin  / q2_k.f32     84 Б блока  → 2048 значений
+q3_k.bin  / q3_k.f32    110 Б
+q4_k.bin  / q4_k.f32    144 Б
+q5_k.bin  / q5_k.f32    176 Б
+q6_k.bin  / q6_k.f32    210 Б
+q8_k.bin  / q8_k.f32    292 Б
 iq2_xxs.bin / iq2_xxs.f32 66 Б
 ```
+
+Генератор — `docs/tools/gen_quant_fixtures.py`, эталон — `docs/tools/deq.c`
+(собирается из `ggml-quants.c` llama.cpp, рецепт в шапке файла).
 
 `.f32` получен **эталонным** `dequantize_row_*` из llama.cpp, не нашим кодом.
 Тест требует совпадения с точностью `1e-6` — это численный контракт движка.

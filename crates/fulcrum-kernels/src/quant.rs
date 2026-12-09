@@ -164,6 +164,137 @@ pub fn dequant_q5_k(block: &[u8], y: &mut [f32]) {
     }
 }
 
+/// Q3_K: 110 байт на 256 значений (`hmask[32]`, `qs[64]`, `scales[12]`, `d` f16).
+///
+/// 6-битные шкалы упакованы «крестом» (12 байт на 16 значений) — тот же
+/// трюк с масками, что и в llama.cpp: два младших бита каждой шкалы лежат в
+/// байтах 8..12, по два бита на шкалу. Старший бит кванта — в `hmask`:
+/// бит выставлен → значение положительное (0..3), снят → отрицательное (−4..−1).
+pub fn dequant_q3_k(block: &[u8], y: &mut [f32]) {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+
+    let d_all = f16_at(block, 108);
+    let q = &block[32..96];
+    let hm = &block[..32];
+
+    // 12 байт шкал → 16 шестибитных значений (тот же трюк, что в llama.cpp)
+    let word = |off: usize| {
+        u32::from_le_bytes([block[96 + off], block[97 + off], block[98 + off], block[99 + off]])
+    };
+    let (w0, w1, w2) = (word(0), word(4), word(8));
+    let aux = [
+        (w0 & KMASK2) | (((w2 >> 0) & KMASK1) << 4),
+        (w1 & KMASK2) | (((w2 >> 2) & KMASK1) << 4),
+        ((w0 >> 4) & KMASK2) | (((w2 >> 4) & KMASK1) << 4),
+        ((w1 >> 4) & KMASK2) | (((w2 >> 6) & KMASK1) << 4),
+    ];
+    let scales: [i8; 16] = std::array::from_fn(|i| aux[i / 4].to_le_bytes()[i % 4] as i8);
+
+    let mut is = 0;
+    let mut m: u8 = 1;
+    for n in 0..2 {
+        let qn = n * 32;
+        let mut shift = 0;
+        for _ in 0..4 {
+            let dl = d_all * (scales[is] as i32 - 32) as f32;
+            is += 1;
+            for l in 0..16 {
+                let hi = if hm[l] & m != 0 { 0 } else { 4 };
+                y[n * 128 + (shift / 2) * 32 + l] =
+                    dl * (((q[qn + l] >> shift) & 3) as i8 - hi) as f32;
+            }
+            let dl = d_all * (scales[is] as i32 - 32) as f32;
+            is += 1;
+            for l in 0..16 {
+                let hi = if hm[l + 16] & m != 0 { 0 } else { 4 };
+                y[n * 128 + (shift / 2) * 32 + 16 + l] =
+                    dl * (((q[qn + l + 16] >> shift) & 3) as i8 - hi) as f32;
+            }
+            shift += 2;
+            m <<= 1;
+        }
+    }
+}
+
+/// Q4_0: 18 байт на 32 значения (`d` f16 + `qs[16]`). Полубайты идут парами:
+/// младший — значение `j`, старший — `j + 16`, центр — 8.
+pub fn dequant_q4_0(block: &[u8], y: &mut [f32]) {
+    let d = f16_at(block, 0);
+    let qs = &block[2..18];
+    for j in 0..16 {
+        let q = qs[j];
+        y[j] = d * ((q & 0xF) as f32 - 8.0);
+        y[j + 16] = d * ((q >> 4) as f32 - 8.0);
+    }
+}
+
+/// Q4_1: 20 байт на 32 значения (`d`, `m` f16 + `qs[16]`), значение = `d*q + m`.
+pub fn dequant_q4_1(block: &[u8], y: &mut [f32]) {
+    let d = f16_at(block, 0);
+    let m = f16_at(block, 2);
+    let qs = &block[4..20];
+    for j in 0..16 {
+        let q = qs[j];
+        y[j] = d * (q & 0xF) as f32 + m;
+        y[j + 16] = d * (q >> 4) as f32 + m;
+    }
+}
+
+/// Пятый бит Q5_0/Q5_1: 32 бита `qh` на блок, по одному на значение.
+#[inline]
+fn q5_high(qh: u32, j: usize) -> u8 {
+    ((qh >> j) & 1) as u8
+}
+
+/// Q5_0: 22 байта на 32 значения (`d` f16, `qh` u32, `qs[16]`).
+pub fn dequant_q5_0(block: &[u8], y: &mut [f32]) {
+    let d = f16_at(block, 0);
+    let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+    let qs = &block[6..22];
+    for j in 0..16 {
+        let q = qs[j];
+        let lo = (q & 0xF) | (q5_high(qh, j) << 4);
+        let hi = (q >> 4) | (q5_high(qh, j + 16) << 4);
+        y[j] = d * (lo as f32 - 16.0);
+        y[j + 16] = d * (hi as f32 - 16.0);
+    }
+}
+
+/// Q5_1: 24 байта на 32 значения (`d`, `m` f16, `qh` u32, `qs[16]`).
+pub fn dequant_q5_1(block: &[u8], y: &mut [f32]) {
+    let d = f16_at(block, 0);
+    let m = f16_at(block, 2);
+    let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    let qs = &block[8..24];
+    for j in 0..16 {
+        let q = qs[j];
+        let lo = (q & 0xF) | (q5_high(qh, j) << 4);
+        let hi = (q >> 4) | (q5_high(qh, j + 16) << 4);
+        y[j] = d * lo as f32 + m;
+        y[j + 16] = d * hi as f32 + m;
+    }
+}
+
+/// Q8_0: 34 байта на 32 значения (`d` f16 + 32 × int8).
+pub fn dequant_q8_0(block: &[u8], y: &mut [f32]) {
+    let d = f16_at(block, 0);
+    for (j, v) in y.iter_mut().enumerate().take(32) {
+        *v = d * block[2 + j] as i8 as f32;
+    }
+}
+
+/// Q8_K: 292 байта на 256 значений (`d` f32, 256 × int8, 16 × int16 `bsums`).
+///
+/// `bsums` нужны только квантователю для блочных сумм — при декванте не
+/// читаются; в файле они всё равно лежат, поэтому шаг блока 292.
+pub fn dequant_q8_k(block: &[u8], y: &mut [f32]) {
+    let d = f32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+    for (j, v) in y.iter_mut().enumerate().take(QK_K) {
+        *v = d * block[4 + j] as i8 as f32;
+    }
+}
+
 /// Q6_K: 210 байт на 256 значений (`ql[128]`, `qh[64]`, `scales[16]` int8, `d` f16).
 ///
 /// Раскладка из `dequantize_row_q6_K` (ggml-quants.c): 6-битные коды 0..63 со
@@ -243,40 +374,67 @@ pub fn dequant_bf16(src: &[u8], y: &mut [f32]) {
 }
 
 /// Деквант одной строки произвольным типом (обёртка для CLI и тестов).
+/// Умеем ли деквантовать этот `type_id` GGUF (одно место правды).
+pub fn supported(dtype_id: u32) -> bool {
+    use fulcrum_gguf::DType;
+    match DType::from_u32(dtype_id) {
+        Some(
+            DType::F32
+            | DType::F16
+            | DType::BF16
+            | DType::Q4_0
+            | DType::Q4_1
+            | DType::Q5_0
+            | DType::Q5_1
+            | DType::Q8_0
+            | DType::Q2_K
+            | DType::Q3_K
+            | DType::Q4_K
+            | DType::Q5_K
+            | DType::Q6_K
+            | DType::Q8_K
+            | DType::IQ2_XXS,
+        ) => true,
+        _ => false,
+    }
+}
+
 pub fn dequant_row_by_id(dtype_id: u32, row: &[u8], y: &mut [f32]) -> Result<(), String> {
     let dt = fulcrum_gguf::DType::from_u32(dtype_id).ok_or("неизвестный dtype")?;
-    match dt {
-        fulcrum_gguf::DType::F32 => copy_f32(row, y),
-        fulcrum_gguf::DType::F16 => dequant_f16(row, y),
-        fulcrum_gguf::DType::BF16 => dequant_bf16(row, y),
-        fulcrum_gguf::DType::Q2_K => {
-            for (b, c) in row.chunks_exact(84).enumerate() {
-                dequant_q2_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
+    let (block, per, f): (usize, usize, fn(&[u8], &mut [f32])) = match dt {
+        fulcrum_gguf::DType::F32 => (4, 1, |src, dst| {
+            for (i, v) in dst.iter_mut().enumerate() {
+                let o = i * 4;
+                *v = f32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
             }
-        }
-        fulcrum_gguf::DType::Q4_K => {
-            for (b, c) in row.chunks_exact(144).enumerate() {
-                dequant_q4_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        fulcrum_gguf::DType::Q5_K => {
-            for (b, c) in row.chunks_exact(176).enumerate() {
-                dequant_q5_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        fulcrum_gguf::DType::Q6_K => {
-            for (b, c) in row.chunks_exact(210).enumerate() {
-                dequant_q6_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        fulcrum_gguf::DType::IQ2_XXS => {
-            for (b, c) in row.chunks_exact(66).enumerate() {
-                dequant_iq2_xxs(c, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
+        }),
+        fulcrum_gguf::DType::F16 => (2, 1, dequant_f16),
+        fulcrum_gguf::DType::BF16 => (2, 1, dequant_bf16),
+        fulcrum_gguf::DType::Q4_0 => (18, 32, dequant_q4_0),
+        fulcrum_gguf::DType::Q4_1 => (20, 32, dequant_q4_1),
+        fulcrum_gguf::DType::Q5_0 => (22, 32, dequant_q5_0),
+        fulcrum_gguf::DType::Q5_1 => (24, 32, dequant_q5_1),
+        fulcrum_gguf::DType::Q8_0 => (34, 32, dequant_q8_0),
+        fulcrum_gguf::DType::Q2_K => (84, QK_K, dequant_q2_k),
+        fulcrum_gguf::DType::Q3_K => (110, QK_K, dequant_q3_k),
+        fulcrum_gguf::DType::Q4_K => (144, QK_K, dequant_q4_k),
+        fulcrum_gguf::DType::Q5_K => (176, QK_K, dequant_q5_k),
+        fulcrum_gguf::DType::Q6_K => (210, QK_K, dequant_q6_k),
+        fulcrum_gguf::DType::Q8_K => (292, QK_K, dequant_q8_k),
+        fulcrum_gguf::DType::IQ2_XXS => (66, QK_K, dequant_iq2_xxs),
         other => return Err(format!("{} не поддержан", other.name())),
-    }
+    };
+    spread(row, block, per, f, y);
     Ok(())
+}
+
+/// Разложить строку по блокам, не выходя за `y`: короткая или битая строка
+/// даёт меньше значений, а не панику (файлы приходят извне).
+fn spread(row: &[u8], block_bytes: usize, per: usize, f: fn(&[u8], &mut [f32]), y: &mut [f32]) {
+    let blocks = (row.len() / block_bytes).min(y.len() / per);
+    for b in 0..blocks {
+        f(&row[b * block_bytes..(b + 1) * block_bytes], &mut y[b * per..(b + 1) * per]);
+    }
 }
 
 #[cfg(test)]
@@ -504,5 +662,145 @@ mod tests {
         // сетка 0 — все 0x08, значит значения кратные 0.25 * 8 = 2.0 и меньше
         assert!(y.iter().all(|v| v.is_finite()));
         assert!(y.iter().any(|v| *v != 0.0));
+    }
+
+    #[test]
+    fn q3_k_scales_and_hmask() {
+        // d=1, все 16 шкал = 33 → (33−32)=1; hmask=0xFF → все кванты «положительные»
+        let mut b = vec![0u8; 110];
+        b[..32].fill(0xFF); // hmask
+        b[32..96].fill(0xFF); // qs: все нибблы = 3
+        b[96..104].fill(0x11); // младшие полубайты шкал = 1
+        b[104..108].fill(0xAA); // старшие два бита: по 2 в каждой паре бит
+        b[108..110].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1.0
+        let mut y = vec![0f32; QK_K];
+        dequant_q3_k(&b, &mut y);
+        assert!(y.iter().all(|v| (*v - 3.0).abs() < 1e-6), "{}", y[0]);
+
+        // hmask без старшего бита → 3 − 4 = −1
+        b[..32].fill(0x00);
+        dequant_q3_k(&b, &mut y);
+        assert!(y.iter().all(|v| (*v + 1.0).abs() < 1e-6), "{}", y[0]);
+
+        // кванты 0 и старший бит снят → 0 − 4
+        b[32..96].fill(0x00);
+        dequant_q3_k(&b, &mut y);
+        assert!(y.iter().all(|v| (*v + 4.0).abs() < 1e-6), "{}", y[0]);
+
+        // половина дорожек: hmask[0..16] выставлен, [16..32] — нет
+        b[..16].fill(0xFF);
+        b[16..32].fill(0x00);
+        b[32..96].fill(0xFF);
+        dequant_q3_k(&b, &mut y);
+        assert!((y[0] - 3.0).abs() < 1e-6, "{}", y[0]);
+        assert!((y[16] + 1.0).abs() < 1e-6, "{}", y[16]);
+        // второй блок по 128 значений: q идёт дальше на 32 байта, шкалы те же
+        assert!((y[128] - 3.0).abs() < 1e-6, "{}", y[128]);
+    }
+
+    #[test]
+    fn q4_0_nibbles_around_eight() {
+        let mut b = vec![0u8; 18];
+        b[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1
+        b[2..18].fill(0x1F); // младший 15 → 7, старший 1 → −7
+        let mut y = vec![0f32; 32];
+        dequant_q4_0(&b, &mut y);
+        assert!((y[0] - 7.0).abs() < 1e-6);
+        assert!((y[16] + 7.0).abs() < 1e-6);
+        b[2..18].fill(0x88); // оба полубайта 8 → 0
+        dequant_q4_0(&b, &mut y);
+        assert!(y.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn q4_1_and_q5_1_apply_min() {
+        let mut b = vec![0u8; 20];
+        b[0..2].copy_from_slice(&0x4000u16.to_le_bytes()); // d = 2
+        b[2..4].copy_from_slice(&0xBC00u16.to_le_bytes()); // m = −1
+        b[4..20].fill(0xF3); // младший 3 → 2*3−1 = 5, старший 15 → 29
+        let mut y = vec![0f32; 32];
+        dequant_q4_1(&b, &mut y);
+        assert!((y[0] - 5.0).abs() < 1e-6, "{}", y[0]);
+        assert!((y[16] - 29.0).abs() < 1e-6, "{}", y[16]);
+
+        let mut b = vec![0u8; 24];
+        b[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1
+        b[2..4].copy_from_slice(&0x3800u16.to_le_bytes()); // m = 0.5
+        b[4..8].fill(0xFF); // qh: все пятые биты выставлены
+        b[8..24].fill(0x00); // код 16 → 16 + 0.5
+        let mut y = vec![0f32; 32];
+        dequant_q5_1(&b, &mut y);
+        assert!((y[0] - 16.5).abs() < 1e-6, "{}", y[0]);
+        b[4..8].fill(0x00); // без пятого бита код 0 → 0.5
+        dequant_q5_1(&b, &mut y);
+        assert!((y[0] - 0.5).abs() < 1e-6, "{}", y[0]);
+    }
+
+    #[test]
+    fn q5_0_high_bit_comes_from_qh() {
+        let mut b = vec![0u8; 22];
+        b[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1
+        let mut y = vec![0f32; 32];
+        dequant_q5_0(&b, &mut y); // qh = 0, qs = 0 → 0 − 16
+        assert!(y.iter().all(|v| (*v + 16.0).abs() < 1e-6));
+
+        b[2..6].fill(0xFF); // все пятые биты → 16 − 16 = 0
+        dequant_q5_0(&b, &mut y);
+        assert!(y.iter().all(|v| v.abs() < 1e-6));
+
+        b[2..6].fill(0x00);
+        b[6] = 0x01; // j=0: младший код 1 → 1 − 16 = −15
+        dequant_q5_0(&b, &mut y);
+        assert!((y[0] + 15.0).abs() < 1e-6, "{}", y[0]);
+        assert!((y[1] + 16.0).abs() < 1e-6, "{}", y[1]);
+    }
+
+    #[test]
+    fn q8_0_and_q8_k_are_scaled_ints() {
+        let mut b = vec![0u8; 34];
+        b[0..2].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+        b[2] = 3u8;
+        b[3] = (-2i8) as u8;
+        b[33] = 127;
+        let mut y = vec![0f32; 32];
+        dequant_q8_0(&b, &mut y);
+        assert!((y[0] - 1.5).abs() < 1e-6);
+        assert!((y[1] + 1.0).abs() < 1e-6);
+        assert!((y[31] - 63.5).abs() < 1e-6);
+
+        let mut k = vec![0u8; 292];
+        k[0..4].copy_from_slice(&2.0f32.to_le_bytes());
+        k[4] = 3;
+        k[5] = (-2i8) as u8;
+        let mut y = vec![0f32; QK_K];
+        dequant_q8_k(&k, &mut y);
+        assert!((y[0] - 6.0).abs() < 1e-6);
+        assert!((y[1] + 4.0).abs() < 1e-6);
+        assert!(y[2..].iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn row_by_id_covers_every_supported_format() {
+        // одна строка из 32 значений (256 для k-квантов) на каждый формат
+        let cases: Vec<(u32, usize, usize)> = vec![
+            (2, 18, 32),   // q4_0
+            (3, 20, 32),   // q4_1
+            (6, 22, 32),   // q5_0
+            (7, 24, 32),   // q5_1
+            (8, 34, 32),   // q8_0
+            (10, 84, 256), // q2_k
+            (11, 110, 256),
+            (12, 144, 256), // q4_k
+            (13, 176, 256), // q5_k
+            (14, 210, 256), // q6_k
+            (15, 292, 256), // q8_k
+        ];
+        for (id, block, n) in cases {
+            let row = vec![0u8; block];
+            let mut y = vec![f32::NAN; n];
+            dequant_row_by_id(id, &row, &mut y).unwrap_or_else(|e| panic!("dtype {id}: {e}"));
+            assert!(y.iter().all(|v| !v.is_nan()), "dtype {id}: остались NaN");
+        }
+        assert!(dequant_row_by_id(99, &[0u8; 4], &mut [0f32; 4]).is_err());
     }
 }

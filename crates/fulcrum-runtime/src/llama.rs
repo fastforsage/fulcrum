@@ -43,6 +43,55 @@ pub struct LlamaConfig {
     pub expert_norm: bool,
     /// Есть ли per-head RMS-нормы на q/k (Qwen3, Qwen3-MoE).
     pub qk_norm: bool,
+    /// Предупреждение для незнакомой архитектуры (раскладка совпала, имя — нет).
+    pub arch_note: Option<String>,
+}
+
+/// Архитектуры, которые считаются **не** нашим графом: у них другая формула.
+///
+/// Gemma нормализует с весом `1 + w`, Phi-3 использует GQA-вариант с
+/// `qkv` в одном тензоре, DeepSeek — MLA-внимание, у mpt/falcon другая
+/// раскладка FFN. Всё остальное проверяем по тензорам.
+/// Имена, которые точно считаются нашей раскладкой (llama-семейство).
+pub const KNOWN_ARCHS: &[&str] = &[
+    "llama", "mistral", "mixtral", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen3next",
+    "yi", "tinyllama", "stablelm", "smollm",
+];
+
+/// `Some(текст)` — имя незнакомо, но граф мы считаем совместимым.
+///
+/// Это предупреждение, а не отказ: решает раскладка тензоров, а имя нужно
+/// лишь чтобы человек знал, что модель не из проверенного списка.
+pub fn arch_note(arch: &str) -> Option<String> {
+    if KNOWN_ARCHS.contains(&arch) || unsupported_arch(arch).is_some() {
+        return None;
+    }
+    Some(format!(
+        "архитектура «{arch}» незнакома: считаем по раскладке llama-семейства \
+         (плотная FFN или эксперты) — сверьте логиты с эталоном"
+    ))
+}
+
+pub fn unsupported_arch(arch: &str) -> Option<&'static str> {
+    let a = arch.to_ascii_lowercase();
+    // по префиксу: `deepseek2`, `gemma3`, `phi3` — всё это чужие графы
+    let hit = |p: &str| a.starts_with(p);
+    if hit("gemma") {
+        return Some("нормы Gemma считаются с весом 1+w, граф другой");
+    }
+    if hit("deepseek") {
+        return Some("MLA-внимание (сжатый KV), граф другой");
+    }
+    if hit("phi") {
+        return Some("у Phi своя раскладка qkv и FFN");
+    }
+    if hit("falcon") || hit("mpt") || hit("gpt2") || hit("gptneox") || hit("bloom") {
+        return Some("другая раскладка внимания/FFN");
+    }
+    if hit("bert") || hit("nomic") || hit("jina") {
+        return Some("энкодер без авторегрессионного выхода");
+    }
+    None
 }
 
 impl LlamaConfig {
@@ -55,17 +104,25 @@ impl LlamaConfig {
         self.n_expert > 0
     }
 
+    /// Архитектура не из нашего графа: считаем по раскладке, но говорим об этом.
+    pub fn arch_note(&self) -> Option<&str> {
+        self.arch_note.as_deref()
+    }
+
     /// Конфиг из `*.attention.*`/`*.embedding_length` и таблицы тензоров.
     pub fn from_gguf(g: &GgufFile) -> Result<LlamaConfig, String> {
         let arch = g
             .str_meta("general.architecture")
             .ok_or_else(|| "в GGUF нет general.architecture".to_string())?;
-        // llama — плотная, qwen3 — плотная с QK-нормами, qwen3moe — MoE.
-        // Остальное честно отказываем: молча считать не тем графом хуже, чем
-        // сказать «не умею» (пользователь увидит это на `inspect`).
-        if arch != "llama" && arch != "qwen3" && arch != "qwen3moe" {
+        // Граф у llama-семейства один: `attn_q/k/v/o` → FFN, где FFN либо
+        // плотная (`ffn_gate/up/down`), либо эксперты (`ffn_*_exps`). Поэтому
+        // решает не имя архитектуры, а **раскладка тензоров** — её и проверяем
+        // ниже. Здесь отсекаем только то, что заведомо считается другой
+        // формулой (нормы Gemma со сдвигом +1, GQA-варианты Phi, MLA у
+        // DeepSeek): молча выдать NaN или чужой ответ хуже, чем отказать.
+        if let Some(why) = unsupported_arch(arch) {
             return Err(format!(
-                "архитектура «{arch}» пока не поддерживается (умеем llama, qwen3, qwen3moe); \
+                "архитектура «{arch}» не поддерживается: {why}; \
                  `fulcrum inspect` покажет параметры модели"
             ));
         }
@@ -152,6 +209,7 @@ impl LlamaConfig {
             expert_scale,
             expert_norm,
             qk_norm,
+            arch_note: arch_note(arch),
         })
     }
 }
@@ -355,6 +413,53 @@ pub struct LlamaModel {
 }
 
 impl LlamaModel {
+    /// Диапазоны байт тензоров экспертов (для `mlock`): три матрицы на слой.
+    pub fn expert_ranges(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            if let Some(m) = &l.moe {
+                for w in [&m.gate, &m.up, &m.down] {
+                    out.push((w.abs_offset, w.nbytes()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Все веса файла (плотная модель): один диапазон на всё отображение.
+    pub fn all_ranges(&self) -> Vec<(usize, usize)> {
+        vec![(0, self.data.len())]
+    }
+
+    /// Зафиксировать холодные эксперты в RAM (`mlock`).
+    ///
+    /// Возвращает честный отчёт: сколько просили, сколько удалось. Отказ
+    /// (лимит `RLIMIT_MEMLOCK`) — не повод падать, но и не «успех».
+    pub fn lock_experts(&self) -> crate::mlock::Report {
+        let ranges = if self.cfg.is_moe() {
+            self.expert_ranges()
+        } else {
+            Vec::new()
+        };
+        self.lock_ranges(&ranges)
+    }
+
+    /// Зафиксировать всё, что читается на каждом токене (для плотных моделей).
+    pub fn lock_all(&self) -> crate::mlock::Report {
+        let ranges = self.all_ranges();
+        self.lock_ranges(&ranges)
+    }
+
+    fn lock_ranges(&self, ranges: &[(usize, usize)]) -> crate::mlock::Report {
+        if ranges.is_empty() {
+            return crate::mlock::Report::default();
+        }
+        // сначала просим ядро подтянуть страницы (асинхронно), потом фиксируем
+        crate::mlock::willneed(self.data.as_ptr(), ranges);
+        crate::mlock::lock_ranges(self.data.as_ptr(), ranges)
+    }
+
+
     /// Загрузить модель на CPU-эталоне (поведение E3-г без изменений).
     pub fn load(path: &std::path::Path) -> Result<LlamaModel, String> {
         Self::load_with_backend(path, Box::new(CpuBackend::default()))
@@ -396,6 +501,24 @@ impl LlamaModel {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             let p = |s: &str| format!("blk.{i}.{s}");
+            // Раскладка важнее имени архитектуры: если метадата говорит «MoE»,
+            // а тензоров экспертов нет (или наоборот), честнее отказать здесь,
+            // чем получить NaN на первом токене.
+            if cfg.is_moe() && !has(&p("ffn_gate_exps.weight")) {
+                return Err(format!(
+                    "слой {i}: метадата обещает {} экспертов, а тензоров `{}` нет — \
+                     файл не от нашей раскладки",
+                    cfg.n_expert,
+                    p("ffn_gate_exps.weight")
+                ));
+            }
+            if !cfg.is_moe() && has(&p("ffn_gate_exps.weight")) {
+                return Err(format!(
+                    "слой {i}: в файле есть эксперты (`{}`), но нет `expert_count` в \
+                     метадате — формат не поддержан",
+                    p("ffn_gate_exps.weight")
+                ));
+            }
             let moe = if cfg.is_moe() {
                 Some(Moe {
                     gate_inp: load_weight(g, &p("ffn_gate_inp.weight"))?,

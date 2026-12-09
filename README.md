@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-210%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-237%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -168,6 +168,8 @@ $BIN tokenize /models/ornith-35b-Q4_K.gguf "Привет, мир"
 
 # генерация (жадно; без --greedy — сэмплинг с температурой/top-k)
 $BIN generate /models/tinyllama.gguf "Once upon a time" --n 32 --greedy
+# --mlock фиксирует веса (у MoE — только экспертов) в RAM: иначе своп
+$BIN generate /models/moe.gguf "Привет" --n 32 --mlock
 
 # отладка: логиты по заданным token-id (сверка с эталоном) и деквант строки тензора
 $BIN logits /models/tinyllama.gguf 1,9038,2501
@@ -245,7 +247,7 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 ## Веб-монитор
 
 `fulcrum serve` → **`http://<хост>:8090/`** — одна лёгкая страница
-(<8 КБ, обновление раз в секунду):
+(<10 КБ, обновление раз в секунду), две вкладки: **монитор** и **анализ**:
 
 | Карточка | Источник |
 |---|---|
@@ -254,6 +256,23 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 | CPU load | `/proc/loadavg` (1 min) |
 | RAM | `/proc/meminfo` (MemTotal − MemAvailable) |
 | Uptime | `/proc/uptime` |
+
+### Вкладка «анализ»
+
+То же, что `fulcrum inspect`, но в браузере: выбираете `.gguf` из каталога
+(`FULCRUM_MODELS_DIR`, по умолчанию `/models`), контекст, `kv`, бюджеты
+VRAM/RAM — и получаете раскладку (что в VRAM, что в RAM), оценку ток/с и
+список «что даст больше всего». Читается **только шапка** файла, поэтому
+24-гигабайтная модель анализируется мгновенно и без загрузки весов;
+чужая архитектура честно помечается «движок не умеет», незнакомое имя с нашей
+раскладкой — жёлтой заметкой.
+
+| Метод и путь | Что отдаёт |
+|---|---|
+| `GET /api/models` | `{"dir":"/models","models":[{"name":"a.gguf","bytes":123}]}` (только `.gguf`, по размеру) |
+| `GET /api/plan?file=a.gguf&ctx=8192&kv=q8_0&vram_mb=14336&ram_mb=24000` | план в JSON; пустые `vram_mb`/`ram_mb` → свободная память машины |
+
+Имя файла — только базовое (`../` и подкаталоги отвергаются с 400).
 
 JSON API — `GET /api/stats`, health — `GET /health`. Если сервер запущен с
 моделью, в `/api/stats` появляется блок `model` (id, бэкенд, потоки, ctx,
@@ -408,7 +427,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**211 проверок** (210 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
+**238 проверок** (237 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`

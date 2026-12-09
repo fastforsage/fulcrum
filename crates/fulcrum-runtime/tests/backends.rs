@@ -149,9 +149,7 @@ fn hip_backend_handles_q4k_weights() {
 }
 
 #[test]
-fn unsupported_dtype_is_rejected_by_both_backends() {
-    // Q3_K не поддержан нигде (декванта нет): обе загрузки обязаны отказать
-    // **до** первого токена, с именем формата и подсказкой.
+fn new_quants_load_and_unknown_still_fail() {
     let spec = Synth {
         d_model: 256,
         n_layers: 1,
@@ -161,11 +159,31 @@ fn unsupported_dtype_is_rejected_by_both_backends() {
         n_vocab: 64,
         ctx: 32,
     };
-    let path = spec.gguf_quantized(DT_Q3_K).write("unsupported-q3k");
 
+    // Q3_K и Q8_K раньше отвергались, теперь считаются: модель грузится,
+    // логиты конечны и детерминированы
+    for dt in [
+        DT_Q4_0,
+        DT_Q4_1,
+        DT_Q5_0,
+        DT_Q5_1,
+        DT_Q8_0,
+        DT_Q3_K,
+        DT_Q8_K,
+    ] {
+        let path = spec.gguf_quantized(dt).write(&format!("quants-ok-{dt}"));
+        let mut m = LlamaModel::load(&path).unwrap_or_else(|e| panic!("dtype {dt}: {e}"));
+        let a = m.eval_tokens(&[1, 2, 3]);
+        let b = m.eval_tokens(&[1, 2, 3]);
+        assert!(a.iter().all(|v| v.is_finite()), "dtype {dt}: логиты не числа");
+        assert_eq!(a, b, "dtype {dt}: недетерминизм");
+    }
+
+    // IQ2_XS (кодбуки) по-прежнему не умеем: отказ до первого токена, с именем
+    let path = spec.gguf_quantized(DT_IQ2_XS).write("unsupported-iq2xs");
     match LlamaModel::load(&path) {
-        Ok(_) => panic!("CPU не должен грузить Q3_K"),
-        Err(e) => assert!(e.contains("q3_k"), "{e}"),
+        Ok(_) => panic!("CPU не должен грузить IQ2_XS"),
+        Err(e) => assert!(e.contains("iq2_xs"), "{e}"),
     }
 
     let Some(lib) = fulcrum_testkit::build_hip_stub() else {
@@ -175,11 +193,11 @@ fn unsupported_dtype_is_rejected_by_both_backends() {
     let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
     let backend = HipBackend::open_with_hip(hip, b"stub").unwrap();
     match LlamaModel::load_with_backend(&path, Box::new(backend)) {
-        Ok(_) => panic!("HIP не должен грузить Q3_K"),
+        Ok(_) => panic!("HIP не должен грузить IQ2_XS"),
         Err(e) => {
-            assert!(e.contains("q3_k"), "{e}");
+            assert!(e.contains("iq2_xs"), "{e}");
             assert!(e.contains("--backend cpu"), "{e}");
-        },
+        }
     }
 }
 

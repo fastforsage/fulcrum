@@ -244,15 +244,65 @@ fn f16_weights_load_and_stay_close_to_f32() {
 }
 
 #[test]
-fn rejects_foreign_architecture() {
-    let path = GgufBuilder::new()
-        .meta("general.architecture", MetaVal::Str("qwen2".into()))
-        .meta("llama.embedding_length", MetaVal::U32(32))
-        .tensor_f32("token_embd.weight", &[D, VOCAB], &embd(None))
-        .write("foreign-arch");
-    let g = GgufFile::open(&path).unwrap();
-    let err = LlamaConfig::from_gguf(&g).expect_err("чужая архитектура должна отвергаться");
-    assert!(err.contains("qwen2"), "неожиданная ошибка: {err}");
+fn rejects_architecture_with_different_graph() {
+    // У Gemma норма считается с весом 1+w, у DeepSeek — MLA, у Phi — своя
+    // раскладка qkv: молча считать их нашим графом нельзя.
+    for (arch, why) in [
+        ("gemma", "1+w"),
+        ("deepseek2", "MLA"),
+        ("phi3", "Phi"),
+        ("falcon", "FFN"),
+    ] {
+        let path = GgufBuilder::new()
+            .meta("general.architecture", MetaVal::Str(arch.into()))
+            .meta(&format!("{arch}.embedding_length"), MetaVal::U32(32))
+            .tensor_f32("token_embd.weight", &[D, VOCAB], &embd(None))
+            .write(&format!("foreign-{arch}"));
+        let g = GgufFile::open(&path).unwrap();
+        let err = LlamaConfig::from_gguf(&g).expect_err("чужая архитектура должна отвергаться");
+        assert!(err.contains(arch), "не назвали архитектуру: {err}");
+        assert!(err.contains(why), "не объяснили причину ({why}): {err}");
+    }
+}
+
+#[test]
+fn layout_decides_not_the_arch_name() {
+    // qwen2 — наша раскладка под чужим именем: грузим, без «незнакомо»
+    let path = Synth::tiny().gguf_as("qwen2").write("arch-qwen2");
+    let m = LlamaModel::load(&path).expect("qwen2 по раскладке llama");
+    assert!(m.cfg.arch_note().is_none(), "{:?}", m.cfg.arch_note());
+
+    // выдуманное имя — тоже грузим (раскладка совпала), но с предупреждением
+    let path = Synth::tiny().gguf_as("exaone").write("arch-exaone");
+    let mut m = LlamaModel::load(&path).expect("незнакомое имя не приговор");
+    let note = m.cfg.arch_note().expect("обязаны предупредить");
+    assert!(note.contains("exaone"), "{note}");
+    assert!(m.eval_tokens(&[1, 2, 3]).iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn moe_metadata_without_expert_tensors_is_rejected() {
+    // метадата обещает экспертов, а тензоров `_exps` нет
+    let path = SynthMoe::tiny()
+        .gguf()
+        .without_tensor("blk.0.ffn_gate_exps.weight")
+        .write("moe-no-exps");
+    let err = match LlamaModel::load(&path) {
+        Ok(_) => panic!("без экспертов модель не должна грузиться"),
+        Err(e) => e,
+    };
+    assert!(err.contains("ffn_gate_exps"), "{err}");
+
+    // эксперты в файле есть, а `expert_count` в метадате — нет
+    let path = Synth::tiny()
+        .gguf()
+        .tensor_f32("blk.0.ffn_gate_exps.weight", &[4, 4, 2], &vec![0.0f32; 32])
+        .write("moe-no-count");
+    let err = match LlamaModel::load(&path) {
+        Ok(_) => panic!("эксперты без expert_count не должны грузиться"),
+        Err(e) => e,
+    };
+    assert!(err.contains("expert_count"), "{err}");
 }
 
 #[test]

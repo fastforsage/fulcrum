@@ -214,52 +214,17 @@ fn rows_dot(g: &Gemv<'_>, y: &mut [f32], first: usize) -> Result<(), String> {
 /// GPU-путь использует ту же функцию: пока ядро декванта не написано, веса
 /// деквантуются на CPU и уезжают в VRAM уже плотными (`docs/HIP.md` §7).
 pub fn dequant_supported(dtype: DType) -> bool {
-    !matches!(
-        dtype,
-        DType::Q3_K | DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Q8_0
-            | DType::Q8_1 | DType::Q8_K | DType::IQ2_XS | DType::IQ3_XXS
-            | DType::I8 | DType::I16 | DType::I32 | DType::F64 | DType::I64
-    )
+    fulcrum_kernels::quant::supported(dtype as u32)
 }
 
 /// Деквант одной строки (или её куска по 256 значений) в f32.
 ///
 /// Используется и CPU-бэкендом, и загрузкой эмбеддингов/норм.
 pub(crate) fn dequant_row(dtype: DType, row: &[u8], y: &mut [f32]) -> Result<(), String> {
-    use fulcrum_kernels::quant::*;
-    match dtype {
-        DType::F32 => copy_f32(row, y),
-        DType::F16 => dequant_f16(row, y),
-        DType::BF16 => dequant_bf16(row, y),
-        DType::Q2_K => {
-            for (b, chunk) in row.chunks_exact(84).enumerate() {
-                dequant_q2_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        DType::Q4_K => {
-            for (b, chunk) in row.chunks_exact(144).enumerate() {
-                dequant_q4_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        DType::Q5_K => {
-            for (b, chunk) in row.chunks_exact(176).enumerate() {
-                dequant_q5_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        DType::Q6_K => {
-            for (b, chunk) in row.chunks_exact(210).enumerate() {
-                dequant_q6_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        DType::IQ2_XXS => {
-            for (b, chunk) in row.chunks_exact(66).enumerate() {
-                dequant_iq2_xxs(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        other => return Err(format!("формат {} ещё не поддержан", other.name())),
-    }
-    Ok(())
+    fulcrum_kernels::quant::dequant_row_by_id(dtype as u32, row, y)
+        .map_err(|e| format!("формат {}: {e}", dtype.name()))
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -292,18 +257,36 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("строки весят"), "{err}");
 
+        // формат, которого мы не умеем (IQ2_XS), обязан отвергаться с текстом
         let err = CpuBackend::default()
-            .gemv(&gemv(&bytes, DType::Q8_K, 1, 10, &x), &mut y)
+            .gemv(&gemv(&bytes, DType::IQ2_XS, 1, 10, &x), &mut y)
             .unwrap_err();
         assert!(err.contains("не поддержан"), "{err}");
     }
 
     #[test]
     fn supports_matches_dequant_capabilities() {
-        for dt in [DType::F32, DType::F16, DType::BF16, DType::Q2_K, DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::IQ2_XXS] {
+        // «любые кванты»: все ходовые форматы GGUF, кроме IQ-кодбуков
+        for dt in [
+            DType::F32,
+            DType::F16,
+            DType::BF16,
+            DType::Q4_0,
+            DType::Q4_1,
+            DType::Q5_0,
+            DType::Q5_1,
+            DType::Q8_0,
+            DType::Q2_K,
+            DType::Q3_K,
+            DType::Q4_K,
+            DType::Q5_K,
+            DType::Q6_K,
+            DType::Q8_K,
+            DType::IQ2_XXS,
+        ] {
             assert!(CpuBackend::default().supports(dt), "{}", dt.name());
         }
-        for dt in [DType::Q3_K, DType::Q8_K, DType::IQ2_XS, DType::IQ3_XXS] {
+        for dt in [DType::IQ2_XS, DType::IQ3_XXS, DType::Q8_1] {
             assert!(!CpuBackend::default().supports(dt), "{}", dt.name());
         }
         assert_eq!(CpuBackend::default().name(), "cpu");
