@@ -327,7 +327,7 @@ fn engine_summary(g: &GgufFile) {
             format!("MoE — экспертов {n}, на токен {used}, ширина эксперта {ff}"),
         );
         if let Some(sc) = flt("expert_weights_scale") {
-            line("вес", format!("expert_weights_scale = {sc}"));
+            line("scale", format!("expert_weights_scale = {sc}"));
         }
     } else if known {
         line("тип", "плотная (FFN на каждом слое)".to_string());
@@ -389,6 +389,48 @@ fn engine_summary(g: &GgufFile) {
         );
     }
     line("вес", format!("{:.2} ГиБ весов", bytes as f64 / (1u128 << 30) as f64));
+
+    // Размещение: где что будет лежать. GPU-путь пока деквантует веса в f32 —
+    // именно это, а не размер файла, решает «влезет в карту или нет».
+    let f32_bytes: u128 = g.tensors.iter().map(|t| t.numel() as u128 * 4).sum();
+    let gib = |b: u128| b as f64 / (1u128 << 30) as f64;
+    line(
+        "VRAM (f32)",
+        format!(
+            "≈ {:.1} ГиБ, если считать на GPU (веса деквантуются в f32)",
+            gib(f32_bytes)
+        ),
+    );
+    let layers = num("block_count").unwrap_or(0) as u128;
+    let n_kv = num("attention.head_count_kv")
+        .or_else(|| num("attention.head_count"))
+        .unwrap_or(0) as u128;
+    let ctx = num("context_length").unwrap_or(0) as u128;
+    let hd = g
+        .tensors
+        .iter()
+        .find(|t| t.name == "blk.0.attn_q.weight")
+        .and_then(|t| t.dims.get(1))
+        .zip(num("attention.head_count"))
+        .map(|(d, h)| *d / h.max(1))
+        .unwrap_or(0) as u128;
+    let kv = 2 * layers * ctx * n_kv * hd * 4; // K и V, f32
+    line(
+        "KV (f32)",
+        format!("≈ {:.0} МиБ на весь контекст {ctx}", kv as f64 / (1u128 << 20) as f64),
+    );
+    if gib(f32_bytes) > 28.0 {
+        line(
+            "размещение",
+            "в 32 ГБ VRAM не влезет как f32 — считайте `--backend cpu` (вся модель в RAM)"
+                .to_string(),
+        );
+    } else {
+        line(
+            "размещение",
+            "влезает в 32 ГБ VRAM (f32) — можно `--backend hip`".to_string(),
+        );
+    }
 }
 
 /// Какой бэкенд просили.
