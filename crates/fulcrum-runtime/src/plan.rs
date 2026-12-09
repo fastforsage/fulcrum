@@ -50,6 +50,8 @@ impl KvDtype {
 pub struct ModelFacts {
     pub arch: String,
     pub supported_arch: bool,
+    /// Предупреждение для незнакомого имени (раскладка совпала).
+    pub arch_note: Option<String>,
     pub n_layers: usize,
     pub n_expert: usize,
     pub n_expert_used: usize,
@@ -87,10 +89,14 @@ impl ModelFacts {
             }
         };
 
-        let supported_arch = arch == "llama" || arch == "qwen3" || arch == "qwen3moe";
+        // тот же критерий, что и у загрузчика: отказ — только чужой граф,
+        // незнакомое имя с нашей раскладкой грузится с предупреждением
+        let supported_arch = crate::llama::unsupported_arch(&arch).is_none();
+        let arch_note = crate::llama::arch_note(&arch);
         let mut f = ModelFacts {
             arch: arch.clone(),
             supported_arch,
+            arch_note,
             n_layers: num("block_count").unwrap_or(0) as usize,
             n_expert: num("expert_count").unwrap_or(0) as usize,
             n_expert_used: num("expert_used_count").unwrap_or(0) as usize,
@@ -265,6 +271,33 @@ pub struct Plan {
     pub eff: f64,
 }
 
+/// Что показать сверх самого плана: файл, шапка GGUF, железо.
+#[derive(Debug, Default, Clone)]
+pub struct PlanHeader {
+    pub file: String,
+    pub gguf_version: u32,
+    pub tensors: usize,
+    pub metadata: usize,
+    /// Строки вида «GPU: MI50 16 ГиБ (свободно 15.2 ГиБ)».
+    pub hardware: Vec<String>,
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 const MIB: u64 = 1024 * 1024;
 
 impl Plan {
@@ -415,6 +448,64 @@ impl Plan {
         }
     }
 
+    /// JSON одним объектом — тот же, что печатает `fulcrum inspect --json`.
+    /// Живёт здесь, чтобы веб-вкладка «Анализ» и CLI не расходились.
+    pub fn to_json(&self, h: &PlanHeader) -> String {
+        let f = &self.facts;
+        let list = |v: &[String]| {
+            v.iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "{{\"file\":\"{}\",\"gguf_version\":{},\"tensors\":{},\"metadata\":{},\
+\"arch\":\"{}\",\"supported_arch\":{},\"arch_note\":{},\"layers\":{},\"experts\":{},\"experts_used\":{},\
+\"experts_total\":{},\"dense_bytes\":{},\"expert_bytes\":{},\"router_bytes\":{},\
+\"file_bytes\":{},\"unsupported\":[{}],\"ctx\":{},\"kv\":\"{}\",\
+\"vram_mb\":{},\"reserve_mb\":{},\"ram_mb\":{},\"fixed_vram\":{},\"expert_slots\":{},\
+\"experts_in_ram\":{},\"ram_needed\":{},\"placement\":\"{}\",\"bytes_per_token\":{},\
+\"tps_plan\":{:.2},\"tps_all_vram\":{:.2},\"tps_cpu_branch\":{:.2},\
+\"eff\":{:.3},\"hardware\":[{}],\"advice\":[{}]}}",
+            json_escape(&h.file),
+            h.gguf_version,
+            h.tensors,
+            h.metadata,
+            json_escape(&f.arch),
+            f.supported_arch,
+            match &f.arch_note {
+                Some(n) => format!("\"{}\"", json_escape(n)),
+                None => "null".to_string(),
+            },
+            f.n_layers,
+            f.n_expert,
+            f.n_expert_used,
+            f.n_experts_total,
+            f.dense_bytes,
+            f.expert_bytes,
+            f.router_bytes,
+            f.file_bytes,
+            list(&f.unsupported),
+            self.ctx,
+            self.kv.name(),
+            self.vram_mb,
+            self.reserve_mb,
+            self.ram_mb,
+            self.fixed_vram,
+            self.expert_slots,
+            self.experts_in_ram,
+            self.ram_needed,
+            self.placement.name(),
+            self.bytes_per_token,
+            self.tps_plan,
+            self.tps_all_vram,
+            self.tps_cpu_branch,
+            self.eff,
+            list(&h.hardware),
+            list(&self.advice)
+        )
+    }
+
     pub fn expert_share(&self) -> f64 {
         if self.facts.n_experts_total == 0 {
             return 0.0;
@@ -432,6 +523,7 @@ mod tests {
     /// 1.2 ГБ плотной части и 23.7 ГБ файла.
     fn moe_facts() -> ModelFacts {
         ModelFacts {
+            arch_note: None,
             arch: "qwen3moe".into(),
             supported_arch: true,
             n_layers: 41,
@@ -576,6 +668,7 @@ mod doc_numbers {
     #[test]
     fn sixteen_gb_example_matches_docs() {
         let f = ModelFacts {
+            arch_note: None,
             arch: "qwen3moe".into(),
             supported_arch: true,
             n_layers: 41,

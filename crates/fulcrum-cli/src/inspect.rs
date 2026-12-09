@@ -13,7 +13,7 @@
 //! определение железа и печать (человеческая и `--json`).
 
 use fulcrum_gguf::GgufFile;
-use fulcrum_runtime::plan::{KvDtype, ModelFacts, Placement, Plan, PlanOpts};
+use fulcrum_runtime::plan::{KvDtype, ModelFacts, Placement, Plan, PlanHeader, PlanOpts};
 
 use crate::trunc;
 
@@ -414,68 +414,16 @@ fn print_speed(p: &Plan) {
     );
 }
 
-fn json_escape(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o
-}
 
 fn print_json(path: &str, g: &GgufFile, p: &Plan, hw: &[String]) {
-    let f = &p.facts;
-    let unsupported: Vec<String> = f.unsupported.iter().map(|s| format!("\"{}\"", json_escape(s))).collect();
-    let advice: Vec<String> = p.advice.iter().map(|s| format!("\"{}\"", json_escape(s))).collect();
-    let hw: Vec<String> = hw.iter().map(|s| format!("\"{}\"", json_escape(s))).collect();
-    out!(
-        "{{\"file\":\"{}\",\"gguf_version\":{},\"tensors\":{},\"metadata\":{},\
-\"arch\":\"{}\",\"supported_arch\":{},\"layers\":{},\"experts\":{},\"experts_used\":{},\
-\"experts_total\":{},\"dense_bytes\":{},\"expert_bytes\":{},\"router_bytes\":{},\
-\"file_bytes\":{},\"unsupported\":[{}],\"ctx\":{},\"kv\":\"{}\",\
-\"vram_mb\":{},\"reserve_mb\":{},\"ram_mb\":{},\"fixed_vram\":{},\"expert_slots\":{},\
-\"experts_in_ram\":{},\"ram_needed\":{},\"placement\":\"{}\",\"bytes_per_token\":{},\
-\"tps_plan\":{:.2},\"tps_all_vram\":{:.2},\"tps_cpu_branch\":{:.2},\
-\"eff\":{:.3},\"hardware\":[{}],\"advice\":[{}]}}",
-        json_escape(path),
-        g.version,
-        g.tensors.len(),
-        g.metadata.len(),
-        json_escape(&f.arch),
-        f.supported_arch,
-        f.n_layers,
-        f.n_expert,
-        f.n_expert_used,
-        f.n_experts_total,
-        f.dense_bytes,
-        f.expert_bytes,
-        f.router_bytes,
-        f.file_bytes,
-        unsupported.join(","),
-        p.ctx,
-        p.kv.name(),
-        p.vram_mb,
-        p.reserve_mb,
-        p.ram_mb,
-        p.fixed_vram,
-        p.expert_slots,
-        p.experts_in_ram,
-        p.ram_needed,
-        p.placement.name(),
-        p.bytes_per_token,
-        p.tps_plan,
-        p.tps_all_vram,
-        p.tps_cpu_branch,
-        p.eff,
-        hw.join(","),
-        advice.join(",")
-    );
+    let h = PlanHeader {
+        file: path.to_string(),
+        gguf_version: g.version,
+        tensors: g.tensors.len(),
+        metadata: g.metadata.len(),
+        hardware: hw.to_vec(),
+    };
+    out!("{}", p.to_json(&h));
 }
 
 #[cfg(test)]

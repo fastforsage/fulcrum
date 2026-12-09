@@ -118,8 +118,10 @@ fn usage() {
     out!("         окружение: FULCRUM_BIND/MODEL/BACKEND/THREADS/CTX/HSACO/VRAM_MB");
     out!("       fulcrum serve [bind] [--model model.gguf] [--n 32]");
     out!("                        [--backend cpu|hip|auto] [--threads N] [--ctx N]");
-    out!("                        [--hsaco gemv.hsaco] [--vram-mb N]");
-    out!("                            (монитор; с --model ещё и HTTP-API: /v1/completions)");
+    out!("                        [--hsaco gemv.hsaco] [--vram-mb N] [--mlock]");
+    out!("                            (монитор + вкладка «анализ»: /api/models, /api/plan;");
+    out!("                             с --model ещё и HTTP-API: /v1/completions)");
+    out!("                            каталог моделей — FULCRUM_MODELS_DIR (по умолчанию /models)");
 }
 
 fn usage_short() {

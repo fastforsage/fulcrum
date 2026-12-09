@@ -52,7 +52,27 @@ pub struct LlamaConfig {
 /// Gemma нормализует с весом `1 + w`, Phi-3 использует GQA-вариант с
 /// `qkv` в одном тензоре, DeepSeek — MLA-внимание, у mpt/falcon другая
 /// раскладка FFN. Всё остальное проверяем по тензорам.
-fn unsupported_arch(arch: &str) -> Option<&'static str> {
+/// Имена, которые точно считаются нашей раскладкой (llama-семейство).
+pub const KNOWN_ARCHS: &[&str] = &[
+    "llama", "mistral", "mixtral", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen3next",
+    "yi", "tinyllama", "stablelm", "smollm",
+];
+
+/// `Some(текст)` — имя незнакомо, но граф мы считаем совместимым.
+///
+/// Это предупреждение, а не отказ: решает раскладка тензоров, а имя нужно
+/// лишь чтобы человек знал, что модель не из проверенного списка.
+pub fn arch_note(arch: &str) -> Option<String> {
+    if KNOWN_ARCHS.contains(&arch) || unsupported_arch(arch).is_some() {
+        return None;
+    }
+    Some(format!(
+        "архитектура «{arch}» незнакома: считаем по раскладке llama-семейства \
+         (плотная FFN или эксперты) — сверьте логиты с эталоном"
+    ))
+}
+
+pub fn unsupported_arch(arch: &str) -> Option<&'static str> {
     let a = arch.to_ascii_lowercase();
     // по префиксу: `deepseek2`, `gemma3`, `phi3` — всё это чужие графы
     let hit = |p: &str| a.starts_with(p);
@@ -189,21 +209,7 @@ impl LlamaConfig {
             expert_scale,
             expert_norm,
             qk_norm,
-            arch_note: {
-                // имена, которые точно идут по нашей раскладке
-                const KNOWN: &[&str] = &[
-                    "llama", "mistral", "mixtral", "qwen2", "qwen2moe", "qwen3", "qwen3moe",
-                    "qwen3next", "yi", "tinyllama", "stablelm", "smollm",
-                ];
-                if KNOWN.contains(&arch) {
-                    None
-                } else {
-                    Some(format!(
-                        "архитектура «{arch}» незнакома: считаем по раскладке llama-семейства \
-                         (плотная FFN или эксперты) — сверьте логиты с эталоном"
-                    ))
-                }
-            },
+            arch_note: arch_note(arch),
         })
     }
 }
