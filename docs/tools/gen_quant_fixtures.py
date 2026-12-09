@@ -12,8 +12,9 @@
 сравнивает с `.f32`. Фикстуры закоммичены — для обычного `cargo test`
 llama.cpp не нужен; этот скрипт запускают только чтобы *пересоздать* эталон.
 
-Требуется собранный llama.cpp и утилита `deq` (см. docs/TESTING.md §5):
-    deq <file> <offset> <type_id> <n_vals>   + переменная DEQ_ALL=<выход.f32>
+Требуется `deq`, собранный из ggml (см. шапку `docs/tools/deq.c` и
+docs/TESTING.md §5):
+    deq <blocks.bin> <type_id> <block_bytes> <n_vals> <out.f32>
 """
 import os
 import random
@@ -21,7 +22,7 @@ import struct
 import subprocess
 import sys
 
-DEQ = os.environ.get("DEQ", "/tmp/dump/deq")
+DEQ = os.environ.get("DEQ", "/tmp/deq")
 OUT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "..",
@@ -31,12 +32,20 @@ OUT = os.path.join(
     "fixtures",
 )
 
-# (имя, type_id GGUF, байт на блок, смещение d, смещение dmin)
+# (имя, type_id GGUF, байт на блок, значений в блоке, смещение d, смещение dmin,
+#  формат d: "f16" или "f32")
 TYPES = [
-    ("q2_k", 10, 84, 80, 82),
-    ("q4_k", 12, 144, 0, 2),
-    ("q5_k", 13, 176, 0, 2),
-    ("iq2_xxs", 16, 66, 0, None),
+    ("q4_0", 2, 18, 32, 0, None, "f16"),
+    ("q4_1", 3, 20, 32, 0, 2, "f16"),
+    ("q5_0", 6, 22, 32, 0, None, "f16"),
+    ("q5_1", 7, 24, 32, 0, 2, "f16"),
+    ("q8_0", 8, 34, 32, 0, None, "f16"),
+    ("q2_k", 10, 84, 256, 80, 82, "f16"),
+    ("q3_k", 11, 110, 256, 108, None, "f16"),
+    ("q4_k", 12, 144, 256, 0, 2, "f16"),
+    ("q5_k", 13, 176, 256, 0, 2, "f16"),
+    ("q6_k", 14, 210, 256, 208, None, "f16"),
+    ("q8_k", 15, 292, 256, 0, None, "f32"),
 ]
 
 BLOCKS = 8
@@ -53,12 +62,15 @@ def main() -> int:
     os.makedirs(OUT, exist_ok=True)
     rnd = random.Random(20241209)  # фиксированное зерно: фикстуры воспроизводимы
 
-    for name, dtype, block_bytes, d_off, dmin_off in TYPES:
+    for name, dtype, block_bytes, per, d_off, dmin_off, dfmt in TYPES:
         blocks = bytearray()
         for _ in range(BLOCKS):
             b = bytearray(rnd.getrandbits(8) for _ in range(block_bytes))
-            d = rnd.uniform(0.001, 0.05)
-            struct.pack_into("<H", b, d_off, f16_bits(d))
+            if dfmt == "f16":
+                pack_d = lambda v: struct.pack_into("<H", b, d_off, f16_bits(v))
+            else:
+                pack_d = lambda v: struct.pack_into("<f", b, d_off, v)
+            pack_d(rnd.uniform(0.001, 0.05))
             if dmin_off is not None:
                 struct.pack_into("<H", b, dmin_off, f16_bits(rnd.uniform(0.0005, 0.02)))
             blocks += b
@@ -68,18 +80,14 @@ def main() -> int:
         with open(raw_path, "wb") as f:
             f.write(blocks)
 
-        # deq пишет эталон текстом (%.8f построчно) — перепаковываем в f32
-        txt_path = ref_path + ".txt"
-        env = dict(os.environ, DEQ_ALL=txt_path)
-        subprocess.run([DEQ, raw_path, "0", str(dtype), str(BLOCKS * QK)],
-                       check=True, env=env, stdout=subprocess.DEVNULL)
-        with open(txt_path, "r", encoding="ascii") as f:
-            vals = [float(line) for line in f if line.strip()]
-        os.remove(txt_path)
-        assert len(vals) == BLOCKS * QK, f"{name}: {len(vals)} значений вместо {BLOCKS * QK}"
-        with open(ref_path, "wb") as f:
-            f.write(struct.pack(f"<{len(vals)}f", *vals))
-        print(f"{name}: {len(blocks)} Б блоков → {len(vals)} значений эталона")
+        subprocess.run(
+            [DEQ, raw_path, str(dtype), str(block_bytes), str(per), ref_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        n = os.path.getsize(ref_path) // 4
+        assert n == BLOCKS * per, f"{name}: {n} значений вместо {BLOCKS * per}"
+        print(f"{name}: {len(blocks)} Б блоков → {n} значений эталона (per={per})")
 
     print("готово:", os.path.normpath(OUT))
     return 0

@@ -248,7 +248,7 @@ cargo test -p fulcrum-runtime --test backends    # паритет CPU↔HIP, F32
 | `cpu_backend_matches_independent_reference` | шов «модель → GEMV» не перепутал строки: CPU против наивной реализации с другим порядком суммирования (`1e-5`) |
 | `hip_backend_matches_cpu_through_stub_driver` | весь GPU-путь (VRAM, модуль, аргументы, сетка) даёт те же логиты и тот же top-1, что CPU (`1e-6`) |
 | `hip_backend_handles_q4k_weights` | Q4_K-модель с ненулевыми весами даёт те же логиты, что CPU; кэш VRAM не растёт на втором проходе |
-| `unsupported_dtype_is_rejected_by_both_backends` | Q3_K отвергается и CPU, и HIP — до первого токена, с именем формата |
+| `new_quants_load_and_unknown_still_fail` | новые кванты (`Q4_0`…`Q8_K`) грузятся и дают конечные логиты, а `IQ2_XS` отвергается и CPU, и HIP — до первого токена, с именем формата |
 | `hip_backend_reports_missing_library_as_text` | без ROCm — текстовая ошибка, а не паника |
 | CLI: `devices`, `--backend cpu/hip/auto`, опечатка в значении | коды возврата и тексты, на которые смотрят скрипты |
 
@@ -332,7 +332,7 @@ FULCRUM_HSACO=target/hip/gemv_f32.hsaco \
       записать в PLAN.md (цель E4 — ≥ 10 ток/с для 1B-модели).
 - [ ] `--backend auto` без ROCm откатывается на CPU с внятным сообщением
       (проверяется и на машине без карты).
-- [ ] Модель с `Q3_K` и `--backend hip` отвергается **до** первого токена
+- [ ] Модель с `IQ2_XS` и `--backend hip` отвергается **до** первого токена
       (а `Q4_K`/`Q6_K` — грузится и считает).
 - [ ] Утечки: 200 генераций подряд не растят VRAM (`hipMemGetInfo`).
 

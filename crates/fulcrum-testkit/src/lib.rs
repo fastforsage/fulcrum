@@ -19,6 +19,14 @@ pub const DT_Q3_K: u32 = 11;
 pub const DT_Q4_K: u32 = 12;
 pub const DT_Q5_K: u32 = 13;
 pub const DT_IQ2_XXS: u32 = 16;
+// блочные форматы по 32 значения (для «любых квантов»)
+pub const DT_Q4_0: u32 = 2;
+pub const DT_Q4_1: u32 = 3;
+pub const DT_Q5_0: u32 = 6;
+pub const DT_Q5_1: u32 = 7;
+pub const DT_Q8_0: u32 = 8;
+pub const DT_Q8_K: u32 = 15;
+pub const DT_IQ2_XS: u32 = 17;
 pub const DT_Q6_K: u32 = 14;
 
 /// Значение метаданных, которое умеет писать строитель.
@@ -74,6 +82,13 @@ pub fn tensor_bytes(dtype: u32, dims: &[u64]) -> usize {
         DT_Q5_K => (256, 176 * 8),
         DT_IQ2_XXS => (256, 66 * 8),
         DT_Q6_K => (256, 210 * 8),
+        DT_Q8_K => (256, 292 * 8),
+        DT_Q4_0 => (32, 18 * 8),
+        DT_Q4_1 => (32, 20 * 8),
+        DT_Q5_0 => (32, 22 * 8),
+        DT_Q5_1 => (32, 24 * 8),
+        DT_Q8_0 => (32, 34 * 8),
+        DT_IQ2_XS => (256, 74 * 8),
         other => panic!("testkit: неизвестный dtype {other}"),
     };
     (numel / block * (bits / 8)) as usize

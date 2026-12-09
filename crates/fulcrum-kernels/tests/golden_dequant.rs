@@ -41,6 +41,28 @@ fn golden(name: &str, block_bytes: usize, dequant: fn(&[u8], &mut [f32])) -> (us
     (blocks, worst)
 }
 
+/// То же для блочных форматов по 32 значения (q4_0/q4_1/q5_0/q5_1/q8_0).
+fn golden32(name: &str, block_bytes: usize, dequant: fn(&[u8], &mut [f32])) -> (usize, f64) {
+    const QN: usize = 32;
+    let raw = fixture(&format!("{name}.bin"));
+    let refs = fixture(&format!("{name}.f32"));
+    let blocks = raw.len() / block_bytes;
+    let want: Vec<f32> = refs
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(want.len(), blocks * QN, "{name}: не сходится число значений");
+    let mut got = vec![0f32; QN];
+    let mut worst = 0f64;
+    for (i, block) in raw.chunks_exact(block_bytes).enumerate() {
+        dequant(block, &mut got);
+        for (&g, &w) in got.iter().zip(&want[i * QN..(i + 1) * QN]) {
+            worst = worst.max((g as f64 - w as f64).abs());
+        }
+    }
+    (blocks, worst)
+}
+
 #[test]
 fn q2_k_matches_ggml() {
     let (blocks, worst) = golden("q2_k", 84, dequant_q2_k);
@@ -100,31 +122,47 @@ fn f16_and_bf16_match_reference_scalar() {
 
 #[test]
 fn dequant_row_by_id_covers_every_format_and_rejects_the_rest() {
-    // 10/12/13/14/16 — Q2_K, Q4_K, Q5_K, Q6_K, IQ2_XXS; 0/1/30 — F32/F16/BF16
-    for (id, block) in [
-        (0u32, 4 * QK),
-        (1, 2 * QK),
-        (30, 2 * QK),
-        (10, 84),
-        (12, 144),
-        (13, 176),
-        (14, 210),
-        (16, 66),
-    ] {
-        let row = vec![0u8; block];
-        let mut y = vec![0f32; QK];
+    // (id, байт на блок, значений на блок) для всех форматов, которые умеем
+    let cases: [(u32, usize, usize); 14] = [
+        (0, 4, 1),     // F32
+        (1, 2, 1),     // F16
+        (30, 2, 1),    // BF16
+        (2, 18, 32),   // Q4_0
+        (3, 20, 32),   // Q4_1
+        (6, 22, 32),   // Q5_0
+        (7, 24, 32),   // Q5_1
+        (8, 34, 32),   // Q8_0
+        (10, 84, 256), // Q2_K
+        (11, 110, 256),// Q3_K
+        (12, 144, 256),// Q4_K
+        (13, 176, 256),// Q5_K
+        (14, 210, 256),// Q6_K
+        (15, 292, 256),// Q8_K
+    ];
+    for (id, block, per) in cases {
+        let row = vec![0u8; block * 2];
+        let mut y = vec![f32::NAN; per * 2];
         dequant_row_by_id(id, &row, &mut y)
             .unwrap_or_else(|e| panic!("dtype {id} должен поддерживаться: {e}"));
         assert!(y.iter().all(|v| v.is_finite()), "dtype {id}: не числа");
     }
-    // неподдерживаемые (Q3_K=11, Q8_0=8, IQ2_XS=17) — явная ошибка
-    for id in [11u32, 8, 17, 999] {
+    // IQ2_XXS живёт отдельным путём (таблицы), но тоже обязан отвечать
+    let mut y = vec![0f32; QK];
+    assert!(dequant_row_by_id(16, &[0u8; 66], &mut y).is_ok());
+
+    // неподдержанные (Q3_K/Q8_0 больше не здесь: они реализованы) — явная ошибка
+    for id in [17u32, 18, 19, 20, 999] {
         let mut y = vec![0f32; QK];
         assert!(
             dequant_row_by_id(id, &[0u8; 4096], &mut y).is_err(),
             "dtype {id} должен отвергаться"
         );
     }
+
+    // битая строка не паникует, а даёт столько значений, сколько влезло
+    let mut y = vec![f32::NAN; QK];
+    dequant_row_by_id(11, &[0u8; 55], &mut y).expect("короткая строка");
+    assert!(y.iter().all(|v| v.is_nan()), "полупустой блок не должен писаться");
 }
 
 #[test]
@@ -135,4 +173,55 @@ fn half_to_f32_matches_ieee754() {
     assert_eq!(half_to_f32(0x7C00), f32::INFINITY);
     assert!(half_to_f32(0x7E00).is_nan());
     assert_eq!(half_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+}
+
+// --- форматы, добавленные для «любых квантов»: эталон тот же ggml ---
+
+#[test]
+fn q3_k_matches_ggml() {
+    let (blocks, worst) = golden("q3_k", 110, dequant_q3_k);
+    assert_eq!(blocks, 8);
+    assert!(worst < 1e-6, "q3_k расходится с ggml: {worst:e}");
+}
+
+#[test]
+fn q8_k_matches_ggml() {
+    let (blocks, worst) = golden("q8_k", 292, dequant_q8_k);
+    assert_eq!(blocks, 8);
+    assert!(worst < 1e-6, "q8_k расходится с ggml: {worst:e}");
+}
+
+#[test]
+fn q4_0_matches_ggml() {
+    let (blocks, worst) = golden32("q4_0", 18, dequant_q4_0);
+    assert_eq!(blocks, 8);
+    assert!(worst < 1e-6, "q4_0 расходится с ggml: {worst:e}");
+}
+
+#[test]
+fn q4_1_matches_ggml() {
+    let (blocks, worst) = golden32("q4_1", 20, dequant_q4_1);
+    assert_eq!(blocks, 8);
+    assert!(worst < 1e-6, "q4_1 расходится с ggml: {worst:e}");
+}
+
+#[test]
+fn q5_0_matches_ggml() {
+    let (blocks, worst) = golden32("q5_0", 22, dequant_q5_0);
+    assert_eq!(blocks, 8);
+    assert!(worst < 1e-6, "q5_0 расходится с ggml: {worst:e}");
+}
+
+#[test]
+fn q5_1_matches_ggml() {
+    let (blocks, worst) = golden32("q5_1", 24, dequant_q5_1);
+    assert_eq!(blocks, 8);
+    assert!(worst < 1e-6, "q5_1 расходится с ggml: {worst:e}");
+}
+
+#[test]
+fn q8_0_matches_ggml() {
+    let (blocks, worst) = golden32("q8_0", 34, dequant_q8_0);
+    assert_eq!(blocks, 8);
+    assert!(worst < 1e-6, "q8_0 расходится с ggml: {worst:e}");
 }
