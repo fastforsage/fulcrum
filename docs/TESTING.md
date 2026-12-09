@@ -4,7 +4,7 @@
 **как** поддерживать тесты в рабочем состоянии. Он же — инструкция для того,
 кто впервые ломает тест и не понимает, «эталон врёт или код».
 
-Сводка на текущий момент: **254 теста + 1 doctest = 255 проверок**, ещё
+Сводка на текущий момент: **260 тестов + 1 doctest = 261 проверка**, ещё
 **5 тестов помечены `#[ignore]`** — они запускаются только на настоящей карте
 (`scripts/gpu-acceptance.sh`). `cargo test --workspace` ≈ 7 секунд,
 внешних зависимостей нет (тестовый каркас `fulcrum-testkit` — тоже только std).
@@ -57,8 +57,8 @@ GPU-путь проверяется на поддельной `libamdhip64.so`, 
 | `crates/fulcrum-gguf/tests/parse.rs` | 4 | выравнивание data-секции (32/64/1024), смещения тензоров, размеры квантованных блоков, версия/magic/обрезка файла |
 | `crates/fulcrum-tokenizer/src/lib.rs` | 8 | SPM, byte-fallback, BOS/EOS |
 | `crates/fulcrum-tokenizer/tests/edges.rs` | 9 | multibyte, `<0xXX>`-края, `<unk>` вместо байта, спец-токены не матчатся из текста, отказ на BPE |
-| `crates/fulcrum-kernels/src/*` | 29 | GEMM/softmax/attention/RMSNorm/MoE + деквант всех ходовых квантов (K-кванты, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_K`) + инварианты таблиц IQ2_XXS |
-| `crates/fulcrum-kernels/tests/golden_dequant.rs` | 14 | **сверка с ggml**: `Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K`, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0`, IQ2_XXS — по 8 блоков каждого, плюс F16/BF16 и `dequant_row_by_id` |
+| `crates/fulcrum-kernels/src/*` | 29 | GEMM/softmax/attention/RMSNorm/MoE + деквант всех ходовых квантов (K-кванты, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_K`, `IQ4_NL/IQ4_XS`) + инварианты таблиц IQ2_XXS |
+| `crates/fulcrum-kernels/tests/golden_dequant.rs` | 16 | **сверка с ggml**: `Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K`, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0`, IQ2_XXS, **IQ4_NL/IQ4_XS** — по 8 блоков каждого, плюс F16/BF16 и `dequant_row_by_id` |
 | `crates/fulcrum-runtime/src/sysinfo.rs` | 6 | sysfs: выбор дискретной карты (iGPU 512 МиБ не перекрывает MI50), hwmon и `power1_input` как запасной источник, разбор `/proc/meminfo` |
 | `crates/fulcrum-cli/src/doctor.rs` | 9 | `fulcrum doctor`: модели, GPU, `/dev/kfd`, HIP, `.hsaco` с проверкой ISA-строки, лимит `mlock` + проба фиксации 1 МиБ, RAM/своп; JSON и экранирование |
 | `crates/fulcrum-runtime/src/mlock.rs` | 4 | `mlock`: выравнивание диапазонов по страницам, «просили/зафиксировали» без вранья, текст отказа с `ulimits: memlock: -1` |
@@ -70,7 +70,7 @@ GPU-путь проверяется на поддельной `libamdhip64.so`, 
 | `crates/fulcrum-runtime/tests/gpu_hardware.rs` | 5 `#[ignore]` | **приёмка на настоящей карте**: устройство и его числа, паритет F32 и Q4_K с CPU, GPU не в разы медленнее CPU, 20 генераций не растят VRAM. Запуск — `FULCRUM_REQUIRE_GPU=1 … --ignored` (без него падение, а не пропуск) |
 | `crates/fulcrum-hip/src/lib.rs` | 13 | dlopen-обвязка: «библиотеки нет» — мягкая ошибка, чужая библиотека → список символов, декодирование версии, оценка Гфлоп/с для MI50; **разбор `dlerror`** (`is_missing_self`: нет файла / нет зависимости / другая glibc), битый симлинк, подсказки про `gfx906`, `LD_LIBRARY_PATH` и монтирование; разбор «нет зависимости `libfmt.so.12`» и её поиск рядом с библиотекой/в `/opt/rocm`/в системе |
 | `crates/fulcrum-hip/tests/stub.rs` | 5 | сквозной путь на поддельной `libamdhip64.so`: две карты, alloc/copy/free, пустой модуль, неизвестное ядро по имени, **реальный матвек через `gemv_f32`** |
-| `crates/fulcrum-runtime/tests/forward.rs` | 12 | разбор конфига, tied-output, детерминизм, KV-cache = полный пересчёт, перестановка словаря, F16-веса, отказы |
+| `crates/fulcrum-runtime/tests/forward.rs` | 15 | разбор конфига, tied-output, детерминизм, KV-cache = полный пересчёт, перестановка словаря, F16-веса, отказы, **`check_layout`**: вердикт «грузится», отказ на чужой раскладке с именами тензоров, MTP-тензоры не мешают, неподдержанный формат назван по имени |
 | `crates/fulcrum-server/src/lib.rs` | 5 | JSON-схема метрик, «страница лёгкая» (без CDN, вкладка анализа), роуты `/api/models` и `/api/plan` отвечают JSON, а не паникой |
 | `crates/fulcrum-server/src/analyze.rs` | 5 | вкладка «анализ»: список только `*.gguf` по размеру, отказ `../`/подкаталогов и не-`.gguf` (400) и отсутствующего файла (404), настоящий GGUF → план с экспертами/ctx/бюджетами, чужая архитектура → `supported_arch:false`, незнакомая → `arch_note` |
 | `crates/fulcrum-server/src/engine.rs` | 10 | движок API: разбор JSON-полей (`json_str`/`json_num`/`json_bool`, вложенный ключ не подменяет верхний уровень), экранирование и обратный разбор, argmax при `temperature=0`, частота веток при горячем сэмплинге, общий префикс по границе символов |
@@ -158,6 +158,8 @@ q5_k.bin  / q5_k.f32    176 Б
 q6_k.bin  / q6_k.f32    210 Б
 q8_k.bin  / q8_k.f32    292 Б
 iq2_xxs.bin / iq2_xxs.f32 66 Б
+iq4_nl.bin / iq4_nl.f32    18 Б, 32 значения (144 Б блоков → 256 значений)
+iq4_xs.bin / iq4_xs.f32   136 Б
 ```
 
 Генератор — `docs/tools/gen_quant_fixtures.py`, эталон — `docs/tools/deq.c`
@@ -266,7 +268,7 @@ llama-cli -m model.gguf -st -no-warmup --ids 1,9038,2501 -n 0 ...
 | Пробел | Почему | План |
 |---|---|---|
 | генерация на реальных весах | нет модели в CI | ручная приёмка (§6), позже — «мини-модель» в артефактах |
-| Q3_K/Q8_0/IQ4_XS/IQ2_XS/IQ3_XXS | форматы не подключены | тесты появятся вместе с деквантом |
+| IQ2_XS/IQ3_XXS/IQ1_S/IQ1_M/IQ2_S | форматы не подключены | тесты появятся вместе с деквантом; `inspect --check` уже называет такие тензоры поимённо |
 | переполнение ctx (`pos >= ctx`) | сейчас это паника индексации | решить в E4: ошибка `Result` или обрезка |
 | SIMD-путь | кода ещё нет | когда появится: отдельный профиль PPL и допуск CPU↔CPU ≤1e-3 (бит-в-бит остаётся у скалярного профиля) |
 | GPU-ядра gfx906 на реальном железе | карты в CI нет; в песочнице E4-а не было ни `/dev/kfd`, ни ROCm/`clang` | оффлайн-стенд по чек-листу [HIP.md §8](HIP.md#8-чек-лист-приёмки-на-железе): паритет логитов F32-модели, замер ток/с |

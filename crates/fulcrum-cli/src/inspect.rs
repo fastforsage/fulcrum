@@ -13,7 +13,8 @@
 //! определение железа и печать (человеческая и `--json`).
 
 use fulcrum_gguf::GgufFile;
-use fulcrum_runtime::plan::{KvDtype, ModelFacts, Placement, Plan, PlanHeader, PlanOpts};
+use fulcrum_runtime::llama::{check_layout, LayoutReport, Verdict};
+use fulcrum_runtime::plan::{json_escape, KvDtype, ModelFacts, Placement, Plan, PlanHeader, PlanOpts};
 
 use crate::trunc;
 
@@ -21,6 +22,8 @@ use crate::trunc;
 #[derive(Debug, Default)]
 pub struct InspectOpts {
     pub json: bool,
+    /// Проверить раскладку: загрузится ли файл и чего не хватает.
+    pub check: bool,
     pub tensors: bool,
     pub metadata: bool,
     pub plan: PlanOpts,
@@ -44,6 +47,7 @@ pub fn parse_args(args: Vec<String>) -> Result<InspectOpts, String> {
         };
         match key.as_str() {
             "--json" => o.json = true,
+            "--check" => o.check = true,
             "--tensors" => o.tensors = true,
             "--metadata" => o.metadata = true,
             "--vram-mb" => {
@@ -196,7 +200,8 @@ pub fn run(path: &str, args: Vec<String>) {
         Err(e) if e == "help" => {
             out!("usage: fulcrum inspect <file.gguf> [--vram-mb N] [--ram-mb N] [--ctx N]");
             out!("                       [--kv f32|q8_0] [--reserve-mb N] [--eff 0.25]");
-            out!("                       [--bandwidth GB/s] [--json] [--tensors] [--metadata]");
+            out!("                       [--bandwidth GB/s] [--json] [--tensors] [--metadata] [--check]");
+    out!("  --check — загрузится ли файл: раскладка, форматы, лишние/MTP-тензоры");
             out!("");
             out!("  без --vram-mb берёт объём карты из HIP, RAM — из /proc/meminfo");
             return;
@@ -214,6 +219,16 @@ pub fn run(path: &str, args: Vec<String>) {
             std::process::exit(1);
         }
     };
+
+    if o.check {
+        let rep = check_layout(&g);
+        if o.json {
+            out!("{}", layout_json(&rep));
+        } else {
+            print_layout(&rep);
+        }
+        return;
+    }
 
     let hw_notes = detect_hardware(&mut o);
     let facts = match ModelFacts::from_gguf(&g) {
@@ -415,9 +430,75 @@ fn print_speed(p: &Plan) {
 }
 
 
+fn print_layout(r: &LayoutReport) {
+    let verdict = match &r.verdict {
+        Verdict::Load => "ЗАГРУЗИТСЯ".to_string(),
+        Verdict::LoadWithNote(_) => "ЗАГРУЗИТСЯ (с оговоркой)".to_string(),
+        Verdict::Reject(_) => "НЕ ЗАГРУЗИТСЯ".to_string(),
+    };
+    out!(
+        "arch:   {} ({}, {} слоёв)",
+        r.arch,
+        if r.is_moe { "MoE" } else { "плотная" },
+        r.n_layers
+    );
+    if r.is_moe {
+        out!("эксперты: {} на слой", r.n_expert);
+    }
+    out!("вердикт: {verdict}");
+    if let Some(why) = r.verdict.reason() {
+        out!("причина: {why}");
+    }
+    if !r.bad_quants.is_empty() {
+        out!("форматы без декванта:");
+        for q in r.bad_quants.iter().take(10) {
+            out!("  · {q}");
+        }
+        if r.bad_quants.len() > 10 {
+            out!("  … ещё {}", r.bad_quants.len() - 10);
+        }
+    }
+    if !r.extra.is_empty() {
+        out!("лишние тензоры: {} — пропускаются", r.extra.len());
+    }
+}
+
+fn layout_json(r: &LayoutReport) -> String {
+    let list = |v: &[String]| {
+        v.iter()
+            .map(|s| format!("\"{}\"", json_escape(s)))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{{\"arch\":\"{}\",\"moe\":{},\"layers\":{},\"experts\":{},\"verdict\":\"{}\",\
+\"reason\":{},\"missing\":[{}],\"bad_quants\":[{}],\"extra\":[{}]}}",
+        json_escape(&r.arch),
+        r.is_moe,
+        r.n_layers,
+        r.n_expert,
+        r.verdict.name(),
+        match r.verdict.reason() {
+            Some(x) => format!("\"{}\"", json_escape(x)),
+            None => "null".to_string(),
+        },
+        list(&r.missing),
+        list(&r.bad_quants),
+        list(&r.extra)
+    )
+}
+
 fn print_json(path: &str, g: &GgufFile, p: &Plan, hw: &[String]) {
+    let rep = check_layout(g);
     let h = PlanHeader {
         file: path.to_string(),
+        layout: Some(fulcrum_runtime::plan::LayoutSummary {
+            verdict: rep.verdict.name().to_string(),
+            reason: rep.verdict.reason().map(|r| r.to_string()),
+            missing: rep.missing.clone(),
+            bad_quants: rep.bad_quants.len(),
+            extra: rep.extra.len(),
+        }),
         gguf_version: g.version,
         tensors: g.tensors.len(),
         metadata: g.metadata.len(),

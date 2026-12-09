@@ -123,7 +123,7 @@ fn f16_and_bf16_match_reference_scalar() {
 #[test]
 fn dequant_row_by_id_covers_every_format_and_rejects_the_rest() {
     // (id, байт на блок, значений на блок) для всех форматов, которые умеем
-    let cases: [(u32, usize, usize); 14] = [
+    let cases: [(u32, usize, usize); 16] = [
         (0, 4, 1),     // F32
         (1, 2, 1),     // F16
         (30, 2, 1),    // BF16
@@ -138,6 +138,8 @@ fn dequant_row_by_id_covers_every_format_and_rejects_the_rest() {
         (13, 176, 256),// Q5_K
         (14, 210, 256),// Q6_K
         (15, 292, 256),// Q8_K
+        (20, 18, 32),  // IQ4_NL
+        (23, 136, 256),// IQ4_XS
     ];
     for (id, block, per) in cases {
         let row = vec![0u8; block * 2];
@@ -151,7 +153,7 @@ fn dequant_row_by_id_covers_every_format_and_rejects_the_rest() {
     assert!(dequant_row_by_id(16, &[0u8; 66], &mut y).is_ok());
 
     // неподдержанные (Q3_K/Q8_0 больше не здесь: они реализованы) — явная ошибка
-    for id in [17u32, 18, 19, 20, 999] {
+    for id in [17u32, 18, 19, 21, 999] {
         let mut y = vec![0f32; QK];
         assert!(
             dequant_row_by_id(id, &[0u8; 4096], &mut y).is_err(),
@@ -224,4 +226,16 @@ fn q8_0_matches_ggml() {
     let (blocks, worst) = golden32("q8_0", 34, dequant_q8_0);
     assert_eq!(blocks, 8);
     assert!(worst < 1e-6, "q8_0 расходится с ggml: {worst:e}");
+}
+
+#[test]
+fn iq4_nl_matches_ggml() {
+    // IQ4_NL: нелинейная таблица (kvalues_iq4nl), 18 байт на 32 значения.
+    golden32("iq4_nl", 18, dequant_iq4_nl);
+}
+
+#[test]
+fn iq4_xs_matches_ggml() {
+    // IQ4_XS: та же таблица, 6-битные шкалы на 32-группу, 136 байт на 256.
+    golden("iq4_xs", 136, dequant_iq4_xs);
 }

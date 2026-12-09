@@ -165,8 +165,17 @@ pub fn plan_for(
         o.eff * 100.0
     ));
     let plan = Plan::compute(facts, o);
+    let rep = fulcrum_runtime::llama::check_layout(&g);
+    let layout = fulcrum_runtime::plan::LayoutSummary {
+        verdict: rep.verdict.name().to_string(),
+        reason: rep.verdict.reason().map(|r| r.to_string()),
+        missing: rep.missing.clone(),
+        bad_quants: rep.bad_quants.len(),
+        extra: rep.extra.len(),
+    };
     let h = PlanHeader {
         file: file.clone(),
+        layout: Some(layout),
         gguf_version: g.version,
         tensors: g.tensors.len(),
         metadata: g.metadata.len(),
@@ -233,6 +242,8 @@ mod tests {
         assert!(body.contains("\"ctx\":512"), "{body}");
         assert!(body.contains("\"vram_mb\":2048"), "{body}");
         assert!(body.contains("\"тест\""), "{body}");
+        // вердикт загрузки — тот же, что у `inspect --check`
+        assert!(body.contains("\"layout\":{\"verdict\":\"load\""), "{body}");
 
         let bad = vec![("file".to_string(), "moe.gguf".to_string())];
         let (code, body) = plan_for(&d, &bad, PlanOpts::default(), vec![]);
@@ -254,6 +265,7 @@ mod tests {
             assert_eq!(code, 200, "{body}");
             if arch == "gemma" {
                 assert!(body.contains("\"supported_arch\":false"), "{body}");
+                assert!(body.contains("\"verdict\":\"reject\""), "{body}");
                 assert!(body.contains("\"arch_note\":null"), "{body}");
             } else {
                 // раскладка наша, имя незнакомо — грузим, но предупреждаем

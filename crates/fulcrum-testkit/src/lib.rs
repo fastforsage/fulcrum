@@ -27,6 +27,12 @@ pub const DT_Q5_1: u32 = 7;
 pub const DT_Q8_0: u32 = 8;
 pub const DT_Q8_K: u32 = 15;
 pub const DT_IQ2_XS: u32 = 17;
+/// IQ4_NL — 4-битная нелинейная таблица, 18 Б на 32 значения.
+pub const DT_IQ4_NL: u32 = 20;
+/// IQ4_XS — та же таблица с 6-битными шкалами, 136 Б на 256.
+pub const DT_IQ4_XS: u32 = 23;
+/// IQ3_XXS — кодбук, наш движок его не умеет (для тестов отказа).
+pub const DT_IQ3_XXS: u32 = 18;
 pub const DT_Q6_K: u32 = 14;
 
 /// Значение метаданных, которое умеет писать строитель.
@@ -89,6 +95,9 @@ pub fn tensor_bytes(dtype: u32, dims: &[u64]) -> usize {
         DT_Q5_1 => (32, 24 * 8),
         DT_Q8_0 => (32, 34 * 8),
         DT_IQ2_XS => (256, 74 * 8),
+        DT_IQ3_XXS => (256, 98 * 8),
+        DT_IQ4_NL => (32, 18 * 8),
+        DT_IQ4_XS => (256, 136 * 8),
         other => panic!("testkit: неизвестный dtype {other}"),
     };
     (numel / block * (bits / 8)) as usize

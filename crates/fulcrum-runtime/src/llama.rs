@@ -43,6 +43,8 @@ pub struct LlamaConfig {
     pub expert_norm: bool,
     /// Есть ли per-head RMS-нормы на q/k (Qwen3, Qwen3-MoE).
     pub qk_norm: bool,
+    /// Имя архитектуры из `general.architecture` (для отчётов и логов).
+    pub arch: String,
     /// Предупреждение для незнакомой архитектуры (раскладка совпала, имя — нет).
     pub arch_note: Option<String>,
 }
@@ -63,7 +65,14 @@ pub const KNOWN_ARCHS: &[&str] = &[
 /// Это предупреждение, а не отказ: решает раскладка тензоров, а имя нужно
 /// лишь чтобы человек знал, что модель не из проверенного списка.
 pub fn arch_note(arch: &str) -> Option<String> {
-    if KNOWN_ARCHS.contains(&arch) || unsupported_arch(arch).is_some() {
+    // семейства, у которых от версии к версии одна и та же раскладка: писать
+    // «незнакомо» про каждый qwen3.6-nobody-пойми-что смысла нет
+    const FAMILIES: &[&str] = &["qwen", "llama", "mistral", "mixtral", "smollm", "stablelm"];
+    let a = arch.to_ascii_lowercase();
+    if KNOWN_ARCHS.contains(&arch)
+        || FAMILIES.iter().any(|f| a.starts_with(f))
+        || unsupported_arch(arch).is_some()
+    {
         return None;
     }
     Some(format!(
@@ -87,6 +96,9 @@ pub fn unsupported_arch(arch: &str) -> Option<&'static str> {
     }
     if hit("falcon") || hit("mpt") || hit("gpt2") || hit("gptneox") || hit("bloom") {
         return Some("другая раскладка внимания/FFN");
+    }
+    if hit("lfm") {
+        return Some("у LFM2 свёрточные слои и другой граф внимания");
     }
     if hit("bert") || hit("nomic") || hit("jina") {
         return Some("энкодер без авторегрессионного выхода");
@@ -209,12 +221,214 @@ impl LlamaConfig {
             expert_scale,
             expert_norm,
             qk_norm,
+            arch: arch.to_string(),
             arch_note: arch_note(arch),
         })
     }
 }
 
-/// Вес файла модели в памяти.
+/// Чем кончится попытка загрузить файл — вердикт для `inspect --check`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// Всё на месте: грузимся молча.
+    Load,
+    /// Грузимся, но с оговоркой (незнакомое имя, лишние тензоры).
+    LoadWithNote(String),
+    /// Не грузимся, и вот почему.
+    Reject(String),
+}
+
+impl Verdict {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Verdict::Load => "load",
+            Verdict::LoadWithNote(_) => "load-with-note",
+            Verdict::Reject(_) => "reject",
+        }
+    }
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Verdict::Load => None,
+            Verdict::LoadWithNote(r) | Verdict::Reject(r) => Some(r),
+        }
+    }
+    pub fn loads(&self) -> bool {
+        !matches!(self, Verdict::Reject(_))
+    }
+}
+
+/// Отчёт «загрузится ли этот файл и чего не хватает».
+///
+/// Считается по шапке: веса не читаются, поэтому 26-гигабайтный файл
+/// проверяется мгновенно. Нужен, чтобы не гадать по имени архитектуры —
+/// у новых моделей (`qwen3.6`, MTP-головы, vision-тензоры) решает раскладка.
+#[derive(Debug, Clone)]
+pub struct LayoutReport {
+    pub arch: String,
+    pub note: Option<String>,
+    pub n_layers: usize,
+    pub n_expert: usize,
+    pub is_moe: bool,
+    /// Чего не хватает для загрузки (имена без префикса `blk.N.`).
+    pub missing: Vec<String>,
+    /// Форматы, которые мы не умеем деквантовать (с именами тензоров).
+    pub bad_quants: Vec<String>,
+    /// Тензоры, которые нам не нужны: MTP-головы, vision, прочее.
+    pub extra: Vec<String>,
+    pub verdict: Verdict,
+}
+
+/// Тензоры, которые нужны нашему графу (без префикса слоя).
+const LAYER_TENSORS: &[&str] = &[
+    "attn_norm.weight",
+    "ffn_norm.weight",
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+];
+const DENSE_FFN: &[&str] = &["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"];
+const MOE_FFN: &[&str] = &[
+    "ffn_gate_inp.weight",
+    "ffn_gate_exps.weight",
+    "ffn_up_exps.weight",
+    "ffn_down_exps.weight",
+];
+
+/// Проверить раскладку файла, ничего не загружая.
+pub fn check_layout(g: &GgufFile) -> LayoutReport {
+    let cfg = match LlamaConfig::from_gguf(g) {
+        Ok(c) => c,
+        Err(e) => {
+            return LayoutReport {
+                arch: g.str_meta("general.architecture").unwrap_or("?").to_string(),
+                note: None,
+                n_layers: 0,
+                n_expert: 0,
+                is_moe: false,
+                missing: Vec::new(),
+                bad_quants: Vec::new(),
+                extra: Vec::new(),
+                verdict: Verdict::Reject(e),
+            }
+        }
+    };
+
+    let names: std::collections::HashSet<&str> = g.tensors.iter().map(|t| t.name.as_str()).collect();
+    let has = |n: &str| names.contains(n);
+
+    // чего не хватает на первом слое — этого достаточно, чтобы отказать
+    let mut missing = Vec::new();
+    let mut need: Vec<&str> = LAYER_TENSORS.to_vec();
+    if cfg.qk_norm {
+        need.extend(["attn_q_norm.weight", "attn_k_norm.weight"]);
+    }
+    if cfg.is_moe() {
+        need.extend(MOE_FFN);
+    } else {
+        need.extend(DENSE_FFN);
+    }
+    for t in need {
+        if !has(&format!("blk.0.{t}")) {
+            missing.push(t.to_string());
+        }
+    }
+    if !has("token_embd.weight") {
+        missing.push("token_embd.weight".to_string());
+    }
+
+    // форматы, которые не умеем
+    let mut bad_quants: Vec<String> = Vec::new();
+    for t in &g.tensors {
+        let ok = fulcrum_gguf::DType::from_u32(t.dtype)
+            .map(crate::backend::dequant_supported)
+            .unwrap_or(false);
+        if !ok {
+            bad_quants.push(format!("{}: {}", t.name, dtype_name(t.dtype)));
+        }
+    }
+
+    // лишние тензоры: они нам не мешают, но полезно знать, что это
+    let mut extra: Vec<String> = Vec::new();
+    let known = |n: &str| {
+        let base = n.strip_prefix("blk.").and_then(|r| r.split_once('.')).map(|(_, t)| t);
+        match base {
+            Some(t) => LAYER_TENSORS.contains(&t) || DENSE_FFN.contains(&t) || MOE_FFN.contains(&t)
+                || t == "attn_q_norm.weight" || t == "attn_k_norm.weight",
+            None => matches!(n, "token_embd.weight" | "output_norm.weight" | "output.weight"),
+        }
+    };
+    for t in &g.tensors {
+        if !known(&t.name) {
+            extra.push(t.name.clone());
+        }
+    }
+    let mtp: Vec<&String> = extra.iter().filter(|n| has_mtp_marker(n)).collect();
+
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(n) = cfg.arch_note() {
+        notes.push(n.to_string());
+    }
+    if !mtp.is_empty() {
+        notes.push(format!(
+            "{} тензор(ов) MTP/nextn (спекулятивные головы) не нужны нашему графу — пропускаем",
+            mtp.len()
+        ));
+    }
+    if !extra.is_empty() && mtp.len() != extra.len() {
+        notes.push(format!(
+            "прочих лишних тензоров: {}",
+            extra.len() - mtp.len()
+        ));
+    }
+
+    let verdict = if !missing.is_empty() {
+        Verdict::Reject(format!(
+            "нет тензоров: {} — раскладка не наша ({} слой, arch «{}»)",
+            missing.join(", "),
+            cfg.n_layers,
+            cfg.arch
+        ))
+    } else if !bad_quants.is_empty() {
+        Verdict::Reject(format!(
+            "{} тензор(ов) в неподдержанном формате: {}",
+            bad_quants.len(),
+            bad_quants.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        ))
+    } else if notes.is_empty() {
+        Verdict::Load
+    } else {
+        Verdict::LoadWithNote(notes.join("; "))
+    };
+
+    LayoutReport {
+        arch: cfg.arch.clone(),
+        note: cfg.arch_note().map(|s| s.to_string()),
+        n_layers: cfg.n_layers,
+        n_expert: cfg.n_expert,
+        is_moe: cfg.is_moe(),
+        missing,
+        bad_quants,
+        extra,
+        verdict,
+    }
+}
+
+fn has_mtp_marker(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("mtp") || n.contains("nextn") || n.contains("draft") || n.contains("eagle")
+}
+
+/// Имя формата по id — только для сообщений (`dequant_row_by_id` живёт в
+/// кернелах, но печатать оттуда неудобно).
+fn dtype_name(id: u32) -> String {
+    match fulcrum_gguf::DType::from_u32(id) {
+        Some(d) => d.name().to_string(),
+        None => format!("dtype {id}"),
+    }
+}
+
+/// Вес файла модели в памяти./// Вес файла модели в памяти.
 ///
 /// Модель на 20 ГБ нельзя читать в `Vec<u8>`: это ещё столько же RAM. Поэтому
 /// файл отображается в память (`mmap`), и страницы подтягивает ядро — нужные
