@@ -71,6 +71,10 @@ fn inspect_says_whether_engine_handles_moe() {
     assert!(out.contains("MoE — экспертов 4, на токен 2"), "{out}");
     assert!(out.contains("head_dim 32"), "{out}");
     assert!(out.contains("все форматы поддержаны"), "{out}");
+    // размещение: движок обязан сказать, где будут лежать веса и KV-кэш
+    assert!(out.contains("VRAM (f32)"), "{out}");
+    assert!(out.contains("KV (f32)"), "{out}");
+    assert!(out.contains("размещение:"), "{out}");
 }
 
 #[test]
