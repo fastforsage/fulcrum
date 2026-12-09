@@ -34,16 +34,16 @@
 │  inspect · tokenize · generate · logits · tensor · serve               │
 └───────┬───────────────────────────────────────┬────────────────────────┘
         │                                       │
-        │ generate                              │ serve
+        │ generate                              │ serve [--model …]
         ▼                                       ▼
 ┌─────────────────────────┐            ┌──────────────────────────────┐
-│  fulcrum-runtime        │            │  fulcrum-server              │
-│   llama.rs              │            │   sysfs /sys/class/drm       │
-│    реальные веса GGUF   │            │   /proc/loadavg, /proc/meminfo│
-│   lib.rs                │            │   HTML-страница + JSON       │
-│    мини-GPT на синтет-  │            │   TCP/HTTP на 0.0.0.0:8090   │
-│    весах (эталон E2)    │            └──────────────────────────────┘
-└───────┬──────────┬──────┘
+│  fulcrum-runtime        │◄───────────┤  fulcrum-server              │
+│   llama.rs              │  Engine    │   lib.rs  роутер, SSE, HTML  │
+│    реальные веса GGUF   │  открывает │   engine.rs  модель+сэмплер  │
+│   lib.rs                │  модель    │   sysfs /sys/class/drm       │
+│    мини-GPT на синтет-  │            │   /proc/loadavg, /proc/meminfo│
+│    весах (эталон E2)    │            │   TCP/HTTP на 0.0.0.0:8090   │
+└───────┬──────────┬──────┘            └──────────────────────────────┘
         │          │
         │          └──────────────────┐
         ▼                             ▼
@@ -67,8 +67,12 @@
                      *.gguf (322 МБ для TinyLlama IQ2_XXS)
 ```
 
-Зависимости строго вниз: `cli → {runtime, server, tokenizer}`, `runtime →
-{kernels, hip} → gguf`, `tokenizer → gguf`. Обратных зависимостей нет.
+Зависимости строго вниз: `cli → {runtime, server, tokenizer}`, `server →
+{runtime, tokenizer, gguf}`, `runtime → {kernels, hip} → gguf`, `tokenizer →
+gguf`. Обратных зависимостей нет: сервер не знает про CLI, а рантайм — про
+HTTP. Модель в сервер приходит «снаружи» — `cli` собирает бэкенд (CPU/HIP по
+флагам) и отдаёт его в `Engine::open`, поэтому `serve` и `generate` считают
+одним и тем же кодом с одинаковыми числами.
 GPU-бэкенд и появился именно так — внутри `runtime`, не затронув ни формат
 файлов, ни CLI: `fulcrum-hip` знает только про `dlopen`, `fulcrum-runtime`
 выбирает бэкенд, `cli` передаёт флаг.
@@ -84,7 +88,7 @@ GPU-бэкенд и появился именно так — внутри `runti
 | `fulcrum-kernels` | `lib.rs`, `quant.rs`, `iq2xxs_tables.rs` | деквант Q2_K/Q4_K/Q5_K/IQ2_XXS, GEMM/softmax/rms_norm/attention/MoE-гейт на f32, таблицы IQ2 | не читает файлы, не держит состояние |
 | `fulcrum-runtime` | `llama.rs`, `backend.rs`, `hip.rs`, `lib.rs` | `LlamaConfig` из метаданных, `Weight`, `LlamaModel`: загрузка, KV-cache, `forward`, `eval_tokens`, сэмплинг; шов бэкендов (`Gemv`, `Backend`, `CpuBackend`) и `HipBackend`; плюс мини-GPT эталон E2 | не парсит CLI-аргументы |
 | `fulcrum-hip` | `lib.rs` | HIP через `dlopen`: устройства, память, модули, запуск ядер; ничего не знает про GGUF | не линкуется с ROCm, не решает, что считать |
-| `fulcrum-server` | `lib.rs` | сбор метрик (GPU/CPU/RAM/uptime), HTML за <8 КБ, `/api/stats`, `/health` | не трогает модель |
+| `fulcrum-server` | `lib.rs`, `engine.rs` | сбор метрик (GPU/CPU/RAM/uptime), HTML за <8 КБ, `/api/stats`, `/health`; роутер HTTP (`/v1/models`, `/v1/completions` c SSE, `/api/generate`); `engine.rs` — модель, сэмплер, потоковая выдача, отмена | не выбирает бэкенд и не читает CLI-флаги (бэкенд приходит извне) |
 | `fulcrum-cli` | `main.rs` | разбор аргументов, все команды, форматирование вывода | не содержит математики |
 
 ---
@@ -159,6 +163,16 @@ Weight { dtype, in_dim, out_dim, row_bytes, abs_offset }   // runtime/llama.rs
 `runtime/src/backend.rs` и вызывается `CpuBackend`; `HipBackend` делает то же
 самое на GPU. Модель передаёт бэкенду `Gemv { name, dtype, rows, row_bytes,
 n_out, x }` и не знает, где считается. Подробности — [HIP.md](HIP.md).
+
+**Потоки (E5).** `CpuBackend` делит работу между потоками *по строкам* матрицы:
+поток получает непрерывный кусок `rows` и считает те же `dequant_row` + `dot`
+для своих строк. Внутри строки порядок суммирования не меняется, поэтому
+результат побитово совпадает с однопоточным (тесты
+`threads_do_not_change_numbers`, `threads_more_than_rows_is_fine`), а
+дополнительная синхронизация — только «дождаться всех» в конце вызова. Именно
+поэтому многопоточность можно включить по умолчанию: она не меняет числа, а
+значит не требуют нового эталона PPL. Число потоков берётся из
+`--threads N` / `FULCRUM_THREADS` (clamp 1…32, по умолчанию — все ядра).
 
 ### 5.3 KV-cache и GQA
 
@@ -252,12 +266,46 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 | `fulcrum devices` | что видит HIP: библиотека, устройства, VRAM, версия (без GPU — объяснение) |
 | `fulcrum logits <gguf> <id,id,…>` | отладка: `ids:`, `first8:`, `top5:` — сверка с эталоном |
 | `fulcrum tensor <gguf> <name> [row]` | отладка: деквант строки тензора (mean/std/first8) |
-| `fulcrum serve [addr]` | монитор на `0.0.0.0:8090`: `/`, `/api/stats`, `/health` |
+| `fulcrum serve [addr] [--model FILE] [--backend …] [--threads N] [--ctx N]` | монитор на `0.0.0.0:8090`: `/`, `/api/stats`, `/health`; с `--model` ещё `/v1/models`, `/v1/completions` (JSON и SSE), `/api/generate` |
 | `install.sh` | тулчейн → сборка `--locked` → тесты; `--run`, `--check`, `--install-bin` |
 | `Dockerfile` | `rust:1-alpine` (musl, статический бинарь) → `alpine:3.21`, uid 10001, `WORKDIR /models` |
 | `docker-compose.yml` | порт 8090, `read_only` rootfs, tmpfs `/tmp`, healthcheck, `/sys/class/drm:ro` |
 | `.github/workflows/build.yml` | `cargo test` + сборка на каждый PR и пуш в `main` |
 | `.github/workflows/docker.yml` | buildx → Docker Hub `fastforsage/fulcrum` (теги `latest`, `sha-*`, `pr-*`, semver) |
+
+### 9.1 HTTP-API генерации (E5)
+
+```
+TcpListener ──► поток на соединение ──► read_request (строка + заголовки + тело)
+                                            │
+        ┌───────────────────────────────────┼──────────────────────────────┐
+        ▼                                   ▼                              ▼
+  "/" PAGE (HTML)              "/api/stats","/health"          "/v1/models",
+                                                              "/v1/completions",
+                                                              "/api/generate"
+                                                                     │
+                                                                     ▼
+                                            Engine (Mutex<LlamaModel> + Tokenizer)
+                                                 │  generate(prompt, &GenOpts, emit)
+                                                 ▼
+                                     emit(&str) -> bool : true = дальше,
+                                                          false = клиент ушёл
+```
+
+* `engine.rs` держит модель в `Mutex` (у `forward` `&mut self`, соединения —
+  разные потоки), снимает `ModelInfo` при загрузке и хранит счётчики токенов и
+  микросекунд для ток/с — монитор не лезет в занятый мьютекс.
+* `temperature = 0` → argmax, поэтому `POST /v1/completions` даёт тот же текст,
+  что `fulcrum generate --greedy` (тест в `tests/api.rs`).
+* `stream: true` → `200` + `Content-Type: text/event-stream`, кадр на токен, в
+  конце кадр с `finish_reason` и `[DONE]`. `Content-Length` не ставится,
+  соединение закрывается после последнего кадра.
+* Отмена — это `emit`, вернувший `false`; сервер возвращает
+  `finish_reason:"cancelled"` и освобождает модель. Тот же механизм сработает и
+  на GPU: отмена происходит между `forward`, а не внутри ядра.
+* Без `--model` `Engine` нет: `/v1/*` отвечают `503`, монитор живёт как раньше.
+* Текст собирается декодированием всего ответа с выдачей только нового хвоста —
+  так байтовый fallback токенизатора не рвёт UTF-8 на границе токена.
 
 ---
 
@@ -364,7 +412,7 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
     ├── fulcrum-runtime/       # forward Llama + KV-cache + бэкенды (+ tests/forward.rs, backends.rs)
     │                          # kernels/hip/gemv_f32.hip — ядро gfx906
     ├── fulcrum-hip/           # HIP через dlopen (без ROCm в сборке) (+ tests/stub.rs)
-    ├── fulcrum-server/        # веб-монитор                   (+ tests/http_edges.rs)
+    ├── fulcrum-server/        # монитор + HTTP-API генерации  (+ tests/http_edges.rs, api.rs)
     ├── fulcrum-cli/           # бинарь fulcrum                (+ tests/cli.rs, golden_forward.rs)
     └── fulcrum-testkit/       # тестовый каркас: GgufBuilder, Synth (dev-only, в релиз не входит)
 ```

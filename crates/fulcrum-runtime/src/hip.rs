@@ -312,6 +312,10 @@ impl Backend for HipBackend {
         self.cached_bytes()
     }
 
+    fn threads(&self) -> usize {
+        0
+    }
+
     fn gemv(&self, g: &Gemv<'_>, y: &mut [f32]) -> Result<(), String> {
         g.validate()?;
         if !self.supports(g.dtype) {

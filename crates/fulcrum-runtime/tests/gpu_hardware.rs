@@ -170,7 +170,7 @@ fn hardware_gemv_is_not_slower_than_cpu_by_much() {
         2.0 * (size as f64).powi(2) * iters as f64 / secs / 1e9
     };
 
-    let cpu = CpuBackend;
+    let cpu = CpuBackend::default();
     let cpu_g = gflops(&cpu);
     let gpu_g = gflops(&backend);
     eprintln!("gemv {size}×{size}: CPU {cpu_g:.1} Гфлоп/с, GPU {gpu_g:.1} Гфлоп/с");

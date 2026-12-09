@@ -29,7 +29,7 @@ git clone https://github.com/fastforsage/fulcrum && cd fulcrum
 
 ## 1. Что видно в мониторе
 
-`fulcrum serve` отдаёт одну страницу (~2.4 КБ, без внешних ресурсов), которая
+`fulcrum serve` отдаёт одну страницу (~4.3 КБ, без внешних ресурсов), которая
 обновляется раз в секунду через `GET /api/stats`:
 
 | Карточка | Источник |
@@ -39,13 +39,17 @@ git clone https://github.com/fastforsage/fulcrum && cd fulcrum
 | CPU load | `/proc/loadavg` (1 мин) |
 | RAM | `/proc/meminfo` (MemTotal − MemAvailable) |
 | Uptime | `/proc/uptime` |
+| модель · ток/с | блок `model` в `/api/stats` (появляется с `--model`) |
+
+С `--model` на странице ещё и форма генерации: промпт, кнопка, поток текста
+через `GET /api/generate?stream=1`. Без модели форма скрыта, `/v1/*` → 503.
 
 Без GPU (виртуалка, контейнер без `/sys/class/drm`) карточка GPU честно
 показывает «нет данных», остальное работает:
 
 ```console
 $ curl -s http://127.0.0.1:8090/api/stats
-{"gpu":null,"cpu":{"load1":0.00,"mem_used_kib":303668,"mem_total_kib":4034452},"uptime_s":5743.2}
+{"gpu":null,"cpu":{"load1":0.00,"mem_used_kib":303668,"mem_total_kib":4034452},"uptime_s":5743.2,"model":null}
 ```
 
 ## 2. Движок на демо-модели
@@ -142,6 +146,37 @@ GPU: AMD Instinct MI50 (stub) (60 CU, 32 ГиБ VRAM, ~13.2 Тфлоп/с FP32),
 А весь чек-лист приёмки на карте (и его репетиция на заглушке) — одна команда:
 `./scripts/gpu-acceptance.sh model.gguf`; см.
 [HIP.md §8](HIP.md#8-чек-лист-приёмки-на-железе).
+
+
+## 2а. Генерация по HTTP (E5)
+
+Сервер можно поднять сразу с моделью — тогда он умеет и метрики, и API:
+
+```console
+$ ./target/release/fulcrum serve 0.0.0.0:8090 --model models/demo-tiny.gguf --threads 2
+fulcrum → http://0.0.0.0:8090/  (demo-tiny: 2 слоёв, d=64, vocab=75, ctx=64, бэкенд cpu (2 потоков)), API: /v1/completions
+
+$ curl -s localhost:8090/v1/models
+{"object":"list","data":[{"id":"demo-tiny","object":"model","created":1796819363,"owned_by":"fulcrum"}]}
+
+$ curl -s -X POST localhost:8090/v1/completions \
+       -d '{"prompt":"Привет","max_tokens":8,"temperature":0}'
+{"id":"cmpl-10","object":"text_completion","model":"demo-tiny","choices":[{"text":" Привет медленно быстро зависимостей ноль Rust на докере ?","index":0,"finish_reason":"length"}],"usage":{"prompt_tokens":2,"completion_tokens":8,"total_tokens":10}}
+
+$ curl -N -X POST localhost:8090/v1/completions \
+       -d '{"prompt":"Привет","max_tokens":4,"stream":true}'
+data: {"object":"text_completion","choices":[{"text":" Привет","index":0,"finish_reason":null}]}
+…
+data: [DONE]
+```
+
+Демо-модель — синтетика (веса случайные, словарь настоящий), поэтому текст
+бессмысленный; важно, что поток идёт по токену, а `temperature:0` совпадает с
+`fulcrum generate --greedy`. На странице монитора при этом появляется карточка
+«модель / ток/с» и форма генерации.
+
+Без `--model` сервер остаётся монитором: `/v1/models` и `/v1/completions`
+отвечают **503** и говорят, чего не хватает.
 
 ## 3. Как это же выглядит в Docker
 

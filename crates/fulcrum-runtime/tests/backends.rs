@@ -205,5 +205,32 @@ fn cpu_backend_is_default_and_gpu_flag_is_false() {
     let path = Synth::tiny().gguf().write("parity-default");
     let model = LlamaModel::load(&path).unwrap();
     assert_eq!(model.backend_name(), "cpu");
-    assert!(!CpuBackend.is_gpu());
+    assert!(!CpuBackend::default().is_gpu());
+}
+
+#[test]
+fn threads_do_not_change_numbers() {
+    // Многопоточность делит строки, а не сумму внутри строки, поэтому числа
+    // обязаны совпасть бит-в-бит. Сравниваем именно биты: `-0.0 == 0.0` и NaN
+    // скрыли бы расхождение.
+    let path = Synth::tiny().gguf().write("threads-parity");
+    let mut one = LlamaModel::load_with_backend(&path, Box::new(CpuBackend::with_threads(1))).unwrap();
+    let mut four = LlamaModel::load_with_backend(&path, Box::new(CpuBackend::with_threads(4))).unwrap();
+    assert_eq!(one.threads(), 1);
+    assert_eq!(four.threads(), 4);
+
+    let a = one.eval_tokens(&[3, 17, 42]);
+    let b = four.eval_tokens(&[3, 17, 42]);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    assert_eq!(bits(&a), bits(&b), "многопоточный GEMV изменил числа");
+}
+
+#[test]
+fn threads_more_than_rows_is_fine() {
+    // 4 строки и 32 потока: лишние воркеры не должны ни падать, ни менять числа
+    let path = Synth::tiny().gguf().write("threads-many");
+    let mut one = LlamaModel::load_with_backend(&path, Box::new(CpuBackend::with_threads(1))).unwrap();
+    let mut many = LlamaModel::load_with_backend(&path, Box::new(CpuBackend::with_threads(32))).unwrap();
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    assert_eq!(bits(&one.eval_tokens(&[1, 2, 3])), bits(&many.eval_tokens(&[1, 2, 3])));
 }

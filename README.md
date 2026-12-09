@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-145%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-162%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -36,6 +36,7 @@
 | [docs/PLAN.md](docs/PLAN.md) | этапы E0–E5, роли (R1–R6), оценки, матрица ответственности, риски ([схема](docs/plan.png)) |
 | [docs/HIP.md](docs/HIP.md) | GPU-путь: `dlopen`, контракт ядра, запуск на ROCm, чек-лист приёмки на железе |
 | [docs/DEMO.md](docs/DEMO.md) | как поднять демо одной командой (Docker или локально) и что смотреть |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | бэклог гипотез: «гипотеза → метрика → что опровергнет», статусы и очередь |
 | [docs/TESTING.md](docs/TESTING.md) | пирамида тестов, карта «какой тест что ловит», работа с численными эталонами |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | ветки, коммиты, стиль, обязательные тесты, PR и ревью, релизы |
 | [SECURITY.md](SECURITY.md) | модель угроз, как сообщить об уязвимости, сроки, hardening |
@@ -47,9 +48,10 @@
 ```
  fulcrum (cli)                          fulcrum-server (:8090)
    │  generate / logits / tensor           │ sysfs + /proc → HTML/JSON
-   ▼                                       │
+   ▼                                       │ /v1/completions → SSE
  ┌────────────────────────────┐            │
- │ fulcrum-runtime            │◄───────────┘ (отдельно, без модели)
+ │ fulcrum-runtime            │◄───────────┘ (Engine::open: тот же forward,
+ │  llama.rs  — реальные веса │                тот же сэмплер, те же числа)
  │  llama.rs  — реальные веса │
  │  backend.rs — Cpu/Hip      │
  └──────┬──────┬───────┬──────┘
@@ -165,9 +167,17 @@ $BIN tensor /models/tinyllama.gguf blk.0.attn_q.weight 0
 # (любая оптимизация обязана оставить это число прежним)
 $BIN ppl /models/tinyllama.gguf @tests/data/ppl-sample.txt
 
-# веб-монитор (см. ниже) — порт по умолчанию 8090
-$BIN serve                 # слушает 0.0.0.0:8090
+# веб-монитор и HTTP-API (см. ниже) — порт по умолчанию 8090
+$BIN serve                 # только монитор: метрики GPU/CPU, 0.0.0.0:8090
 $BIN serve 0.0.0.0:9000    # свой порт
+$BIN serve :8090 --model /models/tinyllama.gguf --threads 2 --ctx 128
+
+# генерация по HTTP (OpenAI-совместимый минимум)
+curl -s localhost:8090/v1/models
+curl -s -X POST localhost:8090/v1/completions \
+     -d '{"prompt":"Hello","max_tokens":32,"temperature":0}'
+curl -N -X POST localhost:8090/v1/completions \
+     -d '{"prompt":"Hello","max_tokens":32,"stream":true}'   # SSE
 
 # GPU: что видит HIP (без ROCm честно скажет «GPU: нет»)
 $BIN devices
@@ -212,8 +222,14 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 потому что llama.cpp квантует *активации* в Q8_K в квантованном matmul;
 у нас активации всегда f32 (точнее, но не побитово совпадает).
 
-Скорость CPU-эталона: ~0.3 ток/с на 2 ядрах для TinyLlama 1.1B (≈2.2 Гфлоп
-на токен) — это намеренно простой скалярный код, оптимизация будет позже.
+Скорость CPU-эталона: **0.52 ток/с на 2 ядрах** для TinyLlama 1.1B IQ2_XXS
+(≈2.2 Гфлоп на токен) против 0.28 на одном потоке. GEMV распараллелен по
+строкам (`--threads N`, по умолчанию — все ядра, `FULCRUM_THREADS`), порядок
+суммирования внутри строки от этого не меняется, поэтому логиты и PPL при 1 и N
+потоках совпадают **побитово** (тесты `threads_do_not_change_numbers`,
+`threads_more_than_rows_is_fine`). `fulcrum bench --size 2048`: 9.118 мс /
+0.9 Гфлоп/с → 4.742 мс / 1.8 Гфлоп/с. Дальше — SIMD и фьюзинг, бэклог гипотез
+с метриками: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Веб-монитор
 
@@ -228,7 +244,58 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 | RAM | `/proc/meminfo` (MemTotal − MemAvailable) |
 | Uptime | `/proc/uptime` |
 
-JSON API — `GET /api/stats`, health — `GET /health`.
+JSON API — `GET /api/stats`, health — `GET /health`. Если сервер запущен с
+моделью, в `/api/stats` появляется блок `model` (id, бэкенд, потоки, ctx,
+ток/с последнего запроса), а на странице — форма генерации.
+
+## HTTP-API генерации
+
+`fulcrum serve [bind] --model model.gguf [--backend cpu|hip|auto] [--threads N]
+[--ctx N] [--hsaco FILE] [--vram-mb N]` — тот же сервер плюс модель в памяти.
+Без `--model` он остаётся монитором, а `/v1/*` отвечают **503** с подсказкой,
+чем это лечится (никаких паник и полуживых потоков).
+
+| Метод и путь | Что отдаёт |
+|---|---|
+| `GET /v1/models` | `{"object":"list","data":[{"id":"tinyllama",…}]}` |
+| `POST /v1/completions` | JSON с `choices[0].text` и `usage`; `"stream":true` → SSE |
+| `GET /api/generate?prompt=…&n=…&temp=…&stream=1` | то же, но параметрами в строке; без `stream` — `text/plain` |
+| `GET /api/stats` | метрики GPU/CPU + блок `model` |
+| `GET /health` | `{"ok":true}` |
+
+Параметры `POST /v1/completions`: `prompt`, `max_tokens` (1…4096, по умолчанию
+64), `temperature` (`0` = argmax, детерминированно), `seed`, `stream`.
+
+```bash
+# поток: по одному кадру на токен и финальный [DONE]
+curl -N -X POST localhost:8090/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Hello","max_tokens":8,"temperature":0,"stream":true}'
+# data: {"object":"text_completion","choices":[{"text":" Hello","index":0,"finish_reason":null}]}
+# ...
+# data: {"object":"text_completion","choices":[{"text":"","index":0,"finish_reason":"length"}],"usage":{…}}
+# data: [DONE]
+```
+
+Свойства, которые проверены тестами (`crates/fulcrum-server/tests/api.rs`):
+
+* `temperature:0` даёт **тот же текст**, что `fulcrum generate --greedy`: HTTP
+  не добавляет ни одного лишнего преобразования;
+* поток и обычный ответ склеиваются в один и тот же текст (не теряют и не
+  дублируют куски);
+* **отмена**: клиент закрыл соединение → генерация останавливается на
+  следующем токене (`finish_reason:"cancelled"`), а не догорает в пустоту.
+  Проверено и вручную: оборванный поток из 20 токенов освобождает модель сразу,
+  следующий запрос ждёт секунды, а не десятки секунд;
+* промпт длиннее `ctx` → честный **400** с числами, а не молчаливая обрезка;
+* пустой запрос/мусор в строке запроса по-прежнему отдаёт страницу — сервер
+  не рвёт соединение молча.
+
+Чего пока **нет** (и это записано гипотезами в [ROADMAP.md](docs/ROADMAP.md)):
+keep-alive и `chunked`, переиспользование KV-кэша по общему префиксу, очередь
+запросов вместо мьютекса, батчинг, аутентификация. Ограничения прототипа:
+одна модель на процесс, один запрос за раз (мьютекс вокруг модели), тело
+запроса до 1 МиБ.
 
 Если GPU-карточка показывает «нет данных»:
 
@@ -283,8 +350,8 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**146 проверок** (145 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
-≈ 5 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
+**163 проверки** (162 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
+≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`
 и запускаются `./scripts/gpu-acceptance.sh`.
@@ -343,7 +410,7 @@ llama.cpp на реальной модели — [docs/TESTING.md §6](docs/TEST
     ├── fulcrum-kernels/       # GEMM/attention/softmax/rms/MoE + деквант (+ tests/golden_dequant.rs)
     ├── fulcrum-runtime/       # forward Llama + KV-cache + шов бэкендов (+ tests/forward.rs, backends.rs)
     ├── fulcrum-hip/           # HIP через dlopen: память, модули, запуск ядер (без ROCm в сборке)
-    ├── fulcrum-server/        # веб-монитор (std TCP HTTP) (+ tests/http_edges.rs)
+    ├── fulcrum-server/        # монитор + HTTP-API (engine.rs; tests/http_edges.rs, api.rs)
     ├── fulcrum-cli/           # бинарь `fulcrum` (+ tests/cli.rs, tests/golden_forward.rs)
     └── fulcrum-testkit/       # тестовый каркас: GgufBuilder, Synth, временные файлы (dev-only)
 ```
@@ -355,8 +422,9 @@ llama.cpp на реальной модели — [docs/TESTING.md §6](docs/TEST
 | Этап | Что | Статус |
 |---|---|---|
 | E0–E3-г | каркас, GGUF, CPU-ядра, Docker, форвард реальной модели | сделано |
-| E4 | GPU/HIP на gfx906 (`trait Backend`, `dlopen(libamdhip64.so)`, ядра) | следующий |
-| E5 | остальные кванты, потоки/SIMD, стриминг-API, MoE, релиз v1.0 | запланирован |
+| E4 | GPU/HIP на gfx906 (`trait Backend`, `dlopen(libamdhip64.so)`, ядра) | сделано на заглушке, приёмка на карте — по [docs/HIP.md](docs/HIP.md) |
+| E5 | потоки в GEMV, стриминг-API + отмена (`/v1/completions`) | **в работе**: прототип есть |
+| E5 | остальные кванты, SIMD, фьюзинг, спекуляция, MoE, релиз v1.0 | бэклог гипотез — [docs/ROADMAP.md](docs/ROADMAP.md) |
 
 ## Troubleshooting
 
