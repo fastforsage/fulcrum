@@ -204,12 +204,21 @@ pub fn dequant_f16(src: &[u8], y: &mut [f32]) {
     }
 }
 
+/// bf16-ряд → f32: bf16 — это старшие 16 бит f32.
+pub fn dequant_bf16(src: &[u8], y: &mut [f32]) {
+    for (i, v) in y.iter_mut().enumerate() {
+        let bits = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]) as u32;
+        *v = f32::from_bits(bits << 16);
+    }
+}
+
 /// Деквант одной строки произвольным типом (обёртка для CLI и тестов).
 pub fn dequant_row_by_id(dtype_id: u32, row: &[u8], y: &mut [f32]) -> Result<(), String> {
     let dt = fulcrum_gguf::DType::from_u32(dtype_id).ok_or("неизвестный dtype")?;
     match dt {
         fulcrum_gguf::DType::F32 => copy_f32(row, y),
-        fulcrum_gguf::DType::F16 | fulcrum_gguf::DType::BF16 => dequant_f16(row, y),
+        fulcrum_gguf::DType::F16 => dequant_f16(row, y),
+        fulcrum_gguf::DType::BF16 => dequant_bf16(row, y),
         fulcrum_gguf::DType::Q2_K => {
             for (b, c) in row.chunks_exact(84).enumerate() {
                 dequant_q2_k(c, &mut y[b * QK_K..(b + 1) * QK_K]);
@@ -283,6 +292,18 @@ mod tests {
         let mut y = vec![0f32; QK_K];
         dequant_q4_k(&b, &mut y);
         assert!(y.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn bf16_is_upper_half_of_f32() {
+        // 1.0 → 0x3F80, -2.0 → 0xC000, 0.5 → 0x3F00, 0.0 → 0x0000
+        let raw: Vec<u8> = [0x3F80u16, 0xC000, 0x3F00, 0x0000]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut y = vec![0f32; 4];
+        dequant_bf16(&raw, &mut y);
+        assert_eq!(y, vec![1.0, -2.0, 0.5, 0.0]);
     }
 
     #[test]

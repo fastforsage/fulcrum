@@ -10,7 +10,8 @@
 
 use fulcrum_gguf::{DType, GgufFile, Value};
 use fulcrum_kernels::quant::{
-    copy_f32, dequant_f16, dequant_iq2_xxs, dequant_q2_k, dequant_q4_k, dequant_q5_k, QK_K,
+    copy_f32, dequant_bf16, dequant_f16, dequant_iq2_xxs, dequant_q2_k, dequant_q4_k,
+    dequant_q5_k, QK_K,
 };
 
 #[derive(Debug, Clone)]
@@ -141,7 +142,8 @@ fn load_f32(g: &GgufFile, data: &[u8], name: &str) -> Result<Vec<f32>, String> {
     let mut out = vec![0f32; total];
     match t.dtype_enum() {
         Some(DType::F32) => copy_f32(&data[start..start + nbytes], &mut out),
-        Some(DType::F16) | Some(DType::BF16) => dequant_f16(&data[start..start + nbytes], &mut out),
+        Some(DType::F16) => dequant_f16(&data[start..start + nbytes], &mut out),
+        Some(DType::BF16) => dequant_bf16(&data[start..start + nbytes], &mut out),
         other => return Err(format!("{name}: ожидался f32/f16, а тут {other:?}")),
     }
     Ok(out)
@@ -150,7 +152,8 @@ fn load_f32(g: &GgufFile, data: &[u8], name: &str) -> Result<Vec<f32>, String> {
 fn dequant_row(dtype: DType, row: &[u8], y: &mut [f32]) -> Result<(), String> {
     match dtype {
         DType::F32 => copy_f32(row, y),
-        DType::F16 | DType::BF16 => dequant_f16(row, y),
+        DType::F16 => dequant_f16(row, y),
+        DType::BF16 => dequant_bf16(row, y),
         DType::Q2_K => {
             for (b, chunk) in row.chunks_exact(84).enumerate() {
                 dequant_q2_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
