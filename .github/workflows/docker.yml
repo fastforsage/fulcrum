@@ -42,12 +42,48 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: build + push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
+          # на PR образ не пушим, а загружаем в демон: нужно для smoke-проверки
           push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          provenance: true
+          provenance: ${{ github.event_name != 'pull_request' }}
+
+      # Собирается — не значит запускается. Проверяем, что контейнер стартует,
+      # отвечает /health и /api/stats, отдаёт страницу и корректно ругается на
+      # отсутствующий GGUF. Именно это видит пользователь в `docker run`.
+      - name: "smoke: контейнер стартует и отвечает"
+        if: github.event_name == 'pull_request'
+        run: |
+          image="$(echo '${{ steps.meta.outputs.tags }}' | head -n1)"
+          echo "образ: $image"
+          docker run -d --name fulcrum-smoke -p 8090:8090 "$image" serve 0.0.0.0:8090
+          trap 'docker logs fulcrum-smoke || true; docker rm -f fulcrum-smoke || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8090/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+
+          echo "--- /health"; curl -fsS http://127.0.0.1:8090/health; echo
+          echo "--- /api/stats"; curl -fsS http://127.0.0.1:8090/api/stats | head -c 200; echo
+          echo "--- /"; curl -fsS http://127.0.0.1:8090/ | head -c 80; echo
+
+          test "$(curl -fsS http://127.0.0.1:8090/health)" = '{"ok":true}'
+          curl -fsS http://127.0.0.1:8090/api/stats | grep -q '"cpu"'
+          curl -fsS http://127.0.0.1:8090/ | grep -q '<!doctype html>'
+          docker exec fulcrum-smoke fulcrum --help | grep -q 'usage: fulcrum inspect'
+
+          # ожидаемая ошибка: код 1, а не паника
+          if docker run --rm "$image" inspect /nonexistent.gguf; then
+            echo "inspect на отсутствующем файле должен возвращать 1" >&2
+            exit 1
+          fi
+
+          echo "smoke ok: образ живой"

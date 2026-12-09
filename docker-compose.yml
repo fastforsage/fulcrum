@@ -8,11 +8,14 @@
 services:
   fulcrum:
     image: fastforsage/fulcrum:latest
+    # имя фиксированное: по нему demo.sh делает exec/inspect и остановку
+    container_name: ${FULCRUM_NAME:-fulcrum-demo}
     build:
       context: .
     command: ["serve", "0.0.0.0:8090"]
     ports:
-      - "8090:8090"
+      # порт снаружи настраивается: FULCRUM_PORT=9000 docker compose up -d
+      - "${FULCRUM_PORT:-8090}:8090"
     volumes:
       # метрики GPU/VRAM (amdgpu)
       - /sys/class/drm:/sys/class/drm:ro

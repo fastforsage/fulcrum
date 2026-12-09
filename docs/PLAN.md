@@ -66,7 +66,7 @@ compose с `read_only`, CI: тесты + buildx-пуш по тегам.
 f32-модель ↔ llama.cpp), оракулы: подмена `output.weight` на единичную
 матрицу, бисекция по `block_count`, зануление отдельных тензоров. Поймал
 ложный след: дампер без `llama_batch_ext_set_pos` (RoPE не крутился).
-Тестовый фундамент: `fulcrum-testkit`, 107 тестов (юнит, интеграционные,
+Тестовый фундамент: `fulcrum-testkit`, 108 тестов (юнит, интеграционные,
 регрессионные с эталонами ggml и «золотыми» выводами CLI), стратегия в
 [TESTING.md](TESTING.md).
 
@@ -161,7 +161,7 @@ llama.cpp ≤ 1e-4.
 | Процессные документы: TESTING, CONTRIBUTING, SECURITY, CoC, CHANGELOG | R6 | 2 / 3 |
 | CI: `--locked --all-targets`, кэш cargo, smoke-проверка бинаря | R4 | 1 / 2 |
 
-**Приёмка (выполнена):** 38 → **108 проверок** (107 тестов + doctest), `cargo test --workspace` ≈ 4 с;
+**Приёмка (выполнена):** 38 → **109 проверок** (108 тестов + doctest), `cargo test --workspace` ≈ 4 с;
 сборка без предупреждений; стратегия и допуски описаны в
 [TESTING.md](TESTING.md). Тестовый каркас — dev-only, `[dependencies]` движка
 по-прежнему пусты.
