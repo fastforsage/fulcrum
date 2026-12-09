@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-204%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-210%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -159,7 +159,7 @@ BIN=target/release/fulcrum
 # что за модель и что с ней будет на этой карте (шапка GGUF, веса не читаются):
 # постоянная часть VRAM (плотные веса + KV + scratch), сколько экспертов влезет
 # в HBM2, сколько уйдёт в RAM, вердикт и оценка ток/с по полосе памяти
-$BIN inspect /models/ornith-35b-Q4_K.gguf --ctx 8192
+$BIN inspect /models/ornith-35b-Q4_K.gguf --ctx 8192   # свободная VRAM из HIP, RAM из MemAvailable
 $BIN inspect /models/ornith-35b-Q4_K.gguf --vram-mb 15360 --ram-mb 32000 --kv q8_0 --json
 $BIN inspect /models/ornith-35b-Q4_K.gguf --tensors --metadata   # полный дамп шапки
 
@@ -408,7 +408,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**205 проверок** (204 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
+**211 проверок** (210 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`

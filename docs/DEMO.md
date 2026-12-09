@@ -55,7 +55,7 @@ $ curl -s http://127.0.0.1:8090/api/stats
 ## 2. Движок на демо-модели
 
 ```console
-$ ./target/release/fulcrum inspect models/demo-tiny.gguf --vram-mb 16384
+$ ./target/release/fulcrum inspect models/demo-tiny.gguf --vram-mb 16384 --ram-mb 32768
 file:         models/demo-tiny.gguf
 gguf:         v3, 20 тензоров, 16 ключей метаданных
 
