@@ -9,6 +9,28 @@ Rust + ассемблер, план и этапы — [PLAN-fulcrum.md](https://
 > рантайм с KV-cache, веб-монитор. **Генерации текста пока нет** —
 > следующие этапы: E3-г (прогон реальной модели) и E4 (GPU/HIP).
 
+## Быстрый старт
+
+Всё одной командой из корня репозитория:
+
+```bash
+./install.sh            # поставит Rust (если нет) → соберёт → прогонит тесты
+./install.sh --run      # то же + сразу поднимет веб-монитор на :8090
+```
+
+Скрипт идемпотентен: тулчейн ставится только если его нет, версия
+проверяется на MSRV 1.73, сборка идёт с `--locked`.
+
+| Опция | Что делает |
+|---|---|
+| `--debug` | debug-сборка (`target/debug/fulcrum`), компилируется быстрее |
+| `--no-test` | пропустить `cargo test` |
+| `--no-rustup` | не ставить Rust автоматически (только проверить) |
+| `--check` | проверить окружение и выйти, ничего не собирая |
+| `--run` | после сборки запустить монитор |
+| `--bind ADDR` | адрес монитора, по умолчанию `0.0.0.0:8090` |
+| `--install-bin` | скопировать бинарь в `~/.local/bin/fulcrum` |
+
 ## Требования
 
 | Что | Нужно |
@@ -25,7 +47,8 @@ rustc --version   # rustc 1.73.0+
 cargo --version
 ```
 
-Нет — установить:
+Нет — `./install.sh` поставит Rust сам (через rustup, профиль `minimal`).
+Вручную:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
@@ -34,10 +57,10 @@ source "$HOME/.cargo/env"
 
 ## Сборка
 
-Из корня репозитория:
+Проще всего — `./install.sh` (см. выше). Вручную, из корня репозитория:
 
 ```bash
-cargo build --release
+cargo build --release --locked
 ```
 
 Бинарник: `target/release/fulcrum`.
@@ -85,7 +108,7 @@ cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатат
 ## Тесты
 
 ```bash
-cargo test
+cargo test --workspace      # или ./install.sh (тесты по умолчанию входят в установку)
 ```
 
 Те же тесты гоняются в CI на каждый PR и пуш в `main` (`.github/workflows/build.yml`).
@@ -94,7 +117,9 @@ cargo test
 
 ```text
 .
+├── install.sh                 # первичная установка: тулчейн → сборка → тесты
 ├── Cargo.toml                 # workspace
+├── Cargo.lock                 # зафиксированные версии (deps нет, но lock в git)
 ├── .github/workflows/         # CI: cargo test + build
 └── crates/
     ├── fulcrum-gguf/          # читатель GGUF v3
@@ -114,3 +139,4 @@ cargo test
 | `permission denied` на `serve` | порт <1024 → `fulcrum serve 0.0.0.0:8090` |
 | Страница монитора пуста | сервер не запущен или firewall; curl-проверка: `curl http://127.0.0.1:8090/health` |
 | Нет GPU-метрик | см. sysfs-проверку выше; на виртуалках/без драйвера amdgpu — ожидаемо `"gpu":null` |
+| `self-contained linker ... wasn't found` | нестандартный тулчейн без `rust-lld` → сборка с системным линкером: `RUSTFLAGS="-C link-self-contained=no" cargo build --release` |
