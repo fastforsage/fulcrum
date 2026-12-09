@@ -1,0 +1,15 @@
+[package]
+name = "fulcrum-hip"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fulcrum E4: HIP через dlopen — устройства, память, модули, запуск ядер. Без ROCm на этапе сборки."
+
+[dependencies]
+
+# крейт не линкуется с ROCm: символы libamdhip64.so резолвятся в рантайме
+
+[dev-dependencies]
+fulcrum-testkit = { path = "../fulcrum-testkit" }

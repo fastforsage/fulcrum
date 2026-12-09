@@ -1,0 +1,199 @@
+//! Абстракция вычислительного бэкенда (E4).
+//!
+//! Всё «тяжёлое» в форварде — это `y = W·x`, где `W` лежит в файле модели в
+//! квантованном виде. Таких операций на токен ~9·L + 1 (TinyLlama: 199), и
+//! именно они определяют скорость. Поэтому шов между CPU и GPU проходит
+//! **здесь**: модель знает только `trait Backend`, а конкретная реализация
+//! решает, чем считать — скалярным Rust-кодом или HIP-ядром на gfx906.
+//!
+//! Правило этапа E4: CPU-путь остаётся **эталоном** и не меняет чисел. Пока
+//! GPU-ядро не совпало с CPU в допуске, оно не включается.
+
+use fulcrum_gguf::DType;
+
+use fulcrum_kernels::quant::QK_K;
+
+/// Один вызов GEMV: `y[r] = dot(rows[r], x)` для `r = 0..n_out`.
+///
+/// `rows` — непрерывный кусок файла модели: `n_out` строк по `row_bytes`.
+/// Срез даёт бэкенду и данные, и адрес (по нему GPU-реализация кэширует
+/// загруженные в VRAM веса: веса модели в памяти не двигаются).
+pub struct Gemv<'a> {
+    /// Имя тензора — только для сообщений об ошибках.
+    pub name: &'a str,
+    pub dtype: DType,
+    pub rows: &'a [u8],
+    pub row_bytes: usize,
+    pub n_out: usize,
+    pub x: &'a [f32],
+}
+
+impl Gemv<'_> {
+    pub fn in_dim(&self) -> usize {
+        self.x.len()
+    }
+
+    /// Проверка раскладки: бэкенд не должен доверять вызывающему.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.rows.len() != self.row_bytes * self.n_out {
+            return Err(format!(
+                "{}: строки весят {} Б, а ожидалось {}×{}",
+                self.name,
+                self.rows.len(),
+                self.n_out,
+                self.row_bytes
+            ));
+        }
+        if self.row_bytes == 0 || self.n_out == 0 || self.x.is_empty() {
+            return Err(format!("{}: пустая матрица или вектор", self.name));
+        }
+        Ok(())
+    }
+}
+
+/// Вычислительный бэкенд.
+///
+/// Требования: `Send + Sync` (модель могут гонять из разных потоков),
+/// без паник на ошибках драйвера — только `Err` с текстом на русском.
+pub trait Backend: Send + Sync {
+    /// Короткое имя для логов: `cpu`, `hip`.
+    fn name(&self) -> &'static str;
+
+    /// Умеет ли бэкенд этот формат весов. Проверяется **при загрузке модели**,
+    /// чтобы не узнать о неподдержке на 30-й секунде генерации.
+    fn supports(&self, dtype: DType) -> bool;
+
+    /// `y = W·x`. `y` имеет длину `n_out`.
+    fn gemv(&self, g: &Gemv<'_>, y: &mut [f32]) -> Result<(), String>;
+
+    /// true — данные считаются на GPU (для логов и выбора стратегии).
+    fn is_gpu(&self) -> bool {
+        false
+    }
+}
+
+/// CPU-эталон: скалярный деквант строки + dot, ровно тот же порядок операций,
+/// что был до появления `trait Backend` (это важно: числа не должны меняться).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CpuBackend;
+
+impl Backend for CpuBackend {
+    fn name(&self) -> &'static str {
+        "cpu"
+    }
+
+    fn supports(&self, dtype: DType) -> bool {
+        // всё, что умеет dequant_row (см. kernels::quant)
+        !matches!(dtype, DType::Q3_K | DType::Q6_K | DType::Q8_K | DType::IQ2_XS | DType::IQ3_XXS)
+    }
+
+    fn gemv(&self, g: &Gemv<'_>, y: &mut [f32]) -> Result<(), String> {
+        g.validate()?;
+        if y.len() < g.n_out {
+            return Err(format!("{}: y короче, чем n_out", g.name));
+        }
+        if !self.supports(g.dtype) {
+            return Err(format!("{}: формат {} не поддержан", g.name, g.dtype.name()));
+        }
+
+        let d = g.in_dim();
+        let mut buf = vec![0f32; d.max(QK_K)];
+        for r in 0..g.n_out {
+            let start = r * g.row_bytes;
+            let row = &g.rows[start..start + g.row_bytes];
+            let vals = &mut buf[..d];
+            dequant_row(g.dtype, row, vals)
+                .map_err(|e| format!("{}: строка {r}: {e}", g.name))?;
+            let mut acc = 0f32;
+            for i in 0..d {
+                acc += vals[i] * g.x[i];
+            }
+            y[r] = acc;
+        }
+        Ok(())
+    }
+}
+
+/// Деквант одной строки (или её куска по 256 значений) в f32.
+///
+/// Используется и CPU-бэкендом, и загрузкой эмбеддингов/норм.
+pub(crate) fn dequant_row(dtype: DType, row: &[u8], y: &mut [f32]) -> Result<(), String> {
+    use fulcrum_kernels::quant::*;
+    match dtype {
+        DType::F32 => copy_f32(row, y),
+        DType::F16 => dequant_f16(row, y),
+        DType::BF16 => dequant_bf16(row, y),
+        DType::Q2_K => {
+            for (b, chunk) in row.chunks_exact(84).enumerate() {
+                dequant_q2_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        DType::Q4_K => {
+            for (b, chunk) in row.chunks_exact(144).enumerate() {
+                dequant_q4_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        DType::Q5_K => {
+            for (b, chunk) in row.chunks_exact(176).enumerate() {
+                dequant_q5_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        DType::IQ2_XXS => {
+            for (b, chunk) in row.chunks_exact(66).enumerate() {
+                dequant_iq2_xxs(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
+            }
+        }
+        other => return Err(format!("декласт {} ещё не поддержан", other.name())),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gemv<'a>(rows: &'a [u8], dtype: DType, n_out: usize, row_bytes: usize, x: &'a [f32]) -> Gemv<'a> {
+        Gemv { name: "w", dtype, rows, row_bytes, n_out, x }
+    }
+
+    #[test]
+    fn cpu_backend_gemv_f32_matches_manual() {
+        let w: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x = [1.0f32, 1.0, 2.0];
+        let mut y = [0f32; 2];
+        CpuBackend
+            .gemv(&gemv(&bytes, DType::F32, 2, 12, &x), &mut y)
+            .unwrap();
+        // [1,2,3]·[1,1,2] = 9; [4,5,6]·[1,1,2] = 21
+        assert_eq!(y, [9.0, 21.0]);
+    }
+
+    #[test]
+    fn cpu_backend_rejects_bad_layout() {
+        let bytes = vec![0u8; 10];
+        let x = [1.0f32, 2.0];
+        let mut y = [0f32; 2];
+        let err = CpuBackend
+            .gemv(&gemv(&bytes, DType::F32, 2, 12, &x), &mut y)
+            .unwrap_err();
+        assert!(err.contains("строки весят"), "{err}");
+
+        let err = CpuBackend
+            .gemv(&gemv(&bytes, DType::Q8_K, 1, 10, &x), &mut y)
+            .unwrap_err();
+        assert!(err.contains("не поддержан"), "{err}");
+    }
+
+    #[test]
+    fn supports_matches_dequant_capabilities() {
+        for dt in [DType::F32, DType::F16, DType::BF16, DType::Q2_K, DType::Q4_K, DType::Q5_K, DType::IQ2_XXS] {
+            assert!(CpuBackend.supports(dt), "{}", dt.name());
+        }
+        for dt in [DType::Q3_K, DType::Q6_K, DType::Q8_K, DType::IQ2_XS, DType::IQ3_XXS] {
+            assert!(!CpuBackend.supports(dt), "{}", dt.name());
+        }
+        assert_eq!(CpuBackend.name(), "cpu");
+        assert!(!CpuBackend.is_gpu());
+    }
+}

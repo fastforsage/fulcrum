@@ -9,10 +9,9 @@
 //! → rms_norm → lm_head.
 
 use fulcrum_gguf::{DType, GgufFile, Value};
-use fulcrum_kernels::quant::{
-    copy_f32, dequant_bf16, dequant_f16, dequant_iq2_xxs, dequant_q2_k, dequant_q4_k,
-    dequant_q5_k, QK_K,
-};
+use fulcrum_kernels::quant::{copy_f32, dequant_bf16, dequant_f16};
+
+use crate::backend::{dequant_row, Backend, CpuBackend, Gemv};
 
 #[derive(Debug, Clone)]
 pub struct LlamaConfig {
@@ -103,6 +102,13 @@ pub struct Weight {
     pub abs_offset: usize,
 }
 
+impl Weight {
+    /// Сколько байт занимают все строки матрицы в файле.
+    pub fn nbytes(&self) -> usize {
+        self.row_bytes * self.out_dim
+    }
+}
+
 fn find_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a fulcrum_gguf::TensorInfo, String> {
     g.tensors
         .iter()
@@ -149,36 +155,6 @@ fn load_f32(g: &GgufFile, data: &[u8], name: &str) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
-fn dequant_row(dtype: DType, row: &[u8], y: &mut [f32]) -> Result<(), String> {
-    match dtype {
-        DType::F32 => copy_f32(row, y),
-        DType::F16 => dequant_f16(row, y),
-        DType::BF16 => dequant_bf16(row, y),
-        DType::Q2_K => {
-            for (b, chunk) in row.chunks_exact(84).enumerate() {
-                dequant_q2_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        DType::Q4_K => {
-            for (b, chunk) in row.chunks_exact(144).enumerate() {
-                dequant_q4_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        DType::Q5_K => {
-            for (b, chunk) in row.chunks_exact(176).enumerate() {
-                dequant_q5_k(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        DType::IQ2_XXS => {
-            for (b, chunk) in row.chunks_exact(66).enumerate() {
-                dequant_iq2_xxs(chunk, &mut y[b * QK_K..(b + 1) * QK_K]);
-            }
-        }
-        other => return Err(format!("декласт {} ещё не поддержан", other.name())),
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone)]
 pub struct LlamaLayer {
     pub attn_norm: Vec<f32>,
@@ -205,16 +181,39 @@ pub struct LlamaModel {
     k: Vec<f32>,
     v: Vec<f32>,
     pub pos: usize,
+    /// Чем считаем GEMV: CPU-эталон или HIP (E4).
+    backend: Box<dyn Backend>,
 }
 
 impl LlamaModel {
+    /// Загрузить модель на CPU-эталоне (поведение E3-г без изменений).
     pub fn load(path: &std::path::Path) -> Result<LlamaModel, String> {
+        Self::load_with_backend(path, Box::new(CpuBackend))
+    }
+
+    /// Загрузить модель на выбранном бэкенде.
+    ///
+    /// Совместимость проверяется сразу: если бэкенд не умеет формат хотя бы
+    /// одного веса, возвращается ошибка с именем тензора — а не NaN на 30-й
+    /// секунде генерации.
+    pub fn load_with_backend(
+        path: &std::path::Path,
+        backend: Box<dyn Backend>,
+    ) -> Result<LlamaModel, String> {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let g = GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::from_gguf(&g, data)
+        Self::from_gguf_with_backend(&g, data, backend)
     }
 
     pub fn from_gguf(g: &GgufFile, data: Vec<u8>) -> Result<LlamaModel, String> {
+        Self::from_gguf_with_backend(g, data, Box::new(CpuBackend))
+    }
+
+    pub fn from_gguf_with_backend(
+        g: &GgufFile,
+        data: Vec<u8>,
+        backend: Box<dyn Backend>,
+    ) -> Result<LlamaModel, String> {
         let cfg = LlamaConfig::from_gguf(g)?;
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
@@ -240,8 +239,25 @@ impl LlamaModel {
         let output_tied = output.name == tok_embd.name;
         let output_norm = load_f32(g, &data, "output_norm.weight")?;
 
+        // Совместимость «бэкенд × форматы» — проверяем до первого токена.
+        let all = layers
+            .iter()
+            .flat_map(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down])
+            .chain([&tok_embd, &output]);
+        for w in all {
+            if !backend.supports(w.dtype) {
+                return Err(format!(
+                    "бэкенд «{}» не умеет формат {} (тензор {}); запустите с --backend cpu",
+                    backend.name(),
+                    w.dtype.name(),
+                    w.name
+                ));
+            }
+        }
+
         let kv_len = cfg.n_layers * cfg.ctx * cfg.n_kv_heads * cfg.d_head();
         Ok(LlamaModel {
+            backend,
             layers,
             tok_embd,
             output,
@@ -265,23 +281,29 @@ impl LlamaModel {
         self.v.iter_mut().for_each(|x| *x = 0.0);
     }
 
-    /// y = W · x, W — `out_dim` строк по `in_dim`; блоки деквантуются на месте.
+    /// Имя бэкенда: `cpu` или `hip`.
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    /// y = W · x. Работу делает бэкенд; сюда ошибки попадать не должны
+    /// (форматы проверены при загрузке), но если попали — честный NaN.
     fn gemv(&self, w: &Weight, x: &[f32], y: &mut [f32]) {
-        let mut buf = vec![0f32; w.in_dim.max(QK_K)];
-        for (r, out) in y.iter_mut().enumerate().take(w.out_dim) {
-            let start = w.abs_offset + r * w.row_bytes;
-            let row = &self.data[start..start + w.row_bytes];
-            let vals = &mut buf[..w.in_dim];
-            // dtype проверяется при загрузке, сюда ошибка попасть не должна
-            if dequant_row(w.dtype, row, vals).is_err() {
-                *out = f32::NAN;
-                continue;
+        let start = w.abs_offset;
+        let rows = &self.data[start..start + w.nbytes()];
+        let g = Gemv {
+            name: &w.name,
+            dtype: w.dtype,
+            rows,
+            row_bytes: w.row_bytes,
+            n_out: w.out_dim,
+            x,
+        };
+        if let Err(e) = self.backend.gemv(&g, y) {
+            eprintln!("gemv: {e}");
+            for v in y.iter_mut().take(w.out_dim) {
+                *v = f32::NAN;
             }
-            let mut acc = 0f32;
-            for i in 0..w.in_dim {
-                acc += vals[i] * x[i];
-            }
-            *out = acc;
         }
     }
 

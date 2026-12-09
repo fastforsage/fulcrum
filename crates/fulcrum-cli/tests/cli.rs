@@ -176,3 +176,113 @@ fn broken_pipe_is_not_a_panic() {
     assert!(!err.contains("panicked"), "паника на закрытом пайпе: {err}");
     assert!(out.status.success(), "код возврата {:?}", out.status.code());
 }
+
+// --- E4: выбор устройства -------------------------------------------------
+
+#[test]
+fn devices_reports_cpu_fallback_or_gpu() {
+    let o = run(&["devices"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("== HIP =="), "{out}");
+    // либо список устройств, либо честное объяснение, почему GPU нет
+    assert!(
+        out.contains("устройств") || out.contains("GPU: нет"),
+        "непонятный вывод devices:\n{out}"
+    );
+    if out.contains("GPU: нет") {
+        assert!(out.contains("CPU"), "нет упоминания CPU-пути:\n{out}");
+        assert!(out.contains("FULCRUM_HIP_LIB"), "{out}");
+    }
+}
+
+#[test]
+fn generate_backend_cpu_is_explicit_and_quiet() {
+    let path = model("cli-backend-cpu");
+    let o = run(&[
+        "generate",
+        path.to_str().unwrap(),
+        "hi",
+        "--n",
+        "4",
+        "--backend",
+        "cpu",
+    ]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    assert!(stderr(&o).contains("бэкенд cpu"), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("GPU:"), "лишний шум про GPU: {}", stderr(&o));
+}
+
+#[test]
+fn generate_backend_auto_falls_back_to_cpu_with_explanation() {
+    let path = model("cli-backend-auto");
+    let o = run(&[
+        "generate",
+        path.to_str().unwrap(),
+        "hi",
+        "--n",
+        "4",
+        "--backend",
+        "auto",
+    ]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let err = stderr(&o);
+    // на машине с GPU будет "GPU: <карта>", без GPU — откат с причиной
+    assert!(
+        err.contains("бэкенд cpu") || err.contains("бэкенд hip"),
+        "{err}"
+    );
+    if err.contains("бэкенд cpu") {
+        assert!(err.contains("GPU недоступен"), "{err}");
+    }
+}
+
+#[test]
+fn generate_backend_hip_without_gpu_fails_loudly() {
+    let path = model("cli-backend-hip");
+    let o = run(&[
+        "generate",
+        path.to_str().unwrap(),
+        "hi",
+        "--n",
+        "2",
+        "--backend",
+        "hip",
+    ]);
+    // Явный запрос GPU не должен молча превращаться в CPU.
+    if o.status.success() {
+        assert!(stderr(&o).contains("бэкенд hip"), "{}", stderr(&o));
+        return;
+    }
+    assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("ошибка GPU"), "{err}");
+    assert!(
+        err.contains("libamdhip64") || err.contains("hsaco") || err.contains("FULCRUM_HIP_MODULE"),
+        "{err}"
+    );
+}
+
+#[test]
+fn unknown_backend_flag_value_defaults_to_cpu() {
+    let path = model("cli-backend-typo");
+    let o = run(&[
+        "generate",
+        path.to_str().unwrap(),
+        "hi",
+        "--n",
+        "3",
+        "--backend",
+        "cuda",
+    ]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    assert!(stderr(&o).contains("бэкенд cpu"), "{}", stderr(&o));
+}
+
+#[test]
+fn help_mentions_devices_and_backend_flag() {
+    let out = stdout(&run(&["--help"]));
+    assert!(out.contains("devices"), "{out}");
+    assert!(out.contains("--backend cpu|hip|auto"), "{out}");
+    assert!(out.contains("--hsaco"), "{out}");
+}

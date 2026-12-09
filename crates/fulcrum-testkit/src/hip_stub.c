@@ -1,0 +1,162 @@
+/*
+ * Поддельная libamdhip64.so для тестов без GPU.
+ *
+ * Собирается gcc на лету (см. tests/stub.rs) и подсовывается через
+ * FULCRUM_HIP_LIB. Зачем: проверить всю нашу обвязку — dlopen, dlsym, probe,
+ * hipMalloc/hipMemcpy, загрузку модуля и запуск ядра — на машине без AMD.
+ *
+ * Что делает «драйвер»: память устройства = malloc, memcpy = memcpy,
+ * а hipModuleLaunchKernel для ядра `gemv_f32` честно считает y = W·x на хосте.
+ * Так паритетный тест HIP-пути против CPU становится настоящим.
+ */
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int hipError_t;
+typedef void *hipModule_t;
+typedef void *hipFunction_t;
+typedef void *hipStream_t;
+
+#define HIP_SUCCESS 0
+#define HIP_ERROR_NOT_FOUND 500
+#define FULCRUM_STUB_MARKER 0xF0C1
+
+static hipError_t last_error = HIP_SUCCESS;
+
+/* поэкспортируем счётчик запусков ядер — тест проверит, что ядро звали */
+int fulcrum_stub_launch_count = 0;
+int fulcrum_stub_last_grid = 0;
+
+const char *hipGetErrorName(hipError_t e) { return e == 0 ? "hipSuccess" : "hipErrorNotFound"; }
+
+const char *hipGetErrorString(hipError_t e) {
+    switch (e) {
+        case 0: return "hipSuccess";
+        case HIP_ERROR_NOT_FOUND: return "hipErrorNotFound";
+        default: return "hipErrorUnknown";
+    }
+}
+
+hipError_t hipGetLastError(void) {
+    hipError_t e = last_error;
+    last_error = HIP_SUCCESS;
+    return e;
+}
+
+hipError_t hipInit(unsigned int flags) { (void)flags; return HIP_SUCCESS; }
+
+hipError_t hipRuntimeGetVersion(int *version) {
+    if (!version) return 1;
+    *version = 60053112; /* 6.0.53112 */
+    return HIP_SUCCESS;
+}
+
+hipError_t hipGetDeviceCount(int *count) {
+    if (!count) return 1;
+    *count = 2;
+    return HIP_SUCCESS;
+}
+
+hipError_t hipDeviceGetName(char *name, int len, int device) {
+    const char *n = device == 0 ? "AMD Instinct MI50 (stub)" : "AMD Instinct MI60 (stub)";
+    if (!name || len <= 0) return 1;
+    if (device < 0 || device > 1) return 2;
+    strncpy(name, n, (size_t)len - 1);
+    name[len - 1] = 0;
+    return HIP_SUCCESS;
+}
+
+hipError_t hipDeviceGetAttribute(int *value, int attr, int device) {
+    (void)device;
+    if (!value) return 1;
+    switch (attr) {
+        case 1: *value = 1024; break;        /* maxThreadsPerBlock */
+        case 10: *value = 64; break;         /* warpSize */
+        case 13: *value = 1725000; break;    /* clockRate, кГц */
+        case 16: *value = 60; break;         /* multiProcessorCount */
+        default: *value = 0;
+    }
+    return HIP_SUCCESS;
+}
+
+hipError_t hipMemGetInfo(size_t *free_bytes, size_t *total) {
+    if (!free_bytes || !total) return 1;
+    *total = (size_t)32 << 30;
+    *free_bytes = (size_t)30 << 30;
+    return HIP_SUCCESS;
+}
+
+hipError_t hipMalloc(void **ptr, size_t size) {
+    if (!ptr) return 1;
+    *ptr = malloc(size ? size : 1);
+    return *ptr ? HIP_SUCCESS : 2;
+}
+
+hipError_t hipFree(void *ptr) {
+    free(ptr);
+    return HIP_SUCCESS;
+}
+
+hipError_t hipMemcpy(void *dst, const void *src, size_t bytes, int kind) {
+    (void)kind;
+    if (!dst || !src) return 1;
+    memcpy(dst, src, bytes);
+    return HIP_SUCCESS;
+}
+
+hipError_t hipDeviceSynchronize(void) { return HIP_SUCCESS; }
+
+hipError_t hipModuleLoadData(hipModule_t *module, const void *image) {
+    if (!module || !image) return 1;
+    *module = malloc(8);
+    *(int *)*module = FULCRUM_STUB_MARKER;
+    return *module ? HIP_SUCCESS : 2;
+}
+
+hipError_t hipModuleUnload(hipModule_t module) {
+    free(module);
+    return HIP_SUCCESS;
+}
+
+hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t module, const char *name) {
+    if (!fn || !module || !name) return 1;
+    if (strcmp(name, "gemv_f32") != 0) {
+        last_error = HIP_ERROR_NOT_FOUND;
+        return HIP_ERROR_NOT_FOUND;
+    }
+    *fn = (hipFunction_t)1; /* непустой маркер: наш Kernel не должен быть null */
+    return HIP_SUCCESS;
+}
+
+/*
+ * ABI нашего ядра gemv_f32:
+ *   (const float *w, const float *x, float *y, int n_in, int n_out)
+ * params[i] — указатель на аргумент, то есть адрес значения (float** или int*).
+ */
+hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int gy,
+                                 unsigned int gz, unsigned int bx, unsigned int by,
+                                 unsigned int bz, unsigned int shared, hipStream_t stream,
+                                 void **params, void **extra) {
+    (void)fn; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+    (void)shared; (void)stream; (void)extra;
+    if (!params) return 1;
+
+    const float *w = *(const float **)params[0];
+    const float *x = *(const float **)params[1];
+    float *y = *(float **)params[2];
+    int n_in = *(const int *)params[3];
+    int n_out = *(const int *)params[4];
+
+    fulcrum_stub_launch_count++;
+    fulcrum_stub_last_grid = (int)gx;
+    /* сетка должна покрывать все строки: grid.x * block.x >= n_out */
+    if ((unsigned long)gx * bx < (unsigned long)n_out) return 3;
+
+    for (int r = 0; r < n_out; r++) {
+        float acc = 0.0f;
+        for (int i = 0; i < n_in; i++) acc += w[r * n_in + i] * x[i];
+        y[r] = acc;
+    }
+    return HIP_SUCCESS;
+}
