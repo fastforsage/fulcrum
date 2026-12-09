@@ -24,6 +24,8 @@ pub struct InspectOpts {
     pub json: bool,
     /// Проверить раскладку: загрузится ли файл и чего не хватает.
     pub check: bool,
+    /// Дамп устройства файла: метаданные и уникальные шаблоны тензоров.
+    pub layout: bool,
     pub tensors: bool,
     pub metadata: bool,
     pub plan: PlanOpts,
@@ -48,6 +50,7 @@ pub fn parse_args(args: Vec<String>) -> Result<InspectOpts, String> {
         match key.as_str() {
             "--json" => o.json = true,
             "--check" => o.check = true,
+            "--layout" => o.layout = true,
             "--tensors" => o.tensors = true,
             "--metadata" => o.metadata = true,
             "--vram-mb" => {
@@ -200,8 +203,9 @@ pub fn run(path: &str, args: Vec<String>) {
         Err(e) if e == "help" => {
             out!("usage: fulcrum inspect <file.gguf> [--vram-mb N] [--ram-mb N] [--ctx N]");
             out!("                       [--kv f32|q8_0] [--reserve-mb N] [--eff 0.25]");
-            out!("                       [--bandwidth GB/s] [--json] [--tensors] [--metadata] [--check]");
-    out!("  --check — загрузится ли файл: раскладка, форматы, лишние/MTP-тензоры");
+            out!("                       [--bandwidth GB/s] [--json] [--tensors] [--metadata] [--check] [--layout]");
+    out!("  --check  — загрузится ли файл: раскладка, форматы, лишние/MTP-тензоры");
+    out!("  --layout — как устроен файл: метаданные и уникальные имена тензоров");
             out!("");
             out!("  без --vram-mb берёт объём карты из HIP, RAM — из /proc/meminfo");
             return;
@@ -220,6 +224,10 @@ pub fn run(path: &str, args: Vec<String>) {
         }
     };
 
+    if o.layout {
+        print_layout_dump(path, &g);
+        return;
+    }
     if o.check {
         let rep = check_layout(&g);
         if o.json {
@@ -430,6 +438,104 @@ fn print_speed(p: &Plan) {
 }
 
 
+/// Значение метаданных в читаемом виде (массивы — первые элементы).
+fn meta_text(v: &fulcrum_gguf::Value) -> String {
+    use fulcrum_gguf::Value as V;
+    match v {
+        V::U8(x) => x.to_string(),
+        V::I8(x) => x.to_string(),
+        V::U16(x) => x.to_string(),
+        V::I16(x) => x.to_string(),
+        V::U32(x) => x.to_string(),
+        V::I32(x) => x.to_string(),
+        V::U64(x) => x.to_string(),
+        V::I64(x) => x.to_string(),
+        V::F32(x) => format!("{x}"),
+        V::F64(x) => format!("{x}"),
+        V::Bool(x) => x.to_string(),
+        V::Str(x) => trunc(x, 60).to_string(),
+        V::Array(a) => {
+            let head: Vec<String> = a.iter().take(6).map(meta_text).collect();
+            format!(
+                "[{}]{}",
+                head.join(", "),
+                if a.len() > 6 {
+                    format!(" … всего {}", a.len())
+                } else {
+                    String::new()
+                }
+            )
+        }
+    }
+}
+
+/// Имя тензора без номера слоя: `blk.17.attn_q.weight` → `blk.*.attn_q.weight`.
+fn pattern(name: &str) -> String {
+    name.split('.')
+        .enumerate()
+        .map(|(i, p)| {
+            if i > 0 && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                "*".to_string()
+            } else {
+                p.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// «Как устроен файл»: всё, что нужно, чтобы понять чужую раскладку.
+fn print_layout_dump(path: &str, g: &GgufFile) {
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    out!(
+        "файл: {} (GGUF v{}, {} МБ, {} тензор(ов), {} ключ(ей) метаданных)",
+        path,
+        g.version,
+        bytes / 1_048_576,
+        g.tensors.len(),
+        g.metadata.len()
+    );
+
+    out!("");
+    out!("=== метаданные");
+    let mut keys: Vec<&String> = g.metadata.keys().collect();
+    keys.sort();
+    for k in keys {
+        let v = &g.metadata[k];
+        out!("  {k} = {}", meta_text(v));
+    }
+
+    out!("");
+    out!("=== тензоры (уникальные шаблоны)");
+    // шаблон → (сколько, dims, dtype первого)
+    let mut groups: std::collections::BTreeMap<String, (usize, Vec<u64>, u32)> = Default::default();
+    for t in &g.tensors {
+        let e = groups
+            .entry(pattern(&t.name))
+            .or_insert_with(|| (0, t.dims.clone(), t.dtype));
+        e.0 += 1;
+    }
+    let width = groups.keys().map(|k| k.len()).max().unwrap_or(0).min(60);
+    for (pat, (n, dims, dtype)) in groups {
+        let dims: Vec<String> = dims.iter().map(|d| d.to_string()).collect();
+        out!(
+            "  {:>3}× {:<width$}  {:<7} [{}]",
+            n,
+            pat,
+            dtype_name(dtype),
+            dims.join(", "),
+            width = width
+        );
+    }
+}
+
+fn dtype_name(id: u32) -> String {
+    match fulcrum_gguf::DType::from_u32(id) {
+        Some(d) => d.name().to_string(),
+        None => format!("dtype{id}"),
+    }
+}
+
 fn print_layout(r: &LayoutReport) {
     let verdict = match &r.verdict {
         Verdict::Load => "ЗАГРУЗИТСЯ".to_string(),
@@ -459,7 +565,14 @@ fn print_layout(r: &LayoutReport) {
         }
     }
     if !r.extra.is_empty() {
-        out!("лишние тензоры: {} — пропускаются", r.extra.len());
+        out!(
+            "лишние тензоры: {} — пропускаются (например: {})",
+            r.extra.len(),
+            r.extra.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    if !r.verdict.loads() {
+        out!("подсказка: fulcrum inspect FILE --layout покажет метаданные и имена тензоров");
     }
 }
 

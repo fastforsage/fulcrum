@@ -185,6 +185,32 @@ fn inspect_check_says_whether_the_file_loads() {
 }
 
 #[test]
+fn inspect_layout_dumps_metadata_and_tensor_patterns() {
+    let path = model("cli-layout");
+    let o = run(&["inspect", path.to_str().unwrap(), "--layout"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    // метаданные — с ключами GGUF, а не «как получилось»
+    assert!(out.contains("general.architecture = llama"), "{out}");
+    assert!(out.contains("llama.block_count = 2"), "{out}");
+    // тензоры — шаблонами, без номера слоя: так видно чужую раскладку
+    assert!(out.contains("blk.*.attn_q.weight"), "{out}");
+    assert!(out.contains("token_embd.weight"), "{out}");
+    // и ни одного имени с конкретным номером слоя
+    assert!(!out.contains("blk.0."), "{out}");
+}
+
+#[test]
+fn inspect_check_hints_at_layout_dump_when_file_is_foreign() {
+    let path = fulcrum_testkit::GgufBuilder::new()
+        .meta("general.architecture", fulcrum_testkit::MetaVal::Str("deepseek2".into()))
+        .tensor_f32("token_embd.weight", &[256, 8], &vec![0.0f32; 2048])
+        .write("cli-check-hint");
+    let out = stdout(&run(&["inspect", path.to_str().unwrap(), "--check"]));
+    assert!(out.contains("--layout"), "{out}");
+}
+
+#[test]
 fn inspect_missing_file_exits_one() {
     let o = run(&["inspect", "/nonexistent/model.gguf"]);
     assert_eq!(o.status.code(), Some(1));
