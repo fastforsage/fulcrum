@@ -8,6 +8,8 @@
 //! с KV-cache → out-proj → residual → rms_norm → SwiGLU-FFN → residual]
 //! → rms_norm → lm_head.
 
+use std::ffi::c_void;
+
 use fulcrum_gguf::{DType, GgufFile, Value};
 use fulcrum_kernels::quant::{copy_f32, dequant_bf16, dequant_f16};
 
@@ -25,11 +27,32 @@ pub struct LlamaConfig {
     pub eps: f32,
     pub rope_dim: usize,
     pub rope_base: f32,
+    /// Длина головы внимания: у Qwen3 она **не** `d_model / n_heads`
+    /// (2048/32 = 64, а `head_dim` = 128), поэтому берётся из
+    /// `attention.key_length`.
+    pub head_dim: usize,
+    /// Сколько экспертов в слое (0 — плотная FFN, как у llama).
+    pub n_expert: usize,
+    /// Сколько экспертов активируется на токен (top-k маршрутизатора).
+    pub n_expert_used: usize,
+    /// Ширина FFN одного эксперта.
+    pub d_ff_exp: usize,
+    /// `expert_weights_scale` (у Qwen3-MoE обычно 1.0).
+    pub expert_scale: f32,
+    /// `expert_weights_norm`: нормировать веса top-k на их сумму.
+    pub expert_norm: bool,
+    /// Есть ли per-head RMS-нормы на q/k (Qwen3, Qwen3-MoE).
+    pub qk_norm: bool,
 }
 
 impl LlamaConfig {
     pub fn d_head(&self) -> usize {
-        self.d_model / self.n_heads
+        self.head_dim
+    }
+
+    /// Плотная ли FFN (llama) или MoE (qwen3moe).
+    pub fn is_moe(&self) -> bool {
+        self.n_expert > 0
     }
 
     /// Конфиг из `*.attention.*`/`*.embedding_length` и таблицы тензоров.
@@ -37,8 +60,14 @@ impl LlamaConfig {
         let arch = g
             .str_meta("general.architecture")
             .ok_or_else(|| "в GGUF нет general.architecture".to_string())?;
-        if arch != "llama" {
-            return Err(format!("архитектура «{arch}» пока не поддерживается (нужна llama)"));
+        // llama — плотная, qwen3 — плотная с QK-нормами, qwen3moe — MoE.
+        // Остальное честно отказываем: молча считать не тем графом хуже, чем
+        // сказать «не умею» (пользователь увидит это на `inspect`).
+        if arch != "llama" && arch != "qwen3" && arch != "qwen3moe" {
+            return Err(format!(
+                "архитектура «{arch}» пока не поддерживается (умеем llama, qwen3, qwen3moe); \
+                 `fulcrum inspect` покажет параметры модели"
+            ));
         }
         let get = |k: &str| -> Option<u64> {
             match g.metadata.get(&format!("{arch}.{k}")) {
@@ -71,9 +100,39 @@ impl LlamaConfig {
             .find(|t| t.name == "token_embd.weight")
             .ok_or("нет token_embd.weight")?;
         let n_vocab = *embd.dims.get(1).ok_or("token_embd.weight без dims[1]")? as usize;
-        let d_ff = get("feed_forward_length").ok_or("нет feed_forward_length")? as usize;
-        let d_head = d_model / n_heads;
-        let rope_dim = get("rope.dimension_count").map(|v| v as usize).unwrap_or(d_head);
+        let n_expert = get("expert_count").unwrap_or(0) as usize;
+        let n_expert_used = get("expert_used_count").unwrap_or(0) as usize;
+        let d_ff_exp = get("expert_feed_forward_length").unwrap_or(0) as usize;
+        let d_ff = if n_expert > 0 {
+            // у MoE плотной FFN нет: `feed_forward_length` может отсутствовать
+            get("feed_forward_length")
+                .map(|v| v as usize)
+                .unwrap_or(d_ff_exp * n_expert_used.max(1))
+        } else {
+            get("feed_forward_length").ok_or("нет feed_forward_length")? as usize
+        };
+        // Длина головы: сначала по форме attn_q ([d_model, n_heads*head_dim]) —
+        // это факт из файла, потом метадата, потом арифметика.
+        let head_dim = g
+            .tensors
+            .iter()
+            .find(|t| t.name == "blk.0.attn_q.weight")
+            .and_then(|t| t.dims.get(1))
+            .map(|v| *v as usize / n_heads)
+            .filter(|v| *v > 0)
+            .or_else(|| get("attention.key_length").map(|v| v as usize))
+            .unwrap_or(d_model / n_heads);
+        let rope_dim = get("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
+        let expert_scale = getf("expert_weights_scale").unwrap_or(1.0);
+        let expert_norm = match g.metadata.get(&format!("{arch}.expert_weights_norm")) {
+            Some(Value::Bool(v)) => *v,
+            Some(Value::U32(v)) => *v != 0,
+            _ => n_expert > 0,
+        };
+        let qk_norm = g
+            .tensors
+            .iter()
+            .any(|t| t.name == "blk.0.attn_q_norm.weight");
 
         Ok(LlamaConfig {
             n_vocab,
@@ -86,9 +145,87 @@ impl LlamaConfig {
             eps,
             rope_dim,
             rope_base,
+            head_dim,
+            n_expert,
+            n_expert_used,
+            d_ff_exp,
+            expert_scale,
+            expert_norm,
+            qk_norm,
         })
     }
 }
+
+/// Вес файла модели в памяти.
+///
+/// Модель на 20 ГБ нельзя читать в `Vec<u8>`: это ещё столько же RAM. Поэтому
+/// файл отображается в память (`mmap`), и страницы подтягивает ядро — нужные
+/// сейчас веса в кэше, остальные на диске. Для синтетических моделей из тестов
+/// остаётся вариант с готовым `Vec<u8>`.
+enum ModelData {
+    Owned(Vec<u8>),
+    Mapped { ptr: *mut c_void, len: usize },
+}
+
+// SAFETY: после `mmap` с `MAP_PRIVATE`+`PROT_READ` буфер только читается,
+// а файл живёт независимо от процесса; делить ссылку между потоками безопасно.
+unsafe impl Send for ModelData {}
+unsafe impl Sync for ModelData {}
+
+impl std::ops::Deref for ModelData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            ModelData::Owned(v) => v,
+            // SAFETY: ptr/len получены из успешного mmap и живут до Drop.
+            ModelData::Mapped { ptr, len } => unsafe {
+                std::slice::from_raw_parts(*ptr as *const u8, *len)
+            },
+        }
+    }
+}
+
+impl Drop for ModelData {
+    fn drop(&mut self) {
+        if let ModelData::Mapped { ptr, len } = *self {
+            // SAFETY: пара к mmap из `ModelData::map`; ошибку игнорируем — при
+            // выходе из процесса отображение снимется само.
+            unsafe {
+                munmap(ptr, len);
+            }
+        }
+    }
+}
+
+impl ModelData {
+    /// Отобразить файл в память; если не вышло — прочитать целиком.
+    fn map(path: &std::path::Path) -> Result<ModelData, String> {
+        use std::os::fd::AsRawFd;
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        let file = std::fs::File::open(path).map_err(fail)?;
+        let len = file.metadata().map_err(fail)?.len() as usize;
+        if len == 0 {
+            return Err(format!("{}: пустой файл", path.display()));
+        }
+        // SAFETY: дескриптор открыт и жив на время вызова; PROT_READ|MAP_PRIVATE
+        // не даёт писать в файл, а смещение 0 валидно.
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr as isize == -1 {
+            // отображение может быть запрещено (сетевые ФС) — тогда обычное чтение
+            let data = std::fs::read(path).map_err(fail)?;
+            return Ok(ModelData::Owned(data));
+        }
+        Ok(ModelData::Mapped { ptr, len })
+    }
+}
+
+extern "C" {
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+}
+
+const PROT_READ: i32 = 1;
+const MAP_PRIVATE: i32 = 2;
 
 /// Матрица из GGUF: `out_dim` строк по `in_dim` элементов.
 #[derive(Debug, Clone)]
@@ -106,6 +243,20 @@ impl Weight {
     /// Сколько байт занимают все строки матрицы в файле.
     pub fn nbytes(&self) -> usize {
         self.row_bytes * self.out_dim
+    }
+
+    /// Срез тензора экспертов `[in, d_ff, n_expert]` под одного эксперта.
+    ///
+    /// В GGUF эксперты идут подряд блоками по `d_ff` строк, поэтому срез —
+    /// это сдвиг смещения; отдельные `Weight` на каждого эксперта не нужны.
+    pub fn expert(&self, e: usize, n_expert: usize) -> Weight {
+        // строк на эксперта = полный out_dim / число экспертов; для down-матрицы
+        // это d_model, а не ширина FFN — поэтому считаем, а не передаём числом.
+        let per = self.out_dim / n_expert.max(1);
+        let mut w = self.clone();
+        w.abs_offset += e * self.row_bytes * per;
+        w.out_dim = per;
+        w
     }
 }
 
@@ -155,6 +306,18 @@ fn load_f32(g: &GgufFile, data: &[u8], name: &str) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
+/// Экспертный блок слоя (`qwen3moe`).
+///
+/// `gate`/`up` — `[d_model, d_ff_exp, n_expert]`, `down` — `[d_ff_exp, d_model,
+/// n_expert]`; маршрутизатор `gate_inp` — `[d_model, n_expert]`.
+#[derive(Debug, Clone)]
+pub struct Moe {
+    pub gate_inp: Weight,
+    pub gate: Weight,
+    pub up: Weight,
+    pub down: Weight,
+}
+
 #[derive(Debug, Clone)]
 pub struct LlamaLayer {
     pub attn_norm: Vec<f32>,
@@ -163,9 +326,15 @@ pub struct LlamaLayer {
     pub wk: Weight,
     pub wv: Weight,
     pub wo: Weight,
-    pub w_gate: Weight,
-    pub w_up: Weight,
-    pub w_down: Weight,
+    /// Плотная FFN (llama) — `None` у MoE-слоёв.
+    pub w_gate: Option<Weight>,
+    pub w_up: Option<Weight>,
+    pub w_down: Option<Weight>,
+    /// Эксперты (qwen3moe) — `None` у плотных слоёв.
+    pub moe: Option<Moe>,
+    /// Per-head RMS-нормы Qwen3 (длина `head_dim`).
+    pub attn_q_norm: Option<Vec<f32>>,
+    pub attn_k_norm: Option<Vec<f32>>,
 }
 
 pub struct LlamaModel {
@@ -175,8 +344,8 @@ pub struct LlamaModel {
     pub output: Weight,
     pub output_tied: bool,
     pub output_norm: Vec<f32>,
-    /// Весь файл модели в памяти: GEMV читает квантованные строки напрямую.
-    data: Vec<u8>,
+    /// Файл модели (обычно mmap): GEMV читает квантованные строки напрямую.
+    data: ModelData,
     // KV-cache: [n_layers][ctx][n_kv_heads*d_head]
     k: Vec<f32>,
     v: Vec<f32>,
@@ -200,9 +369,9 @@ impl LlamaModel {
         path: &std::path::Path,
         backend: Box<dyn Backend>,
     ) -> Result<LlamaModel, String> {
-        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let g = GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::from_gguf_with_backend(&g, data, backend)
+        let data = ModelData::map(path)?;
+        Self::assemble(&g, data, backend)
     }
 
     pub fn from_gguf(g: &GgufFile, data: Vec<u8>) -> Result<LlamaModel, String> {
@@ -214,10 +383,32 @@ impl LlamaModel {
         data: Vec<u8>,
         backend: Box<dyn Backend>,
     ) -> Result<LlamaModel, String> {
+        Self::assemble(g, ModelData::Owned(data), backend)
+    }
+
+    fn assemble(
+        g: &GgufFile,
+        data: ModelData,
+        backend: Box<dyn Backend>,
+    ) -> Result<LlamaModel, String> {
         let cfg = LlamaConfig::from_gguf(g)?;
+        let has = |name: &str| g.tensors.iter().any(|t| t.name == name);
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             let p = |s: &str| format!("blk.{i}.{s}");
+            let moe = if cfg.is_moe() {
+                Some(Moe {
+                    gate_inp: load_weight(g, &p("ffn_gate_inp.weight"))?,
+                    gate: load_weight(g, &p("ffn_gate_exps.weight"))?,
+                    up: load_weight(g, &p("ffn_up_exps.weight"))?,
+                    down: load_weight(g, &p("ffn_down_exps.weight"))?,
+                })
+            } else {
+                None
+            };
+            let dense = |n: &str| -> Result<Option<Weight>, String> {
+                Ok(if has(&p(n)) { Some(load_weight(g, &p(n))?) } else { None })
+            };
             layers.push(LlamaLayer {
                 attn_norm: load_f32(g, &data, &p("attn_norm.weight"))?,
                 ffn_norm: load_f32(g, &data, &p("ffn_norm.weight"))?,
@@ -225,9 +416,20 @@ impl LlamaModel {
                 wk: load_weight(g, &p("attn_k.weight"))?,
                 wv: load_weight(g, &p("attn_v.weight"))?,
                 wo: load_weight(g, &p("attn_output.weight"))?,
-                w_gate: load_weight(g, &p("ffn_gate.weight"))?,
-                w_up: load_weight(g, &p("ffn_up.weight"))?,
-                w_down: load_weight(g, &p("ffn_down.weight"))?,
+                w_gate: dense("ffn_gate.weight")?,
+                w_up: dense("ffn_up.weight")?,
+                w_down: dense("ffn_down.weight")?,
+                moe,
+                attn_q_norm: if cfg.qk_norm {
+                    Some(load_f32(g, &data, &p("attn_q_norm.weight"))?)
+                } else {
+                    None
+                },
+                attn_k_norm: if cfg.qk_norm {
+                    Some(load_f32(g, &data, &p("attn_k_norm.weight"))?)
+                } else {
+                    None
+                },
             });
         }
         let tok_embd = load_weight(g, "token_embd.weight")?;
@@ -242,7 +444,14 @@ impl LlamaModel {
         // Совместимость «бэкенд × форматы» — проверяем до первого токена.
         let all = layers
             .iter()
-            .flat_map(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down])
+            .flat_map(|l| {
+                let mut v: Vec<&Weight> = vec![&l.wq, &l.wk, &l.wv, &l.wo];
+                v.extend(l.w_gate.iter().chain(&l.w_up).chain(&l.w_down));
+                if let Some(m) = &l.moe {
+                    v.extend([&m.gate_inp, &m.gate, &m.up, &m.down]);
+                }
+                v
+            })
             .chain([&tok_embd, &output]);
         for w in all {
             if !backend.supports(w.dtype) {
@@ -327,27 +536,41 @@ impl LlamaModel {
     }
 
     /// Один токен в позиции `pos`: полный прямой проход, возвращает логиты.
+    ///
+    /// Плотный слой (llama): `rms → SwiGLU`. MoE-слой (qwen3moe): маршрутизатор
+    /// `gate_inp` → softmax по всем экспертам → top-k → (нормировка весов) →
+    /// SwiGLU по каждому выбранному эксперту → взвешенная сумма.
     pub fn forward(&mut self, token: u32, pos: usize) -> Vec<f32> {
         let cfg = self.cfg.clone();
         let d = cfg.d_model;
         let dh = cfg.d_head();
         let n_kv = cfg.n_kv_heads;
+        let q_dim = cfg.n_heads * dh;
         let group = cfg.n_heads / cfg.n_kv_heads;
         let mut x = vec![0f32; d];
         self.embed_row(token, &mut x);
 
         let mut h = vec![0f32; d];
-        let mut q = vec![0f32; d];
+        let mut q = vec![0f32; q_dim];
         let mut k = vec![0f32; n_kv * dh];
         let mut v = vec![0f32; n_kv * dh];
-        let mut attn = vec![0f32; d];
+        let mut attn = vec![0f32; q_dim];
         let mut proj = vec![0f32; d];
+        let mut scores = vec![0f32; pos + 1];
+        let mut logits = vec![0f32; cfg.n_vocab];
+
+        // плотная FFN
         let mut gate = vec![0f32; cfg.d_ff];
         let mut up = vec![0f32; cfg.d_ff];
         let mut act = vec![0f32; cfg.d_ff];
+        // эксперты
+        let mut e_probs = vec![0f32; cfg.n_expert];
+        let mut g_e = vec![0f32; cfg.d_ff_exp];
+        let mut u_e = vec![0f32; cfg.d_ff_exp];
+        let mut a_e = vec![0f32; cfg.d_ff_exp];
+        let mut d_e = vec![0f32; d];
+        let mut moe_out = vec![0f32; d];
         let mut down = vec![0f32; d];
-        let mut scores = vec![0f32; pos + 1];
-        let mut logits = vec![0f32; cfg.n_vocab];
 
         for li in 0..cfg.n_layers {
             let layer = &self.layers[li];
@@ -356,6 +579,14 @@ impl LlamaModel {
             self.gemv(&layer.wq, &h, &mut q);
             self.gemv(&layer.wk, &h, &mut k);
             self.gemv(&layer.wv, &h, &mut v);
+
+            // Qwen3: RMS-норма по каждой голове до RoPE (веса длиной head_dim)
+            if let Some(w) = &layer.attn_q_norm {
+                head_rms_norm(&mut q, w, cfg.n_heads, dh, cfg.eps);
+            }
+            if let Some(w) = &layer.attn_k_norm {
+                head_rms_norm(&mut k, w, n_kv, dh, cfg.eps);
+            }
 
             rope(&mut q, cfg.n_heads, dh, cfg.rope_dim, pos, cfg.rope_base);
             rope(&mut k, n_kv, dh, cfg.rope_dim, pos, cfg.rope_base);
@@ -372,11 +603,11 @@ impl LlamaModel {
                 let scale = 1.0 / (dh as f32).sqrt();
                 for t in 0..=pos {
                     let koff = li * cfg.ctx * n_kv * dh + t * n_kv * dh + kvh * dh;
-                    let mut s = 0f32;
+                    let mut sacc = 0f32;
                     for i in 0..dh {
-                        s += q[qoff + i] * self.k[koff + i];
+                        sacc += q[qoff + i] * self.k[koff + i];
                     }
-                    scores[t] = s * scale;
+                    scores[t] = sacc * scale;
                 }
                 softmax(&mut scores[..=pos]);
                 for i in 0..dh {
@@ -395,15 +626,49 @@ impl LlamaModel {
             }
 
             rms_norm(&x, &layer.ffn_norm, cfg.eps, &mut h);
-            self.gemv(&layer.w_gate, &h, &mut gate);
-            self.gemv(&layer.w_up, &h, &mut up);
-            for i in 0..cfg.d_ff {
-                let g = gate[i];
-                act[i] = (g / (1.0 + (-g).exp())) * up[i];
-            }
-            self.gemv(&layer.w_down, &act, &mut down);
-            for i in 0..d {
-                x[i] += down[i];
+
+            if let Some(m) = &layer.moe {
+                // маршрутизатор: вероятности по всем экспертам
+                self.gemv(&m.gate_inp, &h, &mut e_probs);
+                softmax(&mut e_probs);
+                let (idx, wts) = top_k(
+                    &e_probs,
+                    cfg.n_expert_used,
+                    cfg.expert_norm,
+                    cfg.expert_scale,
+                );
+                moe_out.iter_mut().for_each(|z| *z = 0.0);
+                for (&e, &wt) in idx.iter().zip(wts.iter()) {
+                    let wg = m.gate.expert(e, cfg.n_expert);
+                    let wu = m.up.expert(e, cfg.n_expert);
+                    let wd = m.down.expert(e, cfg.n_expert);
+                    self.gemv(&wg, &h, &mut g_e);
+                    self.gemv(&wu, &h, &mut u_e);
+                    for i in 0..cfg.d_ff_exp {
+                        let g = g_e[i];
+                        a_e[i] = (g / (1.0 + (-g).exp())) * u_e[i];
+                    }
+                    self.gemv(&wd, &a_e, &mut d_e);
+                    for i in 0..d {
+                        moe_out[i] += wt * d_e[i];
+                    }
+                }
+                for i in 0..d {
+                    x[i] += moe_out[i];
+                }
+            } else if let (Some(wg), Some(wu), Some(wd)) =
+                (&layer.w_gate, &layer.w_up, &layer.w_down)
+            {
+                self.gemv(wg, &h, &mut gate);
+                self.gemv(wu, &h, &mut up);
+                for i in 0..cfg.d_ff {
+                    let g = gate[i];
+                    act[i] = (g / (1.0 + (-g).exp())) * up[i];
+                }
+                self.gemv(wd, &act, &mut down);
+                for i in 0..d {
+                    x[i] += down[i];
+                }
             }
         }
 
@@ -411,6 +676,18 @@ impl LlamaModel {
         self.gemv(&self.output, &h, &mut logits);
         self.pos = pos + 1;
         logits
+    }
+
+    /// Маршрутизация MoE-слоя: какие эксперты выбраны и с какими весами.
+    ///
+    /// Нужно для диагностики (`--backend cpu` на реальной модели): видно, что
+    /// маршрутизатор живой и насколько «размазаны» веса. `None` — слой плотный.
+    pub fn route(&self, layer: usize, h: &[f32]) -> Option<(Vec<usize>, Vec<f32>)> {
+        let m = self.layers.get(layer)?.moe.as_ref()?;
+        let mut p = vec![0f32; self.cfg.n_expert];
+        self.gemv(&m.gate_inp, h, &mut p);
+        softmax(&mut p);
+        Some(top_k(&p, self.cfg.n_expert_used, self.cfg.expert_norm, self.cfg.expert_scale))
     }
 
     /// Полный прогон промпта (без сэмплинга) — логиты последнего токена.
@@ -421,6 +698,45 @@ impl LlamaModel {
             logits = self.forward(t, i);
         }
         logits
+    }
+}
+
+/// top-k по вероятностям маршрутизатора: индексы и веса.
+///
+/// Порядок как в llama.cpp (`build_moe_ffn`, `norm_w = true` у qwen3moe):
+/// softmax уже сделан, выбираем k максимумов, нормируем их на сумму
+/// (с защитой от нуля) и умножаем на `expert_weights_scale`.
+fn top_k(p: &[f32], k: usize, norm: bool, scale: f32) -> (Vec<usize>, Vec<f32>) {
+    let mut idx: Vec<usize> = (0..p.len()).collect();
+    idx.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap_or(std::cmp::Ordering::Equal));
+    idx.truncate(k.clamp(1, p.len()));
+    let mut w: Vec<f32> = idx.iter().map(|&i| p[i]).collect();
+    if norm {
+        let sum = w.iter().sum::<f32>().max(6.103_515_625e-5);
+        for v in w.iter_mut() {
+            *v /= sum;
+        }
+    }
+    if scale != 0.0 && scale != 1.0 {
+        for v in w.iter_mut() {
+            *v *= scale;
+        }
+    }
+    (idx, w)
+}
+
+/// RMS-норма по каждой голове отдельно (Qwen3 `attn_q_norm`/`attn_k_norm`).
+fn head_rms_norm(x: &mut [f32], w: &[f32], n_heads: usize, dh: usize, eps: f32) {
+    for hh in 0..n_heads {
+        let off = hh * dh;
+        let mut ss = 0f32;
+        for i in 0..dh {
+            ss += x[off + i] * x[off + i];
+        }
+        let sc = 1.0 / (ss / dh as f32 + eps).sqrt();
+        for i in 0..dh {
+            x[off + i] = x[off + i] * sc * w[i.min(w.len().saturating_sub(1))];
+        }
     }
 }
 
@@ -517,4 +833,76 @@ pub fn sample(logits: &[f32], temp: f32, top_k: usize, seed: &mut u64) -> u32 {
         }
     }
     idx[idx.len() - 1] as u32
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn top_k_picks_max_and_normalizes() {
+        let p = [0.1f32, 0.5, 0.25, 0.15];
+        let (idx, w) = top_k(&p, 2, true, 1.0);
+        assert_eq!(idx, vec![1, 2], "два самых вероятных эксперта");
+        let sum: f32 = w.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "нормировка: {sum}");
+        assert!(w[0] > w[1]);
+    }
+
+    #[test]
+    fn top_k_scales_when_norm_disabled() {
+        // без нормировки веса — сами вероятности, умноженные на scale
+        let p = [0.1f32, 0.5, 0.25, 0.15];
+        let (idx, w) = top_k(&p, 2, false, 2.5);
+        assert_eq!(idx, vec![1, 2]);
+        assert!((w[0] - 0.5 * 2.5).abs() < 1e-6, "{w:?}");
+        assert!((w[1] - 0.25 * 2.5).abs() < 1e-6, "{w:?}");
+    }
+
+    #[test]
+    fn top_k_clamps_to_expert_count() {
+        let (idx, w) = top_k(&[1.0, 0.0], 8, true, 1.0);
+        assert_eq!(idx.len(), 2);
+        assert_eq!(w.len(), 2);
+    }
+
+    /// Qwen3 нормирует каждую голову отдельно — вес длиной head_dim,
+    /// а не d_model, поэтому обычный rms_norm тут не подходит.
+    #[test]
+    fn head_rms_norm_is_per_head() {
+        let dh = 4;
+        let mut x = vec![3.0f32, 3.0, 3.0, 3.0, 1.0, 1.0, 1.0, 1.0];
+        let w = [1.0f32; 4];
+        head_rms_norm(&mut x, &w, 2, dh, 0.0);
+        // каждая голова делится на свой RMS: 3/3 = 1, 1/1 = 1
+        for v in &x {
+            assert!((v - 1.0).abs() < 1e-5, "{x:?}");
+        }
+        // и веса применяются по индексу внутри головы
+        let w2 = [2.0f32, 1.0, 1.0, 1.0];
+        let mut y = vec![1.0f32; 8];
+        head_rms_norm(&mut y, &w2, 2, dh, 0.0);
+        assert!((y[0] - 2.0).abs() < 1e-5 && (y[1] - 1.0).abs() < 1e-5);
+        assert!((y[4] - 2.0).abs() < 1e-5, "вторая голова тоже: {:?}", &y[4..]);
+    }
+
+    /// Срез эксперта — сдвиг на `out_dim / n_expert` строк: у down-матрицы это
+    /// d_model, а не ширина FFN (из-за путаницы когда-то читался мусор).
+    #[test]
+    fn expert_slice_uses_rows_per_expert() {
+        let w = Weight {
+            name: "ffn_down_exps".into(),
+            dtype: DType::F32,
+            in_dim: 256,
+            out_dim: 768, // 3 эксперта × d_model 256
+            row_bytes: 1024,
+            abs_offset: 5000,
+        };
+        let e = w.expert(1, 3);
+        assert_eq!(e.out_dim, 256);
+        assert_eq!(e.abs_offset, 5000 + 256 * 1024);
+        assert_eq!(e.nbytes(), 256 * 1024);
+        let e2 = w.expert(2, 3);
+        assert_eq!(e2.abs_offset, 5000 + 2 * 256 * 1024);
+    }
 }
