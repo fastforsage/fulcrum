@@ -105,6 +105,49 @@ cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатат
 # cardN подбирается автоматически (card0, card1, … без card0-eDP-1)
 ```
 
+## Docker
+
+Образ: **`fastforsage/fulcrum`**. База — `rust:1-alpine` на сборке (musl →
+статический бинарь) и `alpine:3.21` в рантайме: ~8 МБ, non-root (uid 10001),
+есть busybox для `HEALTHCHECK`. Хочется совсем без базового слоя — замените
+последнюю стадию `Dockerfile` на `FROM scratch` (+0.6 МБ, но без shell).
+
+```bash
+# запуск готового образа (sysfs нужен для метрик GPU, без него gpu=null)
+docker run -d --name fulcrum -p 8090:8090 \
+  -v /sys/class/drm:/sys/class/drm:ro \
+  -v "$PWD/models:/models:ro" \
+  fastforsage/fulcrum:latest
+
+# или через compose (read_only rootfs, tmpfs /tmp, healthcheck)
+docker compose up -d
+docker compose up -d --build     # собрать локально
+
+# сборка вручную
+docker build -t fastforsage/fulcrum:dev .
+```
+
+Модели монтируются в `/models` (WORKDIR образа), дальше — как обычно:
+
+```bash
+docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
+  inspect /models/model.gguf
+docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
+  generate /models/model.gguf "Once upon a time" --n 32
+```
+
+Теги (`.github/workflows/docker.yml`):
+
+| Тег | Когда |
+|---|---|
+| `latest` | пуш в `main` |
+| `sha-<короткий>` | каждый пуш/PR |
+| `pr-<N>` | pull request (только сборка, без пуша) |
+| `1.2.3`, `1.2` | git-тег `v1.2.3` |
+
+Для пуша нужны секреты репозитория `DOCKERHUB_USERNAME` и `DOCKERHUB_TOKEN`
+(токен Docker Hub с правами Read & Write). PR собирается без логина.
+
 ## Тесты
 
 ```bash
@@ -118,6 +161,8 @@ cargo test --workspace      # или ./install.sh (тесты по умолча�
 ```text
 .
 ├── install.sh                 # первичная установка: тулчейн → сборка → тесты
+├── Dockerfile                 # сборка на rust:1-alpine → alpine:3.21
+├── docker-compose.yml         # развёртывание: порт 8090, /sys для GPU
 ├── Cargo.toml                 # workspace
 ├── Cargo.lock                 # зафиксированные версии (deps нет, но lock в git)
 ├── .github/workflows/         # CI: cargo test + build
