@@ -601,3 +601,20 @@ fn doctor_reports_json_and_survives_a_machine_without_gpu() {
     assert!(text.contains("Fulcrum doctor"), "{text}");
     assert!(text.contains("✅") || text.contains("❌"), "{text}");
 }
+
+#[test]
+fn doctor_does_not_panic_on_broken_pipe() {
+    // `fulcrum doctor | head -1` — обычный сценарий; println! тут паниковал.
+    let bin = env!("CARGO_BIN_EXE_fulcrum");
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("'{bin}' doctor | head -1"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh");
+    let out = child.wait_with_output().expect("вывод");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("Broken pipe"), "паника на пайпе: {err}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Fulcrum doctor"));
+}
