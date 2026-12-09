@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-141%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-145%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -161,6 +161,10 @@ $BIN generate /models/tinyllama.gguf "Once upon a time" --n 32 --greedy
 $BIN logits /models/tinyllama.gguf 1,9038,2501
 $BIN tensor /models/tinyllama.gguf blk.0.attn_q.weight 0
 
+# контроль качества: perplexity на фиксированном тексте
+# (любая оптимизация обязана оставить это число прежним)
+$BIN ppl /models/tinyllama.gguf @tests/data/ppl-sample.txt
+
 # веб-монитор (см. ниже) — порт по умолчанию 8090
 $BIN serve                 # слушает 0.0.0.0:8090
 $BIN serve 0.0.0.0:9000    # свой порт
@@ -279,7 +283,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**142 проверки** (141 тест + doctest примера `GgufBuilder`), `cargo test --workspace`
+**146 проверок** (145 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 5 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`
@@ -298,6 +302,7 @@ cargo test -p fulcrum-cli forward -- --nocapture    # по имени, с выв
 | регрессионные | деквант против **ggml** (`1e-6`), «золотые» логиты CLI | `tests/golden_dequant.rs`, `tests/golden_forward.rs` + `tests/data/` |
 | паритет бэкендов | CPU против независимой реализации и против HIP на заглушке (`1e-6`) для F32 и Q4_K, отказ на неподдержанном кванте | `crates/fulcrum-runtime/tests/backends.rs` |
 | на железе | паритет F32/Q4_K на реальной карте, VRAM без утечек, замер Гфлоп/с | `crates/fulcrum-runtime/tests/gpu_hardware.rs` (`--ignored`) |
+| качество | `ppl` воспроизводится байт-в-байт, GPU- и CPU-путь дают одинаковое число | `crates/fulcrum-cli/tests/cli.rs` |
 | сквозные | коды возврата и форматы вывода бинарника | `crates/fulcrum-cli/tests/cli.rs` |
 
 Синтетическая модель и GGUF собираются крейтом `fulcrum-testkit` (dev-only),

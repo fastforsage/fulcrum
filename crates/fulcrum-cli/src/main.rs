@@ -61,6 +61,11 @@ fn main() {
             logits(&path, &ids, tail)
         }
         (Some("devices"), None, None) => devices(),
+        (Some("ppl"), Some(path), arg) => {
+            let mut tail: Vec<String> = arg.into_iter().collect();
+            tail.extend(it);
+            ppl(&path, tail)
+        }
         (Some("bench"), a, b) => {
             let mut tail: Vec<String> = a.into_iter().chain(b).collect();
             tail.extend(it);
@@ -84,6 +89,8 @@ fn usage() {
     out!("       fulcrum generate <file.gguf> [prompt] [--n 32] [--temp 0.8] [--seed 42] [--greedy]");
     out!("                        [--backend cpu|hip|auto] [--hsaco gemv.hsaco]");
     out!("       fulcrum devices      (что видит HIP: устройства, VRAM, версия)");
+    out!("       fulcrum ppl <file.gguf> <текст|@файл> [--backend …]");
+    out!("                            (perplexity: контроль качества после оптимизаций)");
     out!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N] [--iters N]");
     out!("                            (замер GEMV: Гфлоп/с на выбранном устройстве)");
     out!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
@@ -97,6 +104,7 @@ fn usage_short() {
     eprintln!("       fulcrum generate <file.gguf> [prompt] [--n N] [--temp T] [--seed S] [--greedy]");
     eprintln!("                           [--backend cpu|hip|auto] [--hsaco FILE]");
     eprintln!("       fulcrum devices");
+    eprintln!("       fulcrum ppl <file.gguf> <текст|@файл>");
     eprintln!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N]");
     eprintln!("       fulcrum logits <file.gguf> <id,id,...>");
     eprintln!("       fulcrum tensor <file.gguf> <name> [row]");
@@ -432,6 +440,113 @@ fn bench(args: Vec<String>) {
     }
     if !ok {
         std::process::exit(1);
+    }
+}
+
+
+/// `fulcrum ppl` — perplexity модели на фиксированном тексте.
+///
+/// Это наш контроль качества: любая оптимизация (GPU, фьюзинг, другой порядок
+/// суммирования) обязана оставлять PPL **тем же** — до последнего знака, если
+/// числа не менялись, и в пределах шума, если менялись. Без такой метрики
+/// «стало быстрее» неотличимо от «стало хуже».
+///
+/// Считаем честно: NLL каждого токена по логитам предыдущего шага
+/// (`log_softmax`), текстовый аргумент, начинающийся с `@`, читается из файла.
+fn ppl(path: &str, args: Vec<String>) {
+    let o = parse_gen_opts(args.clone());
+    let text = match args.iter().find(|a| !a.starts_with('-')) {
+        Some(a) if a.starts_with('@') => {
+            let f = &a[1..];
+            match std::fs::read_to_string(f) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("ошибка: {f}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(a) => a.clone(),
+        None => {
+            eprintln!("usage: fulcrum ppl <file.gguf> <текст|@файл> [--backend cpu|hip]");
+            std::process::exit(2);
+        }
+    };
+
+    let g = match GgufFile::open(path) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ошибка: {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let tok = match Tokenizer::from_gguf(&g) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ошибка: {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    drop(g);
+
+    let ids = match tok.encode_prefixed(&text, true) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ошибка токенизации: {e}");
+            std::process::exit(1);
+        }
+    };
+    if ids.len() < 2 {
+        eprintln!("ppl: в тексте меньше двух токенов — считать нечего");
+        std::process::exit(2);
+    }
+
+    let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb);
+    let t0 = std::time::Instant::now();
+    let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("ошибка: {e}");
+            std::process::exit(1);
+        }
+    };
+    let load_s = t0.elapsed().as_secs_f32();
+
+    // Хвост, который не влезает в контекст, отбрасываем: PPL на обрезанном
+    // тексте — это PPL другого текста, о нём надо предупредить.
+    let mut ids = ids;
+    let ctx = model.cfg.ctx;
+    if ids.len() > ctx {
+        eprintln!("внимание: текст обрезан до {ctx} токенов (контекст модели)");
+        ids.truncate(ctx);
+    }
+
+    model.reset();
+    let mut nll = 0f64;
+    let mut worst: (f32, u32) = (0.0, 0);
+    for i in 1..ids.len() {
+        let lg = model.forward(ids[i - 1], i - 1);
+        let t = ids[i] as usize;
+        let max = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f64 = lg.iter().map(|v| ((v - max) as f64).exp()).sum();
+        let n = -(lg[t] - max) as f64 + sum.ln();
+        nll += n;
+        if n as f32 > worst.0 {
+            worst = (n as f32, ids[i]);
+        }
+    }
+    let n = (ids.len() - 1) as f64;
+    let per_tok = nll / n;
+    let bits = per_tok / std::f64::consts::LN_2;
+
+    out!("модель:     {} слоёв, d={}, бэкенд {}", model.cfg.n_layers, model.cfg.d_model, model.backend_name());
+    out!("загрузка:   {load_s:.1} c");
+    out!("токенов:    {} (в зачёт {})", ids.len(), n as usize);
+    out!("NLL:        {per_tok:.4} нат/токен, {bits:.4} бит/токен");
+    out!("perplexity: {:.4}", per_tok.exp());
+    out!("худший токен: id {} — {:.2} нат", worst.1, worst.0);
+    if model.vram_used() > 0 {
+        out!("в VRAM:     {:.1} МиБ под веса", model.vram_used() as f64 / (1u64 << 20) as f64);
     }
 }
 

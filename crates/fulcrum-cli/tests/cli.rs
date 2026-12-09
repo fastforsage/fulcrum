@@ -341,3 +341,87 @@ fn vram_budget_flag_is_accepted() {
 fn bench_is_listed_in_help() {
     assert!(stdout(&run(&["--help"])).contains("fulcrum bench"));
 }
+
+// --- контроль качества: perplexity --------------------------------------
+
+#[test]
+fn ppl_prints_finite_perplexity_and_is_deterministic() {
+    let path = model("cli-ppl");
+    let text = "Привет, мир! Это проверка.";
+    let a = run(&["ppl", path.to_str().unwrap(), text]);
+    assert!(a.status.success(), "stderr: {}", stderr(&a));
+    let out = stdout(&a);
+    assert!(out.contains("perplexity: "), "{out}");
+    assert!(out.contains("бит/токен"), "{out}");
+    let value: f64 = out
+        .lines()
+        .find(|l| l.starts_with("perplexity: "))
+        .and_then(|l| l["perplexity: ".len()..].trim().parse().ok())
+        .expect("нет числа perplexity");
+    assert!(value.is_finite() && value > 0.0, "perplexity = {value}");
+
+    // второй прогон — тот же текст и те же числа (иначе метрика бесполезна)
+    let b = run(&["ppl", path.to_str().unwrap(), text]);
+    assert_eq!(out, stdout(&b), "perplexity не воспроизводится");
+}
+
+#[test]
+fn ppl_reads_text_from_file_and_rejects_tiny_input() {
+    let path = model("cli-ppl-file");
+    let f = std::env::temp_dir().join("fulcrum-ppl-sample.txt");
+    std::fs::write(&f, "раз два три четыре пять шесть").unwrap();
+    let arg = format!("@{}", f.display());
+    let o = run(&["ppl", path.to_str().unwrap(), &arg]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    assert!(stdout(&o).contains("perplexity: "), "{}", stdout(&o));
+
+    // без текста — ошибка ввода (exit 2), с битым @файлом — exit 1
+    let o = run(&["ppl", path.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "stdout: {}", stdout(&o));
+    let o = run(&["ppl", path.to_str().unwrap(), "@/nonexistent/текст.txt"]);
+    assert_eq!(o.status.code(), Some(1), "stdout: {}", stdout(&o));
+}
+
+#[test]
+fn ppl_is_identical_on_cpu_and_hip_path() {
+    // «то же число» на разных бэкендах — главное обещание метрики.
+    // GPU здесь поддельный (stub libamdhip64.so), но проводка настоящая.
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let path = model("cli-ppl-parity");
+    let text = "Привет, мир! Это проверка качества.";
+    let cpu = run(&["ppl", path.to_str().unwrap(), text]);
+    assert!(cpu.status.success(), "stderr: {}", stderr(&cpu));
+
+    let hsaco = std::env::temp_dir().join(format!("fulcrum-ppl-stub-{}.hsaco", std::process::id()));
+    std::fs::write(&hsaco, b"FULCRUM-STUB-HSACO").unwrap();
+    let gpu = Command::new(BIN)
+        .args(["ppl", path.to_str().unwrap(), text, "--backend", "hip"])
+        .env("FULCRUM_HIP_LIB", &lib)
+        .env("FULCRUM_HIP_MODULE", &hsaco)
+        .output()
+        .expect("не удалось запустить бинарник");
+
+    // без скомпилированного HIP-ядра стенд всё равно есть: заглушка считает
+    // честный y = W·x, поэтому числа обязаны совпасть
+    if !gpu.status.success() {
+        panic!("HIP-путь упал: {}", stderr(&gpu));
+    }
+    let cpu_ppl = stdout(&cpu)
+        .lines()
+        .find(|l| l.starts_with("perplexity: "))
+        .map(|l| l.to_string());
+    let gpu_ppl = stdout(&gpu)
+        .lines()
+        .find(|l| l.starts_with("perplexity: "))
+        .map(|l| l.to_string());
+    assert_eq!(cpu_ppl, gpu_ppl, "perplexity зависит от бэкенда!");
+    assert!(stdout(&gpu).contains("бэкенд hip"), "{}", stdout(&gpu));
+}
+
+#[test]
+fn ppl_is_listed_in_help() {
+    assert!(stdout(&run(&["--help"])).contains("fulcrum ppl"));
+}
