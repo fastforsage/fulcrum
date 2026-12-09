@@ -12,6 +12,7 @@ env:
 
 jobs:
   image:
+    name: образ (runtime, с GPU)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -28,6 +29,13 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # Версия для тега берётся из Cargo.toml, а не из головы: один источник
+      # правды. Тег `0.1.0` — «текущая версия», он переезжает вместе с main;
+      # прибить образ навсегда можно по `sha-<короткий>`.
+      - name: версия из Cargo.toml
+        id: ver
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d\" -f2)" >> "$GITHUB_OUTPUT"
+
       - name: теги и метки
         id: meta
         uses: docker/metadata-action@v5
@@ -35,19 +43,27 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=${{ steps.ver.outputs.version }}
             type=ref,event=branch
             type=ref,event=pr
             type=sha,prefix=sha-,format=short
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
+      # target обязателен: последняя стадия в Dockerfile — `tiny` (alpine, без
+      # dlopen), и без него в Docker Hub уехал бы образ, в котором GPU не
+      # работает в принципе. По умолчанию публикуем `runtime`.
       - name: build + push
         id: build
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: runtime
           # на PR образ не пушим, а загружаем в демон: нужно для smoke-проверки
           push: ${{ github.event_name != 'pull_request' }}
+          # buildx не разрешает push и load одновременно: на PR загружаем в
+          # демон (для smoke), на main пушим и в smoke тянем обратно — так
+          # проверяется ровно то, что уехало в Docker Hub
           load: ${{ github.event_name == 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -59,10 +75,11 @@ jobs:
       # отвечает /health и /api/stats, отдаёт страницу и корректно ругается на
       # отсутствующий GGUF. Именно это видит пользователь в `docker run`.
       - name: "smoke: контейнер стартует и отвечает"
-        if: github.event_name == 'pull_request'
         run: |
           image="$(echo '${{ steps.meta.outputs.tags }}' | head -n1)"
           echo "образ: $image"
+          # на main образ уже в реестре — тянем его, чтобы проверить публикацию
+          if [ "${{ github.event_name }}" != "pull_request" ]; then docker pull "$image"; fi
           docker run -d --name fulcrum-smoke -p 8090:8090 "$image" serve 0.0.0.0:8090
           trap 'docker logs fulcrum-smoke || true; docker rm -f fulcrum-smoke || true' EXIT
 
@@ -96,6 +113,56 @@ jobs:
             || { echo "health-команда не работает" >&2; exit 1; }
 
           echo "smoke ok: образ живой"
+
+  # Тот же Dockerfile, но цель `tiny` (alpine + musl static, ~9 МБ): монитор и
+  # CPU-инференс на слабом железе. Отдельный тег `-tiny`, чтобы никто не взял
+  # его вместо GPU-образа по ошибке.
+  tiny:
+    name: образ tiny (CPU, без GPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: hub login
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: версия и sha
+        id: ver
+        run: |
+          echo "version=$(grep -m1 '^version' Cargo.toml | cut -d\" -f2)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Теги только raw: у `tiny` свой набор имён, чтобы он никогда не совпал с
+      # тегом GPU-образа (`tiny` вместо `latest`, `tiny-sha-…` вместо `sha-…`).
+      - name: теги
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=tiny,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=tiny-${{ steps.ver.outputs.version }}
+            type=raw,value=tiny-sha-${{ steps.ver.outputs.sha }}
+
+      - name: build + push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: tiny
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   # Образ, собранный БЕЗ docker build (scripts/mkimage.py): именно такой файл
   # отдают пользователю, когда на машине нет демона. Здесь он же грузится в
