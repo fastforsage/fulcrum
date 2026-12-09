@@ -495,26 +495,26 @@ pub fn run(args: Vec<String>) {
 
     if json {
         let items: Vec<String> = checks.iter().map(|c| c.json()).collect();
-        println!("{{\"checks\":[{}],\"summary\":\"{}\"}}", items.join(","), esc(&summary(&checks)));
+        out!("{{\"checks\":[{}],\"summary\":\"{}\"}}", items.join(","), esc(&summary(&checks)));
     } else {
-        println!("Fulcrum doctor — что работает, а что нет\n");
+        out!("Fulcrum doctor — что работает, а что нет\n");
         for c in &checks {
-            println!("{}", c.line());
+            out!("{}", c.line());
             if let Some(fix) = &c.fix {
                 if c.level != Level::Ok {
-                    println!("             └─ {fix}");
+                    out!("             └─ {fix}");
                 }
             }
         }
-        println!("\n{}", summary(&checks));
+        out!("\n{}", summary(&checks));
         let bad: Vec<&Check> = checks.iter().filter(|c| c.level == Level::Bad).collect();
         if !bad.is_empty() {
-            println!("\nБез этого генерации не будет:");
+            out!("\nБез этого генерации не будет:");
             for c in bad {
-                println!("  · {}", c.title);
+                out!("  · {}", c.title);
             }
         }
-        println!(
+        out!(
             "\nПодробнее: `fulcrum inspect <файл>.gguf --ctx 8192`, `fulcrum devices`, docs/DEPLOY.md §6"
         );
     }

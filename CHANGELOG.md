@@ -26,6 +26,10 @@
 
 ### Исправлено
 
+- **`fulcrum doctor | head` больше не паникует.** В диагностике был `println!`,
+  а он в Rust падает на закрытом пайпе («failed printing to stdout: Broken
+  pipe»); теперь вывод идёт через тот же EPIPE-безопасный макрос, что у
+  `inspect`, и это закреплено тестом.
 - **Сборка образа на docker без BuildKit.** `RUN --mount=type=cache` требовал
   BuildKit, и на старом docker сборка падала на седьмом шаге
   («the --mount option requires BuildKit»). Кэш-маунты убраны: зависимостей у
