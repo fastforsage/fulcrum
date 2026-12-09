@@ -113,7 +113,10 @@ if [ "$BUILD" -eq 1 ]; then
   · своя база: ROCM_BASE=... ./scripts/gfx906-up.sh
 TXT
         fi
-        echo "→ сборка fulcrum:gfx906 (10–20 мин)"
+        echo "→ сборка fulcrum:gfx906 (10–20 мин; кэш первый раз не поможет)"
+        if ! docker buildx version >/dev/null 2>&1; then
+            echo "  (buildx нет — собираем legacy-билдером; это нормально, просто медленнее)"
+        fi
         ./scripts/build-image.sh --target gfx906 --tag fulcrum:gfx906 --build-arg "ROCM_BASE=$ROCM_BASE"
     fi
 fi

@@ -46,6 +46,15 @@ command -v docker >/dev/null || {
     exit 1
 }
 
+# BuildKit даёт кэш и параллельные стадии; нет его (старый docker без buildx) —
+# спокойно собираем legacy-билдером: в Dockerfile ни одной BuildKit-фичи не
+# осталось (был `RUN --mount=type=cache`, из-за которого сборка падала).
+BUILDKIT_NOTE="legacy-билдер"
+if docker buildx version >/dev/null 2>&1; then
+    export DOCKER_BUILDKIT=1
+    BUILDKIT_NOTE="BuildKit"
+fi
+
 case "$TARGET" in
     runtime) BASE_NOTE="Debian 12, glibc, dlopen → GPU (--backend hip) возможен" ;;
     tiny)    BASE_NOTE="alpine, статический musl → только CPU и монитор (dlopen нет)" ;;
@@ -54,7 +63,7 @@ case "$TARGET" in
     *) echo "неизвестная цель: $TARGET (runtime|tiny|gfx906|ext)" >&2; exit 2 ;;
 esac
 
-echo "→ сборка $TAG (цель $TARGET: $BASE_NOTE)"
+echo "→ сборка $TAG (цель $TARGET: $BASE_NOTE; $BUILDKIT_NOTE)"
 docker build --target "$TARGET" --tag "$TAG" \
     --label "org.opencontainers.image.version=${TAG#*:}" \
     ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \

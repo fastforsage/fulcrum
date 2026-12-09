@@ -1,5 +1,12 @@
 # syntax=docker/dockerfile:1
 #
+# ВАЖНО: ни одного `RUN --mount=type=cache` — он требует BuildKit, а на многих
+# хостах стоит старый docker с legacy-билдером, и сборка падает на первом же
+# шаге («the --mount option requires BuildKit»). И не жалко: внешних
+# зависимостей у проекта нет (только std и path-крейты), `cargo build` не
+# ходит в сеть, а полная пересборка — минуты. Кому нужны инкрементальные
+# пересборки — buildx; `scripts/build-image.sh` включает его, если он есть.
+#
 # Fulcrum в докере. Три цели сборки:
 #
 #   docker build -t fulcrum:dev .                  # цель по умолчанию: runtime
@@ -44,10 +51,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked \
+RUN cargo build --release --locked \
  && cp target/release/fulcrum /usr/local/bin/fulcrum \
  && strip /usr/local/bin/fulcrum || true
 
@@ -61,10 +65,7 @@ RUN apk add --no-cache musl-dev
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked \
+RUN cargo build --release --locked \
  && cp target/release/fulcrum /usr/local/bin/fulcrum \
  && strip /usr/local/bin/fulcrum || true
 

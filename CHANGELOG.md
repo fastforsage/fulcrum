@@ -7,6 +7,14 @@
 
 ## [Unreleased]
 
+### Исправлено
+
+- **Сборка образа на docker без BuildKit.** `RUN --mount=type=cache` требовал
+  BuildKit, и на старом docker сборка падала на седьмом шаге
+  («the --mount option requires BuildKit»). Кэш-маунты убраны: зависимостей у
+  проекта нет, `cargo build` не ходит в сеть, а `scripts/build-image.sh`
+  включает BuildKit, только если buildx действительно есть.
+
 ### Добавлено
 
 - **MI50 одной командой:** `./scripts/gfx906-up.sh` — проверки железа, gid групп
