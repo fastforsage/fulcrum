@@ -216,10 +216,24 @@ jobs:
   # Такой прогон ловит BuildKit-only фичи в Dockerfile: `RUN --mount=type=cache`
   # однажды прошёл все остальные jobs (там есть setup-buildx) и упал у человека
   # на 7-м шаге с «the --mount option requires BuildKit».
+  # Быстрая проверка на каждом PR: инструкции, которых legacy-билдер не знает.
+  dockerfile-lint:
+    name: Dockerfile без BuildKit (статика)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Dockerfile совместим с legacy-билдером
+        run: ./scripts/tests/dockerfile-legacy.sh
+
   legacy:
     name: образ без BuildKit (старый docker)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Настоящая сборка legacy-билдером занимает ~16 минут (cargo с LTO), поэтому
+    # на каждом PR её не гоняем: статика ловит BuildKit-only инструкции за
+    # секунды, а полная сборка идёт на main и по кнопке. Метка `docker` на PR
+    # включает и её.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'docker')
+    timeout-minutes: 40
     env:
       DOCKER_BUILDKIT: "0"
     steps:
