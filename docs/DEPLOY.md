@@ -280,6 +280,11 @@ docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
   fastforsage/fulcrum:latest devices
 ```
 
+Важно: ROCm с хоста почти всегда ссылается ещё и на библиотеки хост-дистрибутива
+(`libfmt.so.12`, `libdrm.so.2`, …). В образе Debian их нет — движок скажет «нет
+зависимости …», а не «не найдена». Именно поэтому вариант A — для проверки, а
+рабочий путь — B (`--target gfx906`): там ROCm и её зависимости из одного образа.
+
 `docker cp` копирует симлинки как есть — если внутри образа `libamdhip64.so`
 указывает на абсолютный путь вида `/opt/rocm/lib/libamdhip64.so.7`, после
 копирования в `/opt/rocm-gfx906` он станет битым (`devices` так и скажет:
@@ -484,6 +489,7 @@ PPL на `tests/data/ppl-sample.txt` — **568.9945**. На другом жел�
 | `libamdhip64.so: cannot open shared object file` | не смонтирован `/opt/rocm` или не задан путь | `-v /opt/rocm:/opt/rocm:ro -e FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so` |
 | `devices`: «libamdhip64.so не найдена», хотя `/opt/rocm` смонтирован | сообщение старое и скрывало причину; теперь движок печатает настоящий `dlerror` с подсказкой | пересоберите/обновите образ (`docker pull`) и повторите; если причина не ясна — `docker run --rm --entrypoint sh -v /opt/rocm:/opt/rocm:ro <образ> -c 'ls -l /opt/rocm/lib/libamdhip64*; ldd /opt/rocm/lib/libamdhip64.so.7 \| grep -i "not found"'` |
 | «version `GLIBC_2.3x' not found» | ROCm собран под более новую glibc, чем в `runtime`-образе (Debian 12 = 2.36) | собрать образ на базе своей ROCm: `docker build --target gfx906 -t fulcrum:gfx906 .`, затем `docker-compose.gfx906.yml` |
+| «libfmt.so.12: cannot open shared object file» (или другой `lib*` не из ROCm) | ROCm собрана под хост-дистрибутив и тянет его библиотеки; в образе Debian их нет. `ldd` **на хосте** этого не покажет — он видит хостовые пути | быстрый опыт: `ldd /opt/rocm/lib/libamdhip64.so.7 \| grep fmt` → смонтировать найденный файл (`-v /usr/lib64/libfmt.so.12:/usr/lib64/libfmt.so.12:ro`); надёжно: `docker build --target gfx906` |
 | «libhsa-runtime64.so.1: cannot open shared object file» | у `libamdhip64.so` не находятся её собственные зависимости (`/opt/rocm/lib` не в путях загрузчика) | `-e LD_LIBRARY_PATH=/opt/rocm/lib` |
 | `error while loading shared libraries: libdrm.so.2` | в минимальном слое нет `libdrm` (см. §5) | собрать через `docker build` (там `libdrm2`) или `-v /usr/lib/x86_64-linux-gnu/libdrm.so.2:/usr/lib/x86_64-linux-gnu/libdrm.so.2:ro` |
 | `devices` печатает «GPU-путь выключен» даже с ROCm | образ собран как `tiny` (musl static) | взять цель `runtime` — статический бинарь не умеет `dlopen` |
