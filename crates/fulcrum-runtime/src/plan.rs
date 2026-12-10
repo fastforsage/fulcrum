@@ -77,6 +77,13 @@ pub struct ModelFacts {
     pub n_kv_layers: usize,
     /// Сколько слоёв с линейным вниманием (gated delta net).
     pub n_linear_layers: usize,
+    /// Сколько блоков в хвосте файла — MTP/nextn (спекулятивные головы).
+    ///
+    /// Это полноценные декодер-блоки (внимание + MoE), но в основном проходе
+    /// они не считаются. Если принять их за линейные слои, раскладка «30
+    /// линейных + 11 полных» превращается в «31 + 10» — и KV считается не на
+    /// тех слоях.
+    pub n_mtp_layers: usize,
     /// Байт рекуррентного состояния всех линейных слоёв (f32): свёртка + S.
     pub linear_state_bytes: u64,
 }
@@ -170,6 +177,8 @@ impl ModelFacts {
         f.n_experts_total = f.n_layers * f.n_expert;
 
         // --- гибрид: какие слои держат KV, какие — состояние DeltaNet ---
+        let n_mtp = num("nextn_predict_layers").unwrap_or(0) as usize;
+        f.n_mtp_layers = n_mtp.min(f.n_layers);
         let d_conv = num("ssm.conv_kernel").unwrap_or(0) as usize;
         let head_v = num("ssm.state_size").unwrap_or(0) as usize;
         let n_v = num("ssm.time_step_rank").unwrap_or(0) as usize;
@@ -196,7 +205,11 @@ impl ModelFacts {
                 ),
                 _ => None,
             };
-            for i in 0..f.n_layers {
+            // MTP-блоки всегда с полным вниманием (llama.cpp: «MTP layers are
+            // dense attention-only and must be flagged non-recurrent»), поэтому
+            // правило «каждый N-й» применяется только к стволу.
+            let trunk = f.n_layers - f.n_mtp_layers;
+            for i in 0..trunk {
                 let linear = match &recur {
                     Some(r) => r.get(i).copied().unwrap_or(false),
                     None => (i + 1) % interval as usize != 0,
@@ -208,6 +221,7 @@ impl ModelFacts {
                     f.n_kv_layers += 1;
                 }
             }
+            f.n_kv_layers += f.n_mtp_layers; // у MTP-блока свой KV
         } else {
             f.n_kv_layers = f.n_layers;
         }
@@ -632,6 +646,7 @@ mod tests {
             expert_bytes: (1.85 * 1e6) as u64,
             n_kv_layers: 41,
             n_linear_layers: 0,
+            n_mtp_layers: 0,
             linear_state_bytes: 0,
             n_experts_total: 41 * 256,
             file_bytes: (23.7 * 1e9) as u64,
@@ -780,6 +795,7 @@ mod doc_numbers {
             expert_bytes: (1.85 * 1e6) as u64,
             n_kv_layers: 41,
             n_linear_layers: 0,
+            n_mtp_layers: 0,
             linear_state_bytes: 0,
             n_experts_total: 41 * 256,
             file_bytes: (23.7 * 1e9) as u64,

@@ -123,6 +123,12 @@ pub fn unsupported_arch(arch: &str) -> Option<&'static str> {
              пока нет",
         );
     }
+    if hit("inkling") {
+        return Some(
+            "зацикленное ядро (12 слоёв по три прохода), два вида внимания и таблица \
+             относительных позиций вместо RoPE — граф другой",
+        );
+    }
     if hit("bert") || hit("nomic") || hit("jina") {
         return Some("энкодер без авторегрессионного выхода");
     }
@@ -291,6 +297,27 @@ impl Verdict {
 /// Считается по шапке: веса не читаются, поэтому 26-гигабайтный файл
 /// проверяется мгновенно. Нужен, чтобы не гадать по имени архитектуры —
 /// у новых моделей (`qwen3.6`, MTP-головы, vision-тензоры) решает раскладка.
+/// Почему файл не грузится — от этого зависит, что с ним делать дальше.
+///
+/// Разница практическая: «другой граф» — это работа для нас (написать граф),
+/// «формат не читаем» — наша дыра в деквантовании, «битая шапка» — проблема
+/// файла. Смешивать их в один счётчик значит врать в итоговой строке.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectKind {
+    /// Файл грузится — отказа нет.
+    None,
+    /// Архитектура известна, но её граф мы не считаем (qwen35moe, gemma…).
+    OtherGraph,
+    /// Архитектура незнакома и шапка не по нашей схеме (inkling2_loop…).
+    ForeignHeader,
+    /// Архитектура наша, но раскладки тензоров не хватает.
+    MissingTensors,
+    /// Раскладка наша, формат весов — нет.
+    BadQuants,
+    /// В файле нет того, без чего не начать: `general.architecture` и т.п.
+    BrokenHeader,
+}
+
 #[derive(Debug, Clone)]
 pub struct LayoutReport {
     pub arch: String,
@@ -305,6 +332,8 @@ pub struct LayoutReport {
     /// Тензоры, которые нам не нужны: MTP-головы, vision, прочее.
     pub extra: Vec<String>,
     pub verdict: Verdict,
+    /// Причина отказа крупным планом (None — файл грузится).
+    pub kind: RejectKind,
 }
 
 /// Тензоры, которые нужны нашему графу, живут в `contract.rs`: там же они
@@ -316,8 +345,21 @@ pub fn check_layout(g: &GgufFile) -> LayoutReport {
     let cfg = match LlamaConfig::from_gguf(g) {
         Ok(c) => c,
         Err(e) => {
+            let arch = g.str_meta("general.architecture").unwrap_or("?").to_string();
+            // Знакомый по имени, но чужой граф — это «нет графа», а не «файл битый».
+            let kind = if unsupported_arch(&arch).is_some() {
+                RejectKind::OtherGraph
+            } else if KNOWN_ARCHS.contains(&arch.as_str()) {
+                RejectKind::BrokenHeader
+            } else {
+                RejectKind::ForeignHeader
+            };
+            let msg = match kind {
+                RejectKind::OtherGraph => e,
+                _ => format!("шапка не по нашей схеме: {e} (arch «{arch}»)"),
+            };
             return LayoutReport {
-                arch: g.str_meta("general.architecture").unwrap_or("?").to_string(),
+                arch,
                 note: None,
                 n_layers: 0,
                 n_expert: 0,
@@ -325,8 +367,9 @@ pub fn check_layout(g: &GgufFile) -> LayoutReport {
                 missing: Vec::new(),
                 bad_quants: Vec::new(),
                 extra: Vec::new(),
-                verdict: Verdict::Reject(e),
-            }
+                verdict: Verdict::Reject(msg),
+                kind,
+            };
         }
     };
 
@@ -398,6 +441,14 @@ pub fn check_layout(g: &GgufFile) -> LayoutReport {
         ));
     }
 
+    let kind = if !missing.is_empty() {
+        RejectKind::MissingTensors
+    } else if !bad_quants.is_empty() {
+        RejectKind::BadQuants
+    } else {
+        RejectKind::None
+    };
+
     let verdict = if !missing.is_empty() {
         Verdict::Reject(format!(
             "нет тензоров: {} — раскладка не наша ({} слой, arch «{}»)",
@@ -427,6 +478,7 @@ pub fn check_layout(g: &GgufFile) -> LayoutReport {
         bad_quants,
         extra,
         verdict,
+        kind,
     }
 }
 
