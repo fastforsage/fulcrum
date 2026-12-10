@@ -733,13 +733,28 @@ fn scan_separates_missing_graph_from_broken_files() {
     let dir = std::env::temp_dir().join(format!("fulcrum-scan-kind-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // гибрид qwen3.5: архитектура знакома по имени, графа нет
+    // гибрид qwen3.5 без нужных тензоров: граф есть, но файл не его раскладки
     let hybrid = GgufBuilder::new()
         .meta("general.architecture", MetaVal::Str("qwen35moe".into()))
         .meta("qwen35moe.block_count", MetaVal::U32(41))
+        .meta("qwen35moe.embedding_length", MetaVal::U32(8))
+        .meta("qwen35moe.attention.head_count", MetaVal::U32(2))
+        .meta("qwen35moe.ssm.conv_kernel", MetaVal::U32(2))
+        .meta("qwen35moe.ssm.group_count", MetaVal::U32(1))
+        .meta("qwen35moe.ssm.time_step_rank", MetaVal::U32(2))
+        .meta("qwen35moe.ssm.state_size", MetaVal::U32(4))
+        .meta("qwen35moe.ssm.inner_size", MetaVal::U32(8))
         .tensor_f32("token_embd.weight", &[8, 4], &vec![0f32; 32])
         .write("scan-kind-hybrid");
     std::fs::copy(&hybrid, dir.join("hybrid.gguf")).unwrap();
+
+    // qwen4: графа нет вовсе — сюда же попадает «другой граф» по имени
+    let qwen4 = GgufBuilder::new()
+        .meta("general.architecture", MetaVal::Str("qwen4exp".into()))
+        .meta("qwen4exp.block_count", MetaVal::U32(32))
+        .tensor_f32("token_embd.weight", &[8, 4], &vec![0f32; 32])
+        .write("scan-kind-qwen4");
+    std::fs::copy(&qwen4, dir.join("qwen4.gguf")).unwrap();
 
     // незнакомая архитектура без наших ключей: шапка не по нашей схеме
     let foreign = GgufBuilder::new()
@@ -757,10 +772,14 @@ fn scan_separates_missing_graph_from_broken_files() {
     assert!(o.status.success(), "stderr: {}", stderr(&o));
     let out = stdout(&o);
 
-    assert!(out.contains("hybrid.gguf") && out.contains("гибрид"), "{out}");
+    assert!(out.contains("hybrid.gguf"), "{out}");
+    assert!(
+        out.contains("нужен другой граф: нет blk.0."),
+        "гибрид без своих тензоров должен упираться в раскладку:\n{out}"
+    );
     assert!(out.contains("шапка не по нашей схеме"), "{out}");
     assert!(
-        out.contains("итог: грузится 1, нужен другой граф 2, не читается 0"),
+        out.contains("итог: грузится 1, нужен другой граф 3, не читается 0"),
         "итог должен сходиться со строками:\n{out}"
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-326%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-333%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -556,7 +556,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**327 проверок** (326 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
+**334 проверки** (333 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`

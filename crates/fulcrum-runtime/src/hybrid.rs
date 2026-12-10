@@ -1,0 +1,814 @@
+//! Гибридное внимание Qwen3.5 MoE (`qwen35moe`) — граф целиком.
+//!
+//! Устройство взято из llama.cpp (`src/models/qwen35moe.cpp`,
+//! `llama-model.cpp`), а не угадано по именам тензоров:
+//!
+//! * 40 блоков ствола: 30 с **линейным вниманием** (gated delta net, состояние
+//!   вместо KV) и 10 с полным, каждый 4-й; плюс 1 блок MTP в хвосте файла;
+//! * у полного внимания проекция Q выдаёт сразу **q и гейт** (`[2·n_head·head]`),
+//!   per-head RMS-нормы q и k, IMRoPE по 64 из 256 измерений и
+//!   `attn ⊙ sigmoid(gate)` на выходе;
+//! * у линейного — `attn_qkv` (q + k + v одним куском), отдельный `attn_gate`
+//!   (это z), несвёрнутые `ssm_alpha`/`ssm_beta`, свёртка ядром 4, L2-нормы,
+//!   delta-правило и gated RMS-норма (математика — `crate::deltanet`);
+//! * FFN — 256 экспертов top-8 плюс **общий эксперт** под скалярным
+//!   sigmoid-гейтом; считается от `post_attention_norm` — `ffn_norm` в файле нет.
+//!
+//! Почему отдельный граф, а не ветка в `llama.rs`: у слоёв другое число
+//! тензоров и другой смысл `attn_q`, поэтому «одна формула на всё» тут
+//! означала бы ветвления в каждом втором выражении.
+
+use std::sync::Arc;
+
+use crate::backend::{Backend, Gemv};
+use crate::deltanet::{self, DeltaCfg, DeltaState, DeltaWeights};
+use crate::llama::{self, ModelData, Weight};
+
+/// Разобранная шапка гибрида.
+#[derive(Debug, Clone)]
+pub struct HybridConfig {
+    pub arch: String,
+    pub d: usize,
+    pub n_layers: usize,
+    /// Блоки MTP в хвосте файла (`nextn_predict_layers`).
+    pub n_mtp: usize,
+    pub n_heads: usize,
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub ctx: usize,
+    pub vocab: usize,
+    pub n_expert: usize,
+    pub n_used: usize,
+    pub d_ff_exp: usize,
+    pub d_ff_shexp: usize,
+    /// «Полное внимание каждый N-й слой».
+    pub interval: usize,
+    pub delta: DeltaCfg,
+}
+
+impl HybridConfig {
+    pub fn from_gguf(g: &fulcrum_gguf::GgufFile) -> Result<Self, String> {
+        use fulcrum_gguf::Value;
+        let arch = g
+            .str_meta("general.architecture")
+            .ok_or("в GGUF нет general.architecture")?
+            .to_string();
+        let num = |k: &str| -> Option<u64> {
+            match g.metadata.get(&format!("{arch}.{k}")) {
+                Some(Value::U32(v)) => Some(*v as u64),
+                Some(Value::U64(v)) => Some(*v),
+                Some(Value::I32(v)) if *v > 0 => Some(*v as u64),
+                _ => None,
+            }
+        };
+        let f32m = |k: &str| -> Option<f32> {
+            match g.metadata.get(&format!("{arch}.{k}")) {
+                Some(Value::F32(v)) => Some(*v),
+                Some(Value::F64(v)) => Some(*v as f32),
+                _ => None,
+            }
+        };
+        let need = |k: &str| -> Result<usize, String> {
+            num(k)
+                .map(|v| v as usize)
+                .ok_or_else(|| format!("нет {arch}.{k}"))
+        };
+
+        let d = need("embedding_length")?;
+        let n_layers_all = need("block_count")?;
+        let n_mtp = num("nextn_predict_layers").unwrap_or(0) as usize;
+        let n_layers = n_layers_all.saturating_sub(n_mtp);
+        let n_heads = need("attention.head_count")?;
+        let n_kv = num("attention.head_count_kv").unwrap_or(n_heads as u64) as usize;
+        let head_dim = num("attention.key_length").unwrap_or((d / n_heads) as u64) as usize;
+        let rope_dim = num("rope.dimension_count").unwrap_or(head_dim as u64) as usize;
+
+        let n_k = need("ssm.group_count")?;
+        let n_v = need("ssm.time_step_rank")?;
+        let head_k = num("ssm.state_size").unwrap_or(128) as usize;
+        let inner = need("ssm.inner_size")?;
+
+        Ok(Self {
+            delta: DeltaCfg {
+                d_conv: need("ssm.conv_kernel")?,
+                n_k,
+                n_v,
+                head_k,
+                head_v: inner / n_v.max(1),
+            },
+            d,
+            n_layers,
+            n_mtp,
+            n_heads,
+            n_kv,
+            head_dim,
+            rope_dim,
+            rope_base: f32m("rope.freq_base").unwrap_or(10_000.0),
+            eps: f32m("attention.layer_norm_rms_epsilon").unwrap_or(1e-6),
+            ctx: num("context_length").unwrap_or(4096) as usize,
+            vocab: num("vocab_size").unwrap_or(0) as usize,
+            n_expert: num("expert_count").unwrap_or(0) as usize,
+            n_used: num("expert_used_count").unwrap_or(0) as usize,
+            d_ff_exp: num("expert_feed_forward_length").unwrap_or(0) as usize,
+            d_ff_shexp: num("expert_shared_feed_forward_length").unwrap_or(0) as usize,
+            interval: num("full_attention_interval").unwrap_or(4) as usize,
+            arch,
+        })
+    }
+
+    /// Слой с линейным вниманием? MTP-блоки сюда не входят: они всегда полные.
+    pub fn is_linear(&self, il: usize) -> bool {
+        il < self.n_layers && (il + 1) % self.interval.max(1) != 0
+    }
+
+    pub fn q_dim(&self) -> usize {
+        self.n_heads * self.head_dim
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.n_kv * self.head_dim
+    }
+}
+
+pub enum Attn {
+    Linear(LinearAttn),
+    Full(FullAttn),
+}
+
+pub struct LinearAttn {
+    pub wqkv: Weight,
+    pub wgate: Weight,
+    pub wbeta: Weight,
+    pub walpha: Weight,
+    pub wout: Weight,
+    pub w: DeltaWeights,
+}
+
+pub struct FullAttn {
+    /// q и гейт одной матрицей: `[d, 2·q_dim]`.
+    pub wq: Weight,
+    pub wk: Weight,
+    pub wv: Weight,
+    pub wout: Weight,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+}
+
+pub struct MoeWeights {
+    pub gate_inp: Weight,
+    pub gate: Weight,
+    pub up: Weight,
+    pub down: Weight,
+    /// Общий эксперт: скалярный гейт `[d]`, затем SwiGLU.
+    pub shexp_gate_inp: Option<Vec<f32>>,
+    pub shexp_gate: Option<Weight>,
+    pub shexp_up: Option<Weight>,
+    pub shexp_down: Option<Weight>,
+}
+
+pub struct Layer {
+    pub attn_norm: Vec<f32>,
+    pub post_attn_norm: Vec<f32>,
+    pub attn: Attn,
+    pub moe: MoeWeights,
+}
+
+/// Блок MTP: `concat(enorm(emb), hnorm(h))` → `eh_proj` → полный блок → голова.
+pub struct MtpBlock {
+    pub eh_proj: Weight,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub head_norm: Vec<f32>,
+    pub layer: Layer,
+}
+
+/// Всё, что меняется от токена к токену.
+pub struct HybridState {
+    /// KV только у слоёв с полным вниманием: `[n_full][ctx][n_kv·head]`.
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    /// Состояние линейных слоёв (свёртка + матрица S).
+    pub delta: Vec<DeltaState>,
+    pub pos: usize,
+}
+
+pub struct HybridModel {
+    pub cfg: HybridConfig,
+    pub layers: Vec<Layer>,
+    pub mtp: Option<MtpBlock>,
+    pub tok_embd: Weight,
+    pub output: Weight,
+    pub output_norm: Vec<f32>,
+    pub state: HybridState,
+    data: Arc<ModelData>,
+    backend: Box<dyn Backend>,
+}
+
+/// Только чтение: данные файла и бэкенд. Отдельный тип нужен, чтобы можно было
+/// одновременно держать веса (`&self.layers`) и править состояние
+/// (`&mut self.state`) — у полей заимствование независимое.
+struct Ctx<'a> {
+    data: &'a [u8],
+    backend: &'a dyn Backend,
+}
+
+impl Ctx<'_> {
+    fn gemv(&self, w: &Weight, x: &[f32], y: &mut [f32]) {
+        let start = w.abs_offset;
+        let rows = &self.data[start..start + w.nbytes()];
+        let g = Gemv {
+            name: &w.name,
+            dtype: w.dtype,
+            rows,
+            row_bytes: w.row_bytes,
+            n_out: w.out_dim,
+            x,
+        };
+        if let Err(e) = self.backend.gemv(&g, y) {
+            eprintln!("gemv: {e}");
+            y.iter_mut().take(w.out_dim).for_each(|v| *v = f32::NAN);
+        }
+    }
+}
+
+fn rms(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let mut ss = 0f32;
+    for v in x {
+        ss += v * v;
+    }
+    let inv = 1.0 / (ss / x.len().max(1) as f32 + eps).sqrt();
+    for i in 0..x.len() {
+        out[i] = x[i] * inv * w.get(i).copied().unwrap_or(1.0);
+    }
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn softmax(xs: &mut [f32]) {
+    let mut mx = f32::NEG_INFINITY;
+    for &v in xs.iter() {
+        if v > mx {
+            mx = v;
+        }
+    }
+    let mut sum = 0f32;
+    for v in xs.iter_mut() {
+        *v = (*v - mx).exp();
+        sum += *v;
+    }
+    if sum > 0.0 {
+        for v in xs.iter_mut() {
+            *v /= sum;
+        }
+    }
+}
+
+fn top_k(p: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
+    let mut idx: Vec<usize> = (0..p.len()).collect();
+    idx.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap_or(std::cmp::Ordering::Equal));
+    idx.truncate(k.min(p.len()));
+    let w: Vec<f32> = idx.iter().map(|&i| p[i]).collect();
+    (idx, w)
+}
+
+fn embed_row(w: &Weight, data: &[u8], token: u32, out: &mut [f32]) {
+    let start = w.abs_offset + token as usize * w.row_bytes;
+    if start + w.row_bytes > data.len() {
+        out.iter_mut().for_each(|v| *v = f32::NAN);
+        return;
+    }
+    let row = &data[start..start + w.row_bytes];
+    if crate::backend::dequant_row(w.dtype, row, out).is_err() {
+        out.iter_mut().for_each(|v| *v = f32::NAN);
+    }
+}
+
+/// Полное внимание: q+гейт одной матрицей, per-head нормы, IMRoPE, гейт.
+#[allow(clippy::too_many_arguments)]
+fn full_attn(
+    cfg: &HybridConfig,
+    ctx: &Ctx<'_>,
+    f: &FullAttn,
+    h: &[f32],
+    pos: usize,
+    slot: usize,
+    kcache: &mut [f32],
+    vcache: &mut [f32],
+) -> Vec<f32> {
+    let d = cfg.d;
+    let dh = cfg.head_dim;
+    let qdim = cfg.q_dim();
+    let kv = cfg.kv_dim();
+
+    let mut qg = vec![0f32; qdim * 2];
+    ctx.gemv(&f.wq, h, &mut qg);
+    let mut k = vec![0f32; kv];
+    let mut v = vec![0f32; kv];
+    ctx.gemv(&f.wk, h, &mut k);
+    ctx.gemv(&f.wv, h, &mut v);
+
+    // q и гейт идут парами по головам: [q_head0, gate_head0, q_head1, …]
+    let mut q = vec![0f32; qdim];
+    let mut gate = vec![0f32; qdim];
+    for hd in 0..cfg.n_heads {
+        q[hd * dh..(hd + 1) * dh].copy_from_slice(&qg[hd * 2 * dh..hd * 2 * dh + dh]);
+        gate[hd * dh..(hd + 1) * dh].copy_from_slice(&qg[hd * 2 * dh + dh..(hd + 1) * 2 * dh]);
+    }
+
+    llama::head_rms_norm(&mut q, &f.q_norm, cfg.n_heads, dh, cfg.eps);
+    llama::head_rms_norm(&mut k, &f.k_norm, cfg.n_kv, dh, cfg.eps);
+    // Для текста все оси MRoPE одинаковы, поэтому interleaved-MRoPE с секциями
+    // [11,11,10,0] — это обычный NeoX по `rope_dim` из `head_dim`.
+    llama::rope_neox(&mut q, cfg.n_heads, dh, cfg.rope_dim, pos, cfg.rope_base);
+    llama::rope_neox(&mut k, cfg.n_kv, dh, cfg.rope_dim, pos, cfg.rope_base);
+
+    let stride = cfg.ctx * kv;
+    let base = slot * stride + pos * kv;
+    kcache[base..base + kv].copy_from_slice(&k);
+    vcache[base..base + kv].copy_from_slice(&v);
+
+    let group = (cfg.n_heads / cfg.n_kv.max(1)).max(1);
+    let scale = 1.0 / (dh as f32).sqrt();
+    let mut out = vec![0f32; qdim];
+    let mut scores = vec![0f32; pos + 1];
+    for hd in 0..cfg.n_heads {
+        let kvh = hd / group;
+        let qoff = hd * dh;
+        for t in 0..=pos {
+            let koff = slot * stride + t * kv + kvh * dh;
+            let mut acc = 0f32;
+            for i in 0..dh {
+                acc += q[qoff + i] * kcache[koff + i];
+            }
+            scores[t] = acc * scale;
+        }
+        softmax(&mut scores);
+        for i in 0..dh {
+            let mut acc = 0f32;
+            for t in 0..=pos {
+                let voff = slot * stride + t * kv + kvh * dh;
+                acc += scores[t] * vcache[voff + i];
+            }
+            out[qoff + i] = acc * sigmoid(gate[qoff + i]);
+        }
+    }
+    let mut y = vec![0f32; d];
+    ctx.gemv(&f.wout, &out, &mut y);
+    y
+}
+
+/// Линейное внимание: `attn_qkv` (q+k+v), `attn_gate` (z), alpha/beta отдельно.
+fn linear_attn(
+    cfg: &HybridConfig,
+    ctx: &Ctx<'_>,
+    l: &LinearAttn,
+    h: &[f32],
+    state: &mut DeltaState,
+) -> Vec<f32> {
+    let dc = &cfg.delta;
+    let mut qkv = vec![0f32; dc.conv_dim()];
+    ctx.gemv(&l.wqkv, h, &mut qkv);
+    let mut z = vec![0f32; dc.value_dim()];
+    ctx.gemv(&l.wgate, h, &mut z);
+    let mut beta = vec![0f32; dc.n_v];
+    let mut alpha = vec![0f32; dc.n_v];
+    ctx.gemv(&l.wbeta, h, &mut beta);
+    ctx.gemv(&l.walpha, h, &mut alpha);
+
+    let out = deltanet::step(dc, &l.w, &qkv, &z, &beta, &alpha, cfg.eps, state);
+    let mut y = vec![0f32; cfg.d];
+    ctx.gemv(&l.wout, &out, &mut y);
+    y
+}
+
+/// MoE: top-k экспертов по softmax + общий эксперт под скалярным sigmoid-гейтом.
+fn moe_ffn(cfg: &HybridConfig, ctx: &Ctx<'_>, m: &MoeWeights, h: &[f32]) -> Vec<f32> {
+    let d = cfg.d;
+    let mut out = vec![0f32; d];
+
+    if cfg.n_expert > 0 && cfg.n_used > 0 {
+        let mut probs = vec![0f32; cfg.n_expert];
+        ctx.gemv(&m.gate_inp, h, &mut probs);
+        softmax(&mut probs);
+        let (idx, wts) = top_k(&probs, cfg.n_used);
+        let mut g = vec![0f32; cfg.d_ff_exp];
+        let mut u = vec![0f32; cfg.d_ff_exp];
+        let mut act = vec![0f32; cfg.d_ff_exp];
+        let mut de = vec![0f32; d];
+        for (&e, &wt) in idx.iter().zip(wts.iter()) {
+            ctx.gemv(&m.gate.expert(e, cfg.n_expert), h, &mut g);
+            ctx.gemv(&m.up.expert(e, cfg.n_expert), h, &mut u);
+            for i in 0..cfg.d_ff_exp {
+                act[i] = silu(g[i]) * u[i];
+            }
+            ctx.gemv(&m.down.expert(e, cfg.n_expert), &act, &mut de);
+            for i in 0..d {
+                out[i] += wt * de[i];
+            }
+        }
+    }
+
+    if let (Some(gi), Some(wg), Some(wu), Some(wd)) = (
+        &m.shexp_gate_inp,
+        &m.shexp_gate,
+        &m.shexp_up,
+        &m.shexp_down,
+    ) {
+        let mut gs = vec![0f32; cfg.d_ff_shexp];
+        let mut us = vec![0f32; cfg.d_ff_shexp];
+        ctx.gemv(wg, h, &mut gs);
+        ctx.gemv(wu, h, &mut us);
+        let mut act = vec![0f32; cfg.d_ff_shexp];
+        for i in 0..cfg.d_ff_shexp {
+            act[i] = silu(gs[i]) * us[i];
+        }
+        let mut ds = vec![0f32; d];
+        ctx.gemv(wd, &act, &mut ds);
+        let mut gate = 0f32;
+        for i in 0..d.min(gi.len()) {
+            gate += gi[i] * h[i];
+        }
+        let gate = sigmoid(gate);
+        for i in 0..d {
+            out[i] += gate * ds[i];
+        }
+    }
+    out
+}
+
+impl HybridModel {
+    /// Загрузить модель с диска (mmap, веса не копируются).
+    pub fn load(path: &std::path::Path, backend: Box<dyn Backend>) -> Result<Self, String> {
+        let g = fulcrum_gguf::GgufFile::open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let data = ModelData::open(path)?;
+        Self::assemble(&g, Arc::new(data), backend)
+    }
+
+    pub fn from_gguf_with_backend(
+        g: &fulcrum_gguf::GgufFile,
+        data: Arc<ModelData>,
+        backend: Box<dyn Backend>,
+    ) -> Result<Self, String> {
+        Self::assemble(g, data, backend)
+    }
+
+    fn assemble(
+        g: &fulcrum_gguf::GgufFile,
+        data: Arc<ModelData>,
+        backend: Box<dyn Backend>,
+    ) -> Result<Self, String> {
+        let cfg = HybridConfig::from_gguf(g)?;
+        let ctx = Ctx { data: &data, backend: &*backend };
+
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for il in 0..cfg.n_layers {
+            layers.push(load_layer(g, &ctx, &cfg, il)?);
+        }
+
+        // Блок MTP лежит сразу после ствола: `blk.{n_layers}`.
+        let mut mtp = None;
+        if cfg.n_mtp > 0 {
+            let il = cfg.n_layers;
+            let has = |n: &str| g.tensors.iter().any(|t| t.name == format!("blk.{il}.{n}"));
+            if has("nextn.eh_proj.weight") {
+                mtp = Some(MtpBlock {
+                    eh_proj: llama::load_weight(g, &format!("blk.{il}.nextn.eh_proj.weight"))?,
+                    enorm: llama::load_f32(g, &data, &format!("blk.{il}.nextn.enorm.weight"))?,
+                    hnorm: llama::load_f32(g, &data, &format!("blk.{il}.nextn.hnorm.weight"))?,
+                    head_norm: if has("nextn.shared_head_norm.weight") {
+                        llama::load_f32(g, &data, &format!("blk.{il}.nextn.shared_head_norm.weight"))?
+                    } else {
+                        llama::load_f32(g, &data, "output_norm.weight")?
+                    },
+                    layer: load_layer(g, &ctx, &cfg, il)?,
+                });
+            }
+        }
+
+        let tok_embd = llama::load_weight(g, "token_embd.weight")?;
+        let output = if g.tensors.iter().any(|t| t.name == "output.weight") {
+            llama::load_weight(g, "output.weight")?
+        } else {
+            tok_embd.clone()
+        };
+        let output_norm = llama::load_f32(g, &data, "output_norm.weight")?;
+
+        let n_full = (0..cfg.n_layers).filter(|&il| !cfg.is_linear(il)).count()
+            + usize::from(mtp.is_some());
+        let kv_len = n_full.max(1) * cfg.ctx * cfg.kv_dim();
+        let delta = (0..cfg.n_layers)
+            .filter(|&il| cfg.is_linear(il))
+            .map(|_| DeltaState::new(&cfg.delta))
+            .collect();
+
+        Ok(Self {
+            cfg,
+            layers,
+            mtp,
+            tok_embd,
+            output,
+            output_norm,
+            state: HybridState {
+                k: vec![0.0; kv_len],
+                v: vec![0.0; kv_len],
+                delta,
+                pos: 0,
+            },
+            data,
+            backend,
+        })
+    }
+
+    pub fn vocab(&self) -> usize {
+        self.cfg.vocab
+    }
+
+    /// Сколько KV-слотов (слоёв с полным вниманием + MTP-блок).
+    pub fn n_kv_slots(&self) -> usize {
+        (0..self.cfg.n_layers).filter(|&il| !self.cfg.is_linear(il)).count()
+            + usize::from(self.mtp.is_some())
+    }
+
+    /// Пересоздать состояние под новый контекст.
+    pub fn set_ctx(&mut self, ctx: usize) {
+        if self.cfg.ctx == ctx {
+            return;
+        }
+        self.cfg.ctx = ctx;
+        let len = self.n_kv_slots().max(1) * ctx * self.cfg.kv_dim();
+        self.state.k = vec![0.0; len];
+        self.state.v = vec![0.0; len];
+        self.reset();
+    }
+
+    pub fn n_linear_layers(&self) -> usize {
+        self.state.delta.len()
+    }
+
+    pub fn reset(&mut self) {
+        self.state.pos = 0;
+        self.state.k.iter_mut().for_each(|v| *v = 0.0);
+        self.state.v.iter_mut().for_each(|v| *v = 0.0);
+        for s in &mut self.state.delta {
+            s.reset();
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    pub fn backend_stats(&self) -> Option<String> {
+        self.backend.stats_line()
+    }
+
+    fn ctx(&self) -> Ctx<'_> {
+        Ctx { data: &self.data, backend: &*self.backend }
+    }
+
+    /// Один токен в позиции `pos`. Логиты по всему словарю.
+    pub fn forward(&mut self, token: u32, pos: usize) -> Vec<f32> {
+        self.forward_with_hidden(token, pos).0
+    }
+
+    /// То же, но вместе со скрытым состоянием после `output_norm` — оно нужно
+    /// MTP-голове как «h» следующего черновика.
+    pub fn forward_with_hidden(&mut self, token: u32, pos: usize) -> (Vec<f32>, Vec<f32>) {
+        let cfg = &self.cfg;
+        let d = cfg.d;
+        let eps = cfg.eps;
+        let ctx = Ctx { data: &self.data, backend: &*self.backend };
+
+        let mut x = vec![0f32; d];
+        embed_row(&self.tok_embd, &self.data, token, &mut x);
+
+        let mut kv_slot = 0usize;
+        let mut linear_slot = 0usize;
+        for li in 0..cfg.n_layers {
+            let layer = &self.layers[li];
+            let mut h = vec![0f32; d];
+            rms(&x, &layer.attn_norm, eps, &mut h);
+
+            let attn_out = match &layer.attn {
+                Attn::Linear(l) => {
+                    let out = linear_attn(cfg, &ctx, l, &h, &mut self.state.delta[linear_slot]);
+                    linear_slot += 1;
+                    out
+                }
+                Attn::Full(f) => {
+                    let out = full_attn(
+                        cfg,
+                        &ctx,
+                        f,
+                        &h,
+                        pos,
+                        kv_slot,
+                        &mut self.state.k,
+                        &mut self.state.v,
+                    );
+                    kv_slot += 1;
+                    out
+                }
+            };
+            for i in 0..d {
+                x[i] += attn_out[i];
+            }
+
+            let mut h2 = vec![0f32; d];
+            rms(&x, &layer.post_attn_norm, eps, &mut h2);
+            let ffn = moe_ffn(cfg, &ctx, &layer.moe, &h2);
+            for i in 0..d {
+                x[i] += ffn[i];
+            }
+        }
+
+        let mut h = vec![0f32; d];
+        rms(&x, &self.output_norm, eps, &mut h);
+        let mut logits = vec![0f32; self.output.out_dim.max(1)];
+        ctx.gemv(&self.output, &h, &mut logits);
+        logits.truncate(cfg.vocab.max(1));
+        self.state.pos = pos + 1;
+        (logits, h)
+    }
+
+    /// Маршрутизация слоя — для диагностики (какие эксперты выбраны).
+    pub fn route(&self, il: usize, h: &[f32]) -> Option<(Vec<usize>, Vec<f32>)> {
+        let m = &self.layers.get(il)?.moe;
+        if self.cfg.n_expert == 0 {
+            return None;
+        }
+        let ctx = self.ctx();
+        let mut p = vec![0f32; self.cfg.n_expert];
+        ctx.gemv(&m.gate_inp, h, &mut p);
+        softmax(&mut p);
+        Some(top_k(&p, self.cfg.n_used))
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Черновик от MTP-головы: скрытое состояние последнего принятого токена и
+    /// эмбеддинг следующего токена. Возвращает логиты (дальше — argmax или
+    /// сэмплер, и проверка через `crate::spec`).
+    ///
+    /// Порядок из llama.cpp `graph_mtp`: `hnorm(h)` ∥ `enorm(emb(t))` →
+    /// `eh_proj` → полный блок → `shared_head_norm` → LM-голова (`output`).
+    pub fn mtp_logits(&mut self, hidden: &[f32], next_token: u32, pos: usize) -> Option<Vec<f32>> {
+        let blk = self.mtp.as_ref()?;
+        let cfg = &self.cfg;
+        let d = cfg.d;
+        let ctx = Ctx { data: &self.data, backend: &*self.backend };
+
+        let mut h_norm = vec![0f32; d];
+        rms(hidden, &blk.hnorm, cfg.eps, &mut h_norm);
+        let mut e = vec![0f32; d];
+        embed_row(&self.tok_embd, &self.data, next_token, &mut e);
+        let mut e_norm = vec![0f32; d];
+        rms(&e, &blk.enorm, cfg.eps, &mut e_norm);
+
+        let mut cat = vec![0f32; 2 * d];
+        cat[..d].copy_from_slice(&e_norm);
+        cat[d..].copy_from_slice(&h_norm);
+        let mut cur = vec![0f32; d];
+        ctx.gemv(&blk.eh_proj, &cat, &mut cur);
+
+        let inp_sa = cur.clone();
+        let mut h1 = vec![0f32; d];
+        rms(&cur, &blk.layer.attn_norm, cfg.eps, &mut h1);
+        let f = match &blk.layer.attn {
+            Attn::Full(f) => f,
+            Attn::Linear(_) => return None,
+        };
+        let stride = (cfg.ctx * cfg.kv_dim()).max(1);
+        let slot = (self.state.k.len() / stride).saturating_sub(1);
+        let attn = full_attn(cfg, &ctx, f, &h1, pos, slot, &mut self.state.k, &mut self.state.v);
+        for i in 0..d {
+            cur[i] += attn[i] + inp_sa[i];
+        }
+        let mut h2 = vec![0f32; d];
+        rms(&cur, &blk.layer.post_attn_norm, cfg.eps, &mut h2);
+        let ffn = moe_ffn(cfg, &ctx, &blk.layer.moe, &h2);
+        for i in 0..d {
+            cur[i] += ffn[i];
+        }
+
+        let mut hn = vec![0f32; d];
+        rms(&cur, &blk.head_norm, cfg.eps, &mut hn);
+        let mut logits = vec![0f32; self.output.out_dim.max(1)];
+        ctx.gemv(&self.output, &hn, &mut logits);
+        logits.truncate(cfg.vocab.max(1));
+        Some(logits)
+    }
+}
+
+/// Загрузить тензор под любым из имён-кандидатов.
+///
+/// В GGUF часть тензоров лежит без суффикса `.weight` (`blk.0.ssm_a`), часть —
+/// с ним (`blk.0.ssm_conv1d.weight`). Гадать по имени нельзя, поэтому пробуем
+/// оба варианта и в ошибке перечисляем, что искали.
+fn w_of(g: &fulcrum_gguf::GgufFile, cands: &[String]) -> Result<Weight, String> {
+    for c in cands {
+        if g.tensors.iter().any(|t| &t.name == c) {
+            return llama::load_weight(g, c);
+        }
+    }
+    Err(format!("нет тензора: {}", cands.join(" или ")))
+}
+
+fn f32_of(
+    g: &fulcrum_gguf::GgufFile,
+    data: &[u8],
+    cands: &[String],
+) -> Result<Vec<f32>, String> {
+    for c in cands {
+        if g.tensors.iter().any(|t| &t.name == c) {
+            return llama::load_f32(g, data, c);
+        }
+    }
+    Err(format!("нет тензора: {}", cands.join(" или ")))
+}
+
+/// Загрузить один слой — ствола или MTP, раскладка у них одна и та же.
+fn load_layer(
+    g: &fulcrum_gguf::GgufFile,
+    ctx: &Ctx<'_>,
+    cfg: &HybridConfig,
+    il: usize,
+) -> Result<Layer, String> {
+    let p = |n: &str| format!("blk.{il}.{n}");
+    let has = |n: &str| g.tensors.iter().any(|t| t.name == p(n));
+    let data: &[u8] = ctx.data;
+
+    // MTP-блок всегда с полным вниманием, даже если номер слоя «линейный»
+    let linear = cfg.is_linear(il) && has("attn_qkv.weight");
+
+    let attn = if linear {
+        Attn::Linear(LinearAttn {
+            wqkv: llama::load_weight(g, &p("attn_qkv.weight"))?,
+            wgate: llama::load_weight(g, &p("attn_gate.weight"))?,
+            wbeta: llama::load_weight(g, &p("ssm_beta.weight"))?,
+            walpha: llama::load_weight(g, &p("ssm_alpha.weight"))?,
+            wout: llama::load_weight(g, &p("ssm_out.weight"))?,
+            w: DeltaWeights {
+                conv1d: f32_of(g, data, &[p("ssm_conv1d.weight"), p("ssm_conv1d")])?,
+                dt_bias: f32_of(g, data, &[p("ssm_dt.bias")])?,
+                a: f32_of(g, data, &[p("ssm_a.weight"), p("ssm_a")])?,
+                norm: f32_of(g, data, &[p("ssm_norm.weight"), p("ssm_norm")])?,
+            },
+        })
+    } else {
+        Attn::Full(FullAttn {
+            wq: llama::load_weight(g, &p("attn_q.weight"))?,
+            wk: llama::load_weight(g, &p("attn_k.weight"))?,
+            wv: llama::load_weight(g, &p("attn_v.weight"))?,
+            wout: llama::load_weight(g, &p("attn_output.weight"))?,
+            q_norm: llama::load_f32(g, data, &p("attn_q_norm.weight"))?,
+            k_norm: llama::load_f32(g, data, &p("attn_k_norm.weight"))?,
+        })
+    };
+
+    let shexp = has("ffn_up_shexp.weight");
+    Ok(Layer {
+        attn_norm: llama::load_f32(g, data, &p("attn_norm.weight"))?,
+        // у гибрида нет ffn_norm: FFN считается от post_attention_norm
+        post_attn_norm: llama::load_f32(g, data, &p("post_attention_norm.weight"))?,
+        attn,
+        moe: MoeWeights {
+            gate_inp: llama::load_weight(g, &p("ffn_gate_inp.weight"))?,
+            gate: llama::load_weight(g, &p("ffn_gate_exps.weight"))?,
+            up: llama::load_weight(g, &p("ffn_up_exps.weight"))?,
+            down: llama::load_weight(g, &p("ffn_down_exps.weight"))?,
+            shexp_gate_inp: if has("ffn_gate_inp_shexp.weight") {
+                Some(f32_of(g, data, &[p("ffn_gate_inp_shexp.weight")])?)
+            } else {
+                None
+            },
+            shexp_gate: if shexp {
+                Some(llama::load_weight(g, &p("ffn_gate_shexp.weight"))?)
+            } else {
+                None
+            },
+            shexp_up: if shexp {
+                Some(llama::load_weight(g, &p("ffn_up_shexp.weight"))?)
+            } else {
+                None
+            },
+            shexp_down: if shexp {
+                Some(llama::load_weight(g, &p("ffn_down_shexp.weight"))?)
+            } else {
+                None
+            },
+        },
+    })
+}

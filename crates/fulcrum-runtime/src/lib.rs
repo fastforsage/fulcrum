@@ -13,6 +13,8 @@ pub mod sysinfo;
 pub mod plan;
 pub mod hip;
 pub mod deltanet;
+pub mod hybrid;
+pub mod model;
 pub mod spec;
 pub mod llama;
 
