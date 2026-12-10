@@ -360,6 +360,45 @@ static void dq_iq4_xs(const unsigned char *src, float *dst, int n) {
 }
 
 /* Q4_K: 6-битные шкалы и минимумы — как k_scale_min в gemv_f32.hip */
+/* Контракт аргумента-структуры `QuantSet` (см. gemv_quant_set в gemv_f32.hip).
+ *
+ * Заглушка получает `kernelParams` — массив указателей на значения аргументов.
+ * Для аргумента-структуры `params[0]` указывает на саму структуру (по значению),
+ * а не на указатель на неё: здесь раньше читали лишний уровень косвенности,
+ * повторяя ту же ошибку, что и хост, — и оба «соглашались» друг с другом.
+ *
+ * Заодно проверяем поля: мусор в них означает, что аргумент передан не по
+ * контракту, и лучше вернуть ошибку запуска, чем уронить карту. */
+static int quant_set_of(void *const *params, const char **base_out, int *n_mat_out,
+                        int *n_in_out, int *dtype_out, int *row_bytes_out) {
+    const char *base = (const char *)params[0];
+    const int n_mat = *(volatile const int *)params[1];
+    const int n_in = *(volatile const int *)params[2];
+    const int dtype = *(volatile const int *)params[3];
+    const int row_bytes = *(volatile const int *)params[4];
+    if (!base || n_mat <= 0 || n_mat > 16) return 6;
+    if (n_in <= 0 || n_in > (1 << 20) || row_bytes <= 0 || row_bytes > (1 << 20)) return 6;
+    const unsigned char *const *w = (const unsigned char *const *)base;
+    const float *const *x = (const float *const *)(base + 16 * sizeof(void *));
+    float *const *y = (float *const *)(base + 32 * sizeof(void *));
+    const int *n_out = (const int *)(base + 48 * sizeof(void *));
+    const int *first = n_out + 16;
+    int total = 0;
+    for (int m = 0; m < n_mat; m++) {
+        if (!w[m] || !x[m] || !y[m]) return 6;
+        if (n_out[m] <= 0 || n_out[m] > (1 << 20)) return 6;
+        if (first[m] != total) return 6; /* first_block — накопительный */
+        total += (n_out[m] + 3) / 4;
+    }
+    if (first[n_mat] != total) return 6;
+    if (base_out) *base_out = base;
+    if (n_mat_out) *n_mat_out = n_mat;
+    if (n_in_out) *n_in_out = n_in;
+    if (dtype_out) *dtype_out = dtype;
+    if (row_bytes_out) *row_bytes_out = row_bytes;
+    return HIP_SUCCESS;
+}
+
 static void k_scale_min_stub(int j, const unsigned char *q, float *sc, float *m) {
     if (j < 4) {
         *sc = (float)(q[j] & 63);
@@ -416,14 +455,11 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
          * пакет матриц одним запуском. LDS заглушка не эмулирует (копию в
          * разделяемую память делает само ядро), поэтому считает по тем же
          * указателям напрямую — арифметика ровно та, что у одиночного ядра. */
-        const void *set = *(const void *const *)params[0];
-        const int n_mat = *(const int *)params[1];
-        const int n_in = *(const int *)params[2];
-        const int dtype = *(const int *)params[3];
-        const int row_bytes = *(const int *)params[4];
-        if (!set || n_mat <= 0 || n_mat > 16) return 6;
+        const char *base = NULL;
+        int n_mat = 0, n_in = 0, dtype = 0, row_bytes = 0;
+        int rc = quant_set_of(params, &base, &n_mat, &n_in, &dtype, &row_bytes);
+        if (rc != HIP_SUCCESS) return rc;
         /* раскладка struct QuantSet: w[16], x[16], y[16], n_out[16], first_block[17] */
-        const char *base = (const char *)set;
         const unsigned char *const *w = (const unsigned char *const *)base;
         const float *const *x = (const float *const *)(base + 16 * sizeof(void *));
         float *const *y = (float *const *)(base + 32 * sizeof(void *));
@@ -522,12 +558,11 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
 
     if ((long)fn == 7) {
         /* gemv_q4k_i8_set(QuantSet s, n_mat, n_in, dtype, row_bytes) */
-        const void *set = *(const void *const *)params[0];
-        const int n_mat = *(const int *)params[1];
-        const int n_in = *(const int *)params[2];
-        const int row_bytes = *(const int *)params[4];
-        if (!set || n_mat <= 0 || n_mat > 16) return 6;
-        const char *base = (const char *)set;
+        const char *base = NULL;
+        int n_mat = 0, n_in = 0, dtype = 0, row_bytes = 0;
+        int rc = quant_set_of(params, &base, &n_mat, &n_in, &dtype, &row_bytes);
+        if (rc != HIP_SUCCESS) return rc;
+        (void)dtype;
         const unsigned char *const *w = (const unsigned char *const *)base;
         const unsigned char *const *x = (const unsigned char *const *)(base + 16 * sizeof(void *));
         float *const *y = (float *const *)(base + 32 * sizeof(void *));

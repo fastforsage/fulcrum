@@ -1040,13 +1040,18 @@ impl HipBackend {
         }
         args.first_block[n] = blocks;
 
-        let mut p_set = &mut args as *mut SetArgs as *mut std::ffi::c_void;
+        // ВАЖНО: аргумент-структура передаётся **по адресу самой структуры**.
+        // Здесь раньше был адрес переменной-указателя, и ядро читало вместо
+        // `QuantSet` стек вокруг неё: `n_in` приходил мусором (запись в LDS за
+        // границей), а `s.w[m]` — нулём (падение GPU на адресе 0x0). Заглушка
+        // HIP читала те же восемь байт и «соглашалась», поэтому тесты молчали.
+        let p_set = &mut args as *mut SetArgs as *mut std::ffi::c_void;
         let mut p_nmat = n as i32;
         let mut p_in = in_dim as i32;
         let mut p_dtype = dtype as u32 as i32;
         let mut p_row = row_bytes as i32;
         let mut params: [*mut std::ffi::c_void; 5] = [
-            &mut p_set as *mut _ as *mut _,
+            p_set,
             &mut p_nmat as *mut _ as *mut _,
             &mut p_in as *mut _ as *mut _,
             &mut p_dtype as *mut _ as *mut _,

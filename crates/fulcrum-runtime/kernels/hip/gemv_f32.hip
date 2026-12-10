@@ -135,6 +135,11 @@ struct QuantSet {
 extern "C" __global__ void gemv_quant_set(QuantSet s, int n_mat, int n_in, int dtype,
                                           int row_bytes) {
     extern __shared__ float xs[];
+    // Лишние блоки (сетка шире, чем сумма строк) не должны ничего читать:
+    // без этой проверки они бы искали матрицу за пределами `first_block`.
+    if (int(blockIdx.x) >= s.first_block[n_mat]) {
+        return;
+    }
     // К какой матрице относится этот блок: `first_block` — накопительные
     // номера блоков, поэтому поиск линейный, но по ≤16 элементам.
     int m = 0;
@@ -162,6 +167,9 @@ extern "C" __global__ void gemv_quant_set(QuantSet s, int n_mat, int n_in, int d
 // для честного A/B. Пакетирование при этом сохраняется.
 extern "C" __global__ void gemv_quant_set_g(QuantSet s, int n_mat, int n_in, int dtype,
                                             int row_bytes) {
+    if (int(blockIdx.x) >= s.first_block[n_mat]) {
+        return;
+    }
     int m = 0;
     while (m + 1 < n_mat && int(blockIdx.x) >= s.first_block[m + 1]) {
         ++m;
@@ -508,6 +516,10 @@ extern "C" __global__ void gemv_q4k_i8(const unsigned char *__restrict__ w,
 // Тот же счёт, но для пачки матриц: блок находит свою матрицу по `first_block`.
 extern "C" __global__ void gemv_q4k_i8_set(QuantSet s, int n_mat, int n_in,
                                            int dtype, int row_bytes) {
+    (void)dtype;  // Q4_K: раскладка известна из n_in
+    if (int(blockIdx.x) >= s.first_block[n_mat]) {
+        return;
+    }
     int m = 0;
     while (m + 1 < n_mat && int(blockIdx.x) >= s.first_block[m + 1]) {
         ++m;
