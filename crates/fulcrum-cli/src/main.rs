@@ -261,6 +261,16 @@ fn serve(args: Vec<String>) {
         }
     }
 
+    // GPU-only запуск: CPU-путь не предлагаем вовсе. Ошибка — сразу и до модели,
+    // иначе сервер молча поднимется на CPU, а это не то, что просили.
+    if require_gpu() {
+        kind = BackendKind::Hip;
+        if let Err(e) = fulcrum_hip::Hip::load() {
+            eprintln!("GPU обязателен (FULCRUM_REQUIRE_GPU=1), а HIP не загрузился: {e}");
+            std::process::exit(1);
+        }
+    }
+
     let engine = model.map(|path| {
         if !report_contract(&path) {
             std::process::exit(1);
@@ -416,6 +426,15 @@ fn open_hip(hsaco: Option<&str>, vram_mb: Option<usize>) -> Result<HipBackend, S
 
 /// Бэкенд по флагу. `hip` без GPU — ошибка (пользователь попросил явно),
 /// `auto` — откат на CPU с объяснением.
+/// `FULCRUM_REQUIRE_GPU=1|true` — работать только на GPU, без отката на CPU.
+fn require_gpu() -> bool {
+    wants_gpu(std::env::var("FULCRUM_REQUIRE_GPU").ok().as_deref())
+}
+
+fn wants_gpu(v: Option<&str>) -> bool {
+    matches!(v.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("true") | Some("yes"))
+}
+
 fn make_backend(
     kind: BackendKind,
     hsaco: Option<&str>,
@@ -1026,6 +1045,17 @@ fn tokenize(path: &str, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_gpu_flag_is_parsed_strictly() {
+        for on in ["1", "true", "TRUE", " yes "] {
+            assert!(wants_gpu(Some(on)), "{on:?} должно включать GPU-only");
+        }
+        for off in ["", "0", "false", "no", "cpu", "2"] {
+            assert!(!wants_gpu(Some(off)), "{off:?} не должно включать GPU-only");
+        }
+        assert!(!wants_gpu(None), "без переменной живём как раньше");
+    }
 
     fn opts(args: &[&str]) -> GenOpts {
         parse_gen_opts(args.iter().map(|s| s.to_string()).collect())
