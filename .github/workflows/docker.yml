@@ -1,11 +1,19 @@
 name: docker
 
 on:
+  # Образы собираются локально; в CI полная матрица и push в Docker Hub идут
+  # только когда есть что лить: тег `v*` или ручной запуск. Пуш в main больше
+  # не запускает шесть сборок по 15–25 минут — на main остаются тесты (build.yml).
   push:
-    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+# Один прогон на ветку/тег: новый пуш отменяет предыдущий, а не встаёт в очередь
+# за ним (до этого на main висели две сборки подряд по 20+ минут).
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   IMAGE: fastforsage/fulcrum
@@ -14,7 +22,7 @@ jobs:
   image:
     name: образ (runtime, с GPU)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -120,7 +128,7 @@ jobs:
   tiny:
     name: образ tiny (CPU, без GPU)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -170,7 +178,7 @@ jobs:
   ext:
     name: образ ext (свой базовый образ)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
@@ -193,7 +201,7 @@ jobs:
   gfx906:
     name: образ gfx906 (ROCm внутри)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
@@ -233,7 +241,7 @@ jobs:
     # секунды, а полная сборка идёт на main и по кнопке. Метка `docker` на PR
     # включает и её.
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'docker')
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       DOCKER_BUILDKIT: "0"
     steps:
