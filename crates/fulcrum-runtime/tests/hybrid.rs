@@ -436,3 +436,30 @@ fn vocab_falls_back_to_output_matrix() {
     let mut m = m;
     assert_eq!(m.forward(3, 0).len(), VOCAB, "логиты не должны обрезаться");
 }
+
+/// `--ctx` меньше, чем `context_length` в файле: KV под 128K в VRAM не влезает,
+/// а под 4K — влезает. Раньше решение принималось один раз на загрузке, и после
+/// первой неудачи внимание навсегда оставалось на хосте.
+#[test]
+fn set_ctx_reconsiders_gpu_attention() {
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let path = build("hybrid-set-ctx");
+    let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
+    let mut m = HybridModel::load(&path, Box::new(backend)).unwrap();
+
+    // до смены контекста — как решилось на загрузке (в тестовом файле ctx=64)
+    let before = m.gpu_attn;
+    m.set_ctx(16);
+    assert!(m.gpu_attn, "под маленький ctx KV обязан влезть в VRAM");
+    assert!(m.state.k.is_empty(), "хост-копия не нужна, когда KV в VRAM");
+    let _ = before;
+
+    // и обратно можно вернуться, когда контекст перестаёт помещаться
+    let was = m.cfg.ctx;
+    m.set_ctx(was.max(64));
+    assert!(m.gpu_attn, "64 позиции по-прежнему влезают");
+}
