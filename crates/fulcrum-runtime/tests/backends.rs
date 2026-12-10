@@ -291,16 +291,66 @@ fn f32_to_f16_bits(x: f32) -> u16 {
     sign | ((exp as u16) << 10) | mant
 }
 
-/// Модель с настоящими (не нулевыми) весами в Q8_0 — чтобы сравнение HIP и CPU
-/// было содержательным.
-fn synth_q8_0(tag: &str) -> std::path::PathBuf {
+/// Упаковать строку в Q6_K: значения уже целые из [-32, 31], шкала `d = 1`,
+/// все 16 шкал подблоков = 1 — тогда обратное чтение даёт ровно эти значения.
+fn q6_k_row(vals: &[f32]) -> Vec<u8> {
+    assert_eq!(vals.len() % 256, 0);
+    let mut out = Vec::with_capacity(vals.len() / 256 * 210);
+    for chunk in vals.chunks(256) {
+        let q: Vec<i32> = chunk.iter().map(|v| *v as i32 + 32).collect();
+        let mut blk = vec![0u8; 210];
+        for half in 0..2usize {
+            let base = half * 128;
+            for l in 0..32usize {
+                let (q1, q2) = (q[base + l], q[base + l + 32]);
+                let (q3, q4) = (q[base + l + 64], q[base + l + 96]);
+                blk[half * 64 + l] = ((q1 & 0xF) | ((q3 & 0xF) << 4)) as u8;
+                blk[half * 64 + l + 32] = ((q2 & 0xF) | ((q4 & 0xF) << 4)) as u8;
+                let hi = ((q1 >> 4) & 3)
+                    | (((q2 >> 4) & 3) << 2)
+                    | (((q3 >> 4) & 3) << 4)
+                    | (((q4 >> 4) & 3) << 6);
+                blk[128 + half * 32 + l] = hi as u8;
+            }
+            for k in 0..8usize {
+                blk[192 + half * 8 + k] = 1; // шкала подблока
+            }
+        }
+        let one_f16: u16 = 0x3C00;
+        blk[208..210].copy_from_slice(&one_f16.to_le_bytes());
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+/// Модель с настоящими (не нулевыми) весами в квантованном формате — чтобы
+/// сравнение HIP и CPU было содержательным.
+///
+/// `dtype` 8 — Q8_0 (блок 32 значения), 14 — Q6_K (блок 256), поэтому для
+/// Q6_K размерности берутся кратными 256.
+fn synth_quantized(tag: &str, dtype: u32) -> std::path::PathBuf {
     use fulcrum_testkit::{GgufBuilder, MetaVal};
-    let (d, ff, vocab, n_heads, n_kv, n_layers, ctx) = (64usize, 64usize, 32usize, 4usize, 2usize, 2usize, 32usize);
+    let d = if dtype == 14 { 256 } else { 64 };
+    let ff = d;
+    let (vocab, n_heads, n_kv, n_layers, ctx) = (32usize, 4usize, 2usize, 2usize, 32usize);
     let dh = d / n_heads;
     let val = |n: usize, seed: f32| -> Vec<f32> {
-        (0..n).map(|i| (((i as f32 + 1.0) * seed).sin()) * 0.5).collect()
+        let raw: Vec<f32> = (0..n).map(|i| (((i as f32 + 1.0) * seed).sin()) * 0.5).collect();
+        if dtype == 14 {
+            // Q6_K здесь кодирует только целые из [-32, 31]
+            raw.iter().map(|v| (v * 20.0).round()).collect()
+        } else {
+            raw
+        }
     };
-    let w = |n: usize, seed: f32| q8_0_row(&val(n, seed));
+    let w = |n: usize, seed: f32| {
+        let v = val(n, seed);
+        if dtype == 14 {
+            q6_k_row(&v)
+        } else {
+            q8_0_row(&v)
+        }
+    };
 
     let mut b = GgufBuilder::new()
         .meta("general.architecture", MetaVal::Str("llama".into()))
@@ -317,32 +367,32 @@ fn synth_q8_0(tag: &str) -> std::path::PathBuf {
             "tokenizer.ggml.tokens",
             MetaVal::StrArray((0..vocab).map(|i| format!("t{i}")).collect()),
         )
-        .tensor_raw("token_embd.weight", &[d as u64, vocab as u64], 8, w(d * vocab, 0.1))
+        .tensor_raw("token_embd.weight", &[d as u64, vocab as u64], dtype, w(d * vocab, 0.1))
         .tensor_f32("output_norm.weight", &[d as u64], &vec![1.0f32; d])
-        .tensor_raw("output.weight", &[d as u64, vocab as u64], 8, w(d * vocab, 0.2));
+        .tensor_raw("output.weight", &[d as u64, vocab as u64], dtype, w(d * vocab, 0.2));
 
     for il in 0..n_layers {
         let p = |n: &str| format!("blk.{il}.{n}");
         b = b
             .tensor_f32(&p("attn_norm.weight"), &[d as u64], &vec![1.0f32; d])
             .tensor_f32(&p("ffn_norm.weight"), &[d as u64], &vec![1.0f32; d])
-            .tensor_raw(&p("attn_q.weight"), &[d as u64, d as u64], 8, w(d * d, 0.3 + il as f32))
+            .tensor_raw(&p("attn_q.weight"), &[d as u64, d as u64], dtype, w(d * d, 0.3 + il as f32))
             .tensor_raw(
                 &p("attn_k.weight"),
                 &[d as u64, (n_kv * dh) as u64],
-                8,
+                dtype,
                 w(d * n_kv * dh, 0.4 + il as f32),
             )
             .tensor_raw(
                 &p("attn_v.weight"),
                 &[d as u64, (n_kv * dh) as u64],
-                8,
+                dtype,
                 w(d * n_kv * dh, 0.5 + il as f32),
             )
-            .tensor_raw(&p("attn_output.weight"), &[d as u64, d as u64], 8, w(d * d, 0.6 + il as f32))
-            .tensor_raw(&p("ffn_gate.weight"), &[d as u64, ff as u64], 8, w(d * ff, 0.7 + il as f32))
-            .tensor_raw(&p("ffn_up.weight"), &[d as u64, ff as u64], 8, w(d * ff, 0.8 + il as f32))
-            .tensor_raw(&p("ffn_down.weight"), &[ff as u64, d as u64], 8, w(d * ff, 0.9 + il as f32));
+            .tensor_raw(&p("attn_output.weight"), &[d as u64, d as u64], dtype, w(d * d, 0.6 + il as f32))
+            .tensor_raw(&p("ffn_gate.weight"), &[d as u64, ff as u64], dtype, w(d * ff, 0.7 + il as f32))
+            .tensor_raw(&p("ffn_up.weight"), &[d as u64, ff as u64], dtype, w(d * ff, 0.8 + il as f32))
+            .tensor_raw(&p("ffn_down.weight"), &[ff as u64, d as u64], dtype, w(d * ff, 0.9 + il as f32));
     }
     b.write(tag)
 }
@@ -356,7 +406,7 @@ fn hip_quant_kernel_matches_cpu_on_q8_0_weights() {
     let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
     let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
 
-    let path = synth_q8_0("hip-q8-parity");
+    let path = synth_quantized("hip-q8-parity", 8);
     let mut cpu = LlamaModel::load(&path).unwrap();
     let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
 
@@ -365,5 +415,29 @@ fn hip_quant_kernel_matches_cpu_on_q8_0_weights() {
         let b = gpu.eval_tokens(prompt);
         let diff = max_rel_diff(&a, &b);
         assert!(diff < 1e-6, "Q8_0: HIP и CPU разошлись на {prompt:?}: {diff:e}");
+    }
+}
+
+/// Q6_K: блок 210 байт на 256 значений, `d` на смещении 208. Раскладка
+/// `ql/qh/sc` должна совпадать с `dequant_q6_k` байт-в-байт, иначе 35B-модель
+/// посчитается тихо неправильно.
+#[test]
+fn hip_quant_kernel_matches_cpu_on_q6_k_weights() {
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
+
+    let path = synth_quantized("hip-q6k-parity", 14);
+    let mut cpu = LlamaModel::load(&path).unwrap();
+    let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
+
+    for prompt in [&[3u32, 17, 42][..], &[7, 2][..]] {
+        let a = cpu.eval_tokens(prompt);
+        let b = gpu.eval_tokens(prompt);
+        let diff = max_rel_diff(&a, &b);
+        assert!(diff < 1e-6, "Q6_K: HIP и CPU разошлись на {prompt:?}: {diff:e}");
     }
 }
