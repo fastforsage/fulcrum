@@ -1018,7 +1018,7 @@ fn generate(path: &str, args: Vec<String>) {
     if o.mlock {
         match model.lock_weights(false) {
             Some(rep) => eprintln!("{}", rep.describe()),
-            None => eprintln!("--mlock: для гибридного графа прижатие весов пока не сделано — пропускаю"),
+            None => eprintln!("--mlock: прижать нечего (в файле нет матриц экспертов)"),
         }
     }
 

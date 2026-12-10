@@ -680,6 +680,52 @@ impl HybridModel {
         self.backend.vram_used()
     }
 
+    /// Диапазоны байт матриц экспертов (`gate`/`up`/`down` каждого MoE-слоя,
+    /// включая MTP-блок) — для `mlock`.
+    pub fn expert_ranges(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut push = |m: &MoeWeights| {
+            for w in [&m.gate, &m.up, &m.down] {
+                out.push((w.abs_offset, w.nbytes()));
+            }
+        };
+        for l in &self.layers {
+            push(&l.moe);
+        }
+        if let Some(b) = &self.mtp {
+            push(&b.layer.moe);
+        }
+        out
+    }
+
+    /// Все веса файла (один диапазон): фиксировать так 23 ГБ — только если RAM
+    /// действительно хватает.
+    pub fn all_ranges(&self) -> Vec<(usize, usize)> {
+        vec![(0, self.data.len())]
+    }
+
+    /// Прижать экспертов в RAM. 23.7-гигабайтная модель в 16 ГиБ VRAM не
+    /// влезает, и без этого вытесненные эксперты приезжают с диска на каждом
+    /// токене — именно это restrata называет «0 Б/с с диска».
+    pub fn lock_experts(&self) -> crate::mlock::Report {
+        self.lock_ranges(&self.expert_ranges())
+    }
+
+    /// Прижать весь файл модели.
+    pub fn lock_all(&self) -> crate::mlock::Report {
+        let ranges = self.all_ranges();
+        self.lock_ranges(&ranges)
+    }
+
+    fn lock_ranges(&self, ranges: &[(usize, usize)]) -> crate::mlock::Report {
+        if ranges.is_empty() {
+            return crate::mlock::Report::default();
+        }
+        // сначала просим ядро подтянуть страницы, потом фиксируем — как в llama
+        crate::mlock::willneed(self.data.as_ptr(), ranges);
+        crate::mlock::lock_ranges(self.data.as_ptr(), ranges)
+    }
+
     pub fn backend_stats(&self) -> Option<String> {
         self.backend.stats_line()
     }
