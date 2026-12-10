@@ -641,7 +641,7 @@ fn ppl(path: &str, args: Vec<String>) {
     };
     drop(g);
 
-    let ids = match tok.encode_prefixed(&text, true) {
+    let ids = match tok.encode_prefixed(&text, tok.add_bos_token) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ошибка токенизации: {e}");
@@ -750,7 +750,7 @@ fn generate(path: &str, args: Vec<String>) {
         prompt = "Once upon a time".to_string();
     }
 
-    let mut ids = match tok.encode_prefixed(&prompt, true) {
+    let mut ids = match tok.encode_prefixed(&prompt, tok.add_bos_token) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ошибка токенизации: {e}");
@@ -977,7 +977,7 @@ fn tokenize(path: &str, text: &str) {
         }
     };
 
-    out!("vocab:    {} (type spm)", tok.vocab_size());
+    out!("vocab:    {} (type {})", tok.vocab_size(), tok.kind());
     out!("bos/eos:  {:?} / {:?}", tok.bos_id, tok.eos_id);
     out!("ids:      {}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
     out!(

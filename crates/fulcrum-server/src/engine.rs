@@ -144,6 +144,11 @@ impl Engine {
 
     /// Токенов в секунду по последней завершённой генерации (`None` — ещё не
     /// было). Считается по времени после загрузки модели, т.е. «горячий» темп.
+    /// Вид словаря (`spm`/`bpe`) — показываем в карточке модели.
+    pub fn tokenizer_kind(&self) -> fulcrum_tokenizer::Kind {
+        self.tok.kind()
+    }
+
     pub fn last_tokens_per_sec(&self) -> Option<f32> {
         let n = self.last_tokens.load(Ordering::Relaxed);
         let us = self.last_micros.load(Ordering::Relaxed);
@@ -165,7 +170,12 @@ impl Engine {
         let mut model = self.model.lock().map_err(|_| "модель занята".to_string())?;
         let ctx = model.cfg.ctx;
         let started = std::time::Instant::now();
-        let mut ids = self.tok.encode_prefixed(prompt, true).map_err(|e| e.to_string())?;
+        // BOS — по метаданным словаря: у BPE-моделей (Qwen) его обычно нет,
+        // у SPM-моделей (llama/mistral) — есть
+        let mut ids = self
+            .tok
+            .encode_prefixed(prompt, self.tok.add_bos_token)
+            .map_err(|e| e.to_string())?;
         if ids.is_empty() {
             ids.push(self.tok.bos_id.unwrap_or(1));
         }
@@ -200,9 +210,13 @@ impl Engine {
             ids.push(next);
             res.completion_tokens += 1;
 
-            // Декодируем весь ответ целиком и выдаём только новый хвост: так
-            // байтовый fallback токенизатора не рвёт UTF-8 на куски.
-            let full = self.tok.decode(&ids);
+            // Декодируем весь ответ целиком и выдаём только новый хвост. Хвост
+            // недописанного UTF-8 символа придерживаем: в BPE кириллическая
+            // буква нередко приходит двумя токенами, и без этого в поток
+            // уходили бы «» вместо буквы.
+            let bytes = self.tok.decode_bytes(&ids);
+            let ready = utf8_ready_len(&bytes);
+            let full = String::from_utf8_lossy(&bytes[..ready]).into_owned();
             if full.len() > emitted_len {
                 let from = common_prefix(&full, &res.text);
                 let piece = full[from..].to_string();
@@ -236,6 +250,29 @@ impl Engine {
 }
 
 /// Длина общего префикса двух строк (по границе символов).
+/// Сколько байт можно безопасно показать: всё, кроме недописанного
+/// многобайтового символа UTF-8 в конце (1–3 байта).
+///
+/// «Недописанный» — это ведущий байт, у которого не хватает продолжений:
+/// так рвётся буква, пришедшая двумя токенами. Прочий мусор не придерживаем,
+/// иначе на синтетических моделях вывод застрял бы навсегда.
+fn utf8_ready_len(bytes: &[u8]) -> usize {
+    let n = bytes.len();
+    for back in 1..=3.min(n) {
+        let tail = &bytes[n - back..];
+        let need = match tail[0] {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => continue, // не ведущий байт — значит, хвост не «начало символа»
+        };
+        if tail.len() < need && tail[1..].iter().all(|b| (0x80..=0xBF).contains(b)) {
+            return n - back;
+        }
+    }
+    n
+}
+
 fn common_prefix(a: &str, b: &str) -> usize {
     let mut n = 0;
     for ((i, ca), (_, cb)) in a.char_indices().zip(b.char_indices()) {
@@ -468,6 +505,20 @@ mod tests {
             }
         }
         assert!(a > 120, "argmax должен выпадать чаще: {a}/200");
+    }
+
+    #[test]
+    fn utf8_tail_is_held_back_until_complete() {
+        // целый текст — показываем всё
+        assert_eq!(utf8_ready_len("hello".as_bytes()), 5);
+        // «я» = 0xD1 0x8F: пришёл только первый байт — ждём
+        assert_eq!(utf8_ready_len(b"hello\xd1"), 5);
+        // пришёл весь символ — показываем
+        assert_eq!(utf8_ready_len(b"hello\xd1\x8f"), 7);
+        // трёхбайтовый символ, пришло два байта
+        assert_eq!(utf8_ready_len(b"\xe2\x9c"), 0);
+        // мусор (не ведущий байт) не придерживаем
+        assert_eq!(utf8_ready_len(b"a\xbf"), 2);
     }
 
     #[test]

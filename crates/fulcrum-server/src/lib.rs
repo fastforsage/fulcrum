@@ -379,7 +379,7 @@ function renderCurrent(){
  if(!m){$("cur-model").innerHTML=`<div class="row bad"><span>сейчас</span><span>модель не загружена — выберите файл ниже</span></div>`;return}
  $("cur-model").innerHTML=
   row("модель",`<b>${esc(m.id)}</b>`)+
-  row("формат",`${m.layers} слоёв · d=${m.d_model} · словарь ${m.vocab} · ctx ${m.ctx}`)+
+  row("формат",`${m.layers} слоёв · d=${m.d_model} · словарь ${m.vocab} (${m.tok==="bpe"?"BPE":"SPM"}) · ctx ${m.ctx}`)+
   row("бэкенд",`${esc(m.backend)} · ${m.threads} поток(ов)`);
 }
 async function loadModels(){

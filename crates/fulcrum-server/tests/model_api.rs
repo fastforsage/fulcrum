@@ -46,6 +46,15 @@ impl Stand {
         ))
     }
 
+    /// POST с JSON-телом (для `/v1/chat/completions`).
+    fn post_body(&self, path: &str, body: &str) -> String {
+        self.raw(&format!(
+            "POST {path} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        ))
+    }
+
     fn raw(&self, req: &str) -> String {
         let mut c = TcpStream::connect(self.addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
@@ -154,4 +163,45 @@ fn bench_switches_between_models() {
     let info = s.get("/api/info");
     assert!(info.contains("\"layers\":1"), "загрузилась MoE-модель: {info}");
     assert!(s.get("/api/bench?n=4").starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn bpe_model_loads_and_generates_text() {
+    // Qwen-подобная модель: словарь gpt2 (BPE). Раньше такие не грузились
+    // вообще — «тип gpt2 не поддерживается».
+    let d = tmpdir("bpe");
+    let src = fulcrum_testkit::Synth::bpe().gguf_bpe().write("api-bpe");
+    std::fs::copy(&src, d.join("qwen-tiny.gguf")).unwrap();
+    let s = Stand::new(d);
+
+    let r = s.post("/api/model/load?file=qwen-tiny.gguf&ctx=32&backend=cpu&threads=2");
+    assert!(r.starts_with("HTTP/1.1 200"), "BPE-модель должна грузиться: {r}");
+    assert!(body(&r).contains("\"ok\":true"), "{r}");
+
+    // замер идёт, то есть токенизатор умеет и encode, и decode
+    let b = s.get("/api/bench?n=8&prompt=Hello%20world");
+    assert!(b.starts_with("HTTP/1.1 200"), "{b}");
+    assert!(body(&b).contains("\"ok\":true"), "{b}");
+
+    // генерация: текст собирается обратно из BPE-байтов, а не остаётся «ĠHello»
+    let e = s.hub.engine().expect("движок после загрузки");
+    let res = e
+        .generate(
+            "Hello world",
+            &fulcrum_server::GenOpts { max_tokens: 8, temperature: 0.0, seed: 1 },
+            |_| true,
+        )
+        .expect("генерация");
+    assert!(res.prompt_tokens >= 2, "промпт закодирован: {}", res.prompt_tokens);
+    // промпт вернулся из токенов ровно тем же текстом — значит байтовая таблица
+    // GPT-2 применяется в обе стороны
+    assert!(res.text.starts_with("Hello world"), "декод промпта: {:?}", res.text);
+    assert!(
+        !res.text.contains('Ġ'),
+        "байтовый алфавит не должен протекать в текст: {:?}",
+        res.text
+    );
+
+    let u = s.post("/api/model/unload");
+    assert!(body(&u).contains("\"unloaded\":true"), "{u}");
 }

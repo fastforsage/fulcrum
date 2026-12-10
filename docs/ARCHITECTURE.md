@@ -13,7 +13,7 @@
 
 | Принцип | Как соблюдается |
 |---|---|
-| **Только Rust std** | В `Cargo.toml` нет ни одной внешней зависимости; HTTP-сервер, JSON, парсер GGUF, SPM-токенизатор — свои |
+| **Только Rust std** | В `Cargo.toml` нет ни одной внешней зависимости; HTTP-сервер, JSON, парсер GGUF, SPM- и BPE-токенизаторы — свои |
 | **Сначала эталон, потом GPU** | CPU-путь полностью рабочий и является эталоном для GPU-ядер: расхождение проверяется числами, а не глазами |
 | **Квантованные веса — на лету** | Файл модели читается целиком в память, но f32-копий матриц нет: GEMV деквантует строку в буфер и сразу считает скалярное произведение |
 | **Один бинарь** | `fulcrum` умеет `inspect / tokenize / generate / logits / tensor / serve`; Docker-образ — тот же бинарь на `scratch`-подобной базе |
@@ -49,7 +49,7 @@
         ▼                             ▼
 ┌─────────────────────────┐   ┌──────────────────────────┐
 │  fulcrum-kernels        │   │  fulcrum-tokenizer       │
-│   quant.rs   деквант    │   │   SPM (SentencePiece)    │
+│   quant.rs   деквант    │   │   SPM / BPE (Qwen, L3)   │
 │   lib.rs     matmul,    │   │   encode/decode,         │
 │              softmax,   │   │   dummy-prefix «▁»       │
 │              rms_norm,  │   └────────────┬─────────────┘
@@ -84,7 +84,7 @@ GPU-бэкенд и появился именно так — внутри `runti
 | Крейт | Файл(ы) | Что делает | Чего не делает |
 |---|---|---|---|
 | `fulcrum-gguf` | `lib.rs` | разбор шапки GGUF v3, метаданные во `Value`, таблица тензоров, `DType` (block/row_bytes), чтение байтов тензора | не деквантует, не знает про архитектуру модели |
-| `fulcrum-tokenizer` | `lib.rs` | SPM: словарь из метаданных, `encode`/`encode_prefixed`/`decode`, работа с `▁` | не считает логиты |
+| `fulcrum-tokenizer` | `lib.rs`, `bpe.rs` | словарь из метаданных, `encode`/`encode_prefixed`/`decode`/`decode_bytes`: SPM (`▁`, longest-match) и BPE (байтовый алфавит, мержи, пре-токенизация) | не считает логиты |
 | `fulcrum-kernels` | `lib.rs`, `quant.rs`, `iq2xxs_tables.rs` | деквант Q2_K/Q4_K/Q5_K/IQ2_XXS, GEMM/softmax/rms_norm/attention/MoE-гейт на f32, таблицы IQ2 | не читает файлы, не держит состояние |
 | `fulcrum-runtime` | `llama.rs`, `backend.rs`, `hip.rs`, `lib.rs` | `LlamaConfig` из метаданных, `Weight`, `LlamaModel`: загрузка, KV-cache, `forward`, `eval_tokens`, сэмплинг; шов бэкендов (`Gemv`, `Backend`, `CpuBackend`) и `HipBackend`; плюс мини-GPT эталон E2 | не парсит CLI-аргументы |
 | `fulcrum-hip` | `lib.rs` | HIP через `dlopen`: устройства, память, модули, запуск ядер; ничего не знает про GGUF | не линкуется с ROCm, не решает, что считать |
@@ -249,14 +249,28 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 
 ## 8. Токенизатор
 
-`fulcrum-tokenizer` — SPM (SentencePiece) из метаданных GGUF:
+`fulcrum-tokenizer` — два вида словарей, тип берётся из `tokenizer.ggml.model`:
+
+**SPM** (`llama`, `spm`, `sentencepiece`):
 
 * словарь и скоры берутся из `tokenizer.ggml.tokens` / `.scores`;
-* модель обязана быть `llama`/`spm` (`tokenizer.ggml.model`);
 * `encode_prefixed(text, add_bos)` подставляет dummy-prefix `▁` — без него
   первое слово распадается в `<unk>`;
-* `decode(ids)` собирает байты и снимает `▁` → пробел;
-* BPE (для не-llama моделей) — задача E1.1, не сделана.
+* не нашли кусок — байтовый фолбэк через `<0xXX>`;
+* `decode(ids)` собирает байты и снимает `▁` → пробел.
+
+**BPE** (`gpt2`) — `bpe.rs`, перенос `llama-vocab.cpp` + `unicode.cpp`:
+
+* байты текста → символы GPT-2 (`bytes_to_unicode`), поэтому в словаре
+  лежат строки вида `Ġthe`;
+* пре-токенизация по `tokenizer.ggml.pre` (gpt2 / llama3 / qwen2 / qwen35 /
+  starcoder); незнакомый тип — gpt2-раскладка как наиболее близкая;
+* мержи из `tokenizer.ggml.merges`: сливаем пару с наименьшим рангом, при
+  равенстве — левую; у `llama3`/`qwen4` (`ignore_merges`) слово берётся целиком;
+* спец-токены (`token_type` 3/4) распознаются в тексте до мержей;
+* `decode`/`decode_bytes` — обратная байтовая таблица; недописанный UTF-8
+  хвост движок придерживает, чтобы кириллическая буква не рвалась на два куска;
+* эталон — `tests/bpe_parity.rs` (id сверяются с `llama_tokenize`).
 
 ---
 
@@ -412,7 +426,7 @@ TcpListener ──► поток на соединение ──► read_reques
 ├── Cargo.toml                 # workspace, MSRV 1.73, без внешних зависимостей
 └── crates/
     ├── fulcrum-gguf/          # читатель GGUF v3            (+ tests/parse.rs)
-    ├── fulcrum-tokenizer/     # SPM                          (+ tests/edges.rs)
+    ├── fulcrum-tokenizer/     # SPM + BPE (+ tests/edges.rs, bpe_parity.rs)
     ├── fulcrum-kernels/       # деквант + CPU-ядра (f32)      (+ tests/golden_dequant.rs)
     ├── fulcrum-runtime/       # forward Llama + KV-cache + бэкенды (+ tests/forward.rs, backends.rs)
     │                          # kernels/hip/gemv_f32.hip — ядро gfx906
