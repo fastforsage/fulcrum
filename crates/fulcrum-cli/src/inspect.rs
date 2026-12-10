@@ -312,9 +312,9 @@ fn print_engine(p: &Plan) {
         "архитектура:  {} — {}",
         f.arch,
         if f.supported_arch {
-            "поддерживается"
+            "граф поддержан"
         } else {
-            "НЕ поддерживается (умеем llama, qwen3, qwen3moe)"
+            "граф НЕ поддержан — это только смета по шапке"
         }
     );
     if f.n_expert > 0 {
@@ -332,6 +332,16 @@ fn print_engine(p: &Plan) {
         );
     } else {
         out!("смесь:        нет — плотная FFN");
+    }
+    if f.n_linear_layers > 0 {
+        out!(
+            "гибрид:       KV на {} слоях, линейное внимание (DeltaNet) на {} — \
+             состояние {:.0} МиБ, KV на 32k токенов всего {:.2} ГиБ",
+            f.n_kv_layers,
+            f.n_linear_layers,
+            f.linear_state_bytes as f64 / (1024.0 * 1024.0),
+            gib(f.kv_bytes(32768, fulcrum_runtime::plan::KvDtype::F32))
+        );
     }
     out!(
         "внимание:     {} голов (kv {}), head_dim {}, контекст модели {}",

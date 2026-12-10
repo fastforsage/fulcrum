@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-308%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-309%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -531,11 +531,17 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 | Тег | Что | Когда |
 |---|---|---|
-| `latest`, `0.1.0` | цель `runtime` (Debian 12, **GPU работает**) | пуш в `main` |
-| `main`, `sha-<короткий>` | тот же образ по ветке/коммиту | каждый пуш |
-| `tiny`, `tiny-0.1.0` | alpine + musl static, ~9 МБ, **без GPU** | пуш в `main` |
+| `latest`, `0.1.0` | цель `runtime` (Debian 12, **GPU работает**) | git-тег `v*` или ручной `workflow_dispatch` |
+| `main`, `sha-<короткий>` | тот же образ по ветке/коммиту | тот же прогон (по тегу/вручную) |
+| `tiny`, `tiny-0.1.0` | alpine + musl static, ~9 МБ, **без GPU** | тот же прогон |
 | `pr-<N>` | pull request (только сборка, без пуша) | PR |
 | `1.2.3`, `1.2` | git-тег `v1.2.3` | тег |
+
+Пуш в `main` образы **не** собирает: это стоило 15–26 минут на каждый мерж и
+копило очередь. На main гоняются только тесты (`build.yml`, ~минута), образы
+собираются локально (`scripts/build-image.sh`) и льются в CI «по готовности» —
+тегом или вручную. У `docker.yml` включён `concurrency: cancel-in-progress`:
+новый прогон отменяет предыдущий.
 
 `latest` собирается из цели `runtime` (`target:` в workflow) — иначе CI брал бы
 последнюю стадию `Dockerfile`, а это `tiny`, где `dlopen` (и значит GPU) не
@@ -550,7 +556,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**309 проверок** (308 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
+**310 проверок** (309 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`

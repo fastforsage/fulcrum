@@ -79,7 +79,7 @@ fn inspect_says_whether_engine_handles_moe() {
     let o = run(&["inspect", path.to_str().unwrap()]);
     assert!(o.status.success(), "stderr: {}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("qwen3moe — поддерживается"), "{out}");
+    assert!(out.contains("qwen3moe — граф поддержан"), "{out}");
     assert!(out.contains("экспертов 4 в слое, 2 на токен"), "{out}");
     assert!(out.contains("head_dim 32"), "{out}");
     assert!(out.contains("все поддержаны"), "{out}");
@@ -152,8 +152,7 @@ fn inspect_reports_unsupported_architecture_and_quant() {
     let o = run(&["inspect", path.to_str().unwrap()]);
     assert!(o.status.success(), "stderr: {}", stderr(&o));
     let out = stdout(&o);
-    assert!(out.contains("deepseek2 — НЕ поддерживается"), "{out}");
-    assert!(out.contains("умеем llama, qwen3, qwen3moe"), "{out}");
+    assert!(out.contains("deepseek2 — граф НЕ поддержан"), "{out}");
 }
 
 #[test]

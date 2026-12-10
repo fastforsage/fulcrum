@@ -68,3 +68,47 @@ fn kv_dtype_changes_only_the_kv_part() {
     let expected = f.kv_bytes(4096, KvDtype::F32) - f.kv_bytes(4096, KvDtype::Q8_0);
     assert_eq!(diff, expected);
 }
+
+/// Гибрид (Qwen3.5/3-Next): KV есть только у слоёв с полным вниманием, у
+/// остальных — рекуррентное состояние DeltaNet. Считать KV на все 40 слоёв
+/// значит завысить память вчетверо и «не оставить места на контекст».
+#[test]
+fn hybrid_counts_kv_only_where_it_exists() {
+    use fulcrum_testkit::{GgufBuilder, MetaVal};
+    let path = GgufBuilder::new()
+        .meta("general.architecture", MetaVal::Str("qwen35moe".into()))
+        .meta("qwen35moe.block_count", MetaVal::U32(40))
+        .meta("qwen35moe.embedding_length", MetaVal::U32(2048))
+        .meta("qwen35moe.attention.head_count", MetaVal::U32(16))
+        .meta("qwen35moe.attention.head_count_kv", MetaVal::U32(2))
+        .meta("qwen35moe.attention.key_length", MetaVal::U32(256))
+        .meta("qwen35moe.context_length", MetaVal::U32(262144))
+        .meta("qwen35moe.full_attention_interval", MetaVal::U32(4))
+        .meta("qwen35moe.ssm.conv_kernel", MetaVal::U32(4))
+        .meta("qwen35moe.ssm.state_size", MetaVal::U32(128))
+        .meta("qwen35moe.ssm.time_step_rank", MetaVal::U32(32))
+        .meta("qwen35moe.ssm.group_count", MetaVal::U32(16))
+        .meta("qwen35moe.ssm.inner_size", MetaVal::U32(4096))
+        .tensor_f32("token_embd.weight", &[2048, 64], &vec![0f32; 2048 * 64])
+        .write("plan-hybrid");
+    let g = fulcrum_gguf::GgufFile::open(&path).expect("шапка");
+    let f = ModelFacts::from_gguf(&g).expect("факты");
+
+    assert_eq!(f.n_layers, 40);
+    assert_eq!(f.n_kv_layers, 10, "полное внимание раз в 4 слоя");
+    assert_eq!(f.n_linear_layers, 30);
+    // состояние: (4-1)*(2*16*128 + 4096) + 128*128*32 floats на слой
+    let per_layer = (3 * (2 * 16 * 128 + 4096) + 128 * 128 * 32) as u64 * 4;
+    assert_eq!(f.linear_state_bytes, per_layer * 30);
+
+    // KV на 8192 токена: только 10 слоёв × 2 головы × 256
+    let kv = f.kv_bytes(8192, KvDtype::F32);
+    assert_eq!(kv, 10 * 8192 * 2 * 256 * 2 * 4);
+
+    let p = Plan::compute(f, PlanOpts { vram_mb: 16384, ram_mb: 65536, ctx: 32768, ..Default::default() });
+    assert!(
+        p.advice.iter().any(|a| a.contains("DeltaNet")),
+        "совет обязан сказать про состояние DeltaNet: {:?}",
+        p.advice
+    );
+}
