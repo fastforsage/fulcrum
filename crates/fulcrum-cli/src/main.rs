@@ -515,6 +515,10 @@ fn bench_quant(
     );
     if backend.is_gpu() {
         out!("транспорт:  {}", backend.stats_line().unwrap_or_default());
+        out!(
+            "активации:  {} (Q4_K; FULCRUM_GEMV_INT8=0 — float-ядро)",
+            backend.activation_format()
+        );
     }
     out!("формат     мкс/вызов   ГБ/с по весам   Гвызовов/с   (проверка)");
     out!("--------------------------------------------------------------");
@@ -595,19 +599,31 @@ fn bench_quant(
         let calls = iters as f64 / secs;
 
         // Сверка с CPU-эталоном: ядро может быть быстрым и неправильным.
+        // Допуск зависит от точности активаций: int8-ядро (q8_1) физически не
+        // может дать 1e-3 на Q4_K — его шум порядка 1e-2, и это ожидаемо.
+        let int8 = backend.activation_format() == "q8_1" && dtype == DType::Q4_K;
+        let tol = if int8 { 2e-2 } else { 1e-3 };
         let cpu = CpuBackend::with_threads(resolve_threads(threads));
         let mut yc = vec![0f32; n_out];
         let check = match cpu.gemv(&g, &mut yc) {
             Ok(()) => {
-                let bad = (0..n_out)
-                    .filter(|&i| {
-                        (yc[i] - y[i]).abs() > 1e-3 * yc[i].abs().max(1.0)
-                    })
-                    .count();
+                let mut bad = 0usize;
+                let mut worst = 0f32;
+                for i in 0..n_out {
+                    let rel = (yc[i] - y[i]).abs() / yc[i].abs().max(1.0);
+                    worst = worst.max(rel);
+                    if rel > tol {
+                        bad += 1;
+                    }
+                }
                 if bad == 0 {
-                    "ok".to_string()
+                    if int8 {
+                        format!("ok, int8 (макс. откл. {worst:.1e})")
+                    } else {
+                        "ok".to_string()
+                    }
                 } else {
-                    format!("{bad} строк расходятся")
+                    format!("{bad} строк расходятся (макс. откл. {worst:.1e})")
                 }
             }
             Err(e) => format!("эталон не посчитал: {e}"),
