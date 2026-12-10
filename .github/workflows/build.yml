@@ -52,6 +52,7 @@ jobs:
           for f in scripts/*.sh scripts/tests/*.sh; do bash -n "$f"; done
           ./scripts/tests/gfx906-up.sh
           ./scripts/tests/rocm-src.sh
+          ./scripts/tests/dockerfile-prune.sh
 
       # doctor обязан досказать до конца даже там, где нет ни карты, ни ROCm:
       # код возврата может быть 1, а вывод — валидный JSON
