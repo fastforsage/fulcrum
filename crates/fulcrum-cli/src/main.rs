@@ -919,6 +919,10 @@ fn generate_loop(
     if model.vram_used() > 0 {
         eprintln!("в VRAM: {:.1} МиБ под веса", model.vram_used() as f64 / (1u64 << 20) as f64);
     }
+    // Где именно ушло время: без этого «1.9 ток/с» — просто цифра.
+    if let Some(st) = model.backend_stats() {
+        eprintln!("профиль бэкенда: {st}");
+    }
     produced
 }
 

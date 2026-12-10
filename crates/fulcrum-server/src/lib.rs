@@ -404,7 +404,7 @@ function renderCurrent(){
  $("cur-model").innerHTML=
   row("модель",`<b>${esc(m.id)}</b>`)+
   row("формат",`${m.layers} слоёв · d=${m.d_model} · словарь ${m.vocab} (${m.tok==="bpe"?"BPE":"SPM"}) · ctx ${m.ctx}`)+
-  row("бэкенд",`${esc(m.backend)} · ${m.threads} поток(ов)`);
+  row("бэкенд",m.backend==="hip"?`hip · CPU-потоки хоста: ${m.threads}`:`${esc(m.backend)} · ${m.threads} поток(ов)`);
 }
 async function loadModels(){
  try{
@@ -571,11 +571,12 @@ $("b-go").onclick=async()=>{
    </div>
    <div style="margin-top:14px">
     ${row("модель",esc(j.model))}
-    ${row("бэкенд",`${esc(j.backend)} · ${j.threads} поток(ов)`)}
+    ${row("бэкенд",j.backend==="hip"?`hip · CPU-потоки хоста: ${j.threads}`:`${esc(j.backend)} · ${j.threads} поток(ов)`)}
     ${row("промпт",`${j.prompt_tokens} токенов`)}
     ${row("символов в ответе",j.chars)}
     ${row("почему остановилось",esc(j.reason==="length"?"дошли до лимита токенов":j.reason))}
    </div>
+   ${j.backend_stats?`<p class="hint" id="b-stats">профиль бэкенда: ${esc(j.backend_stats)}</p>`:""}
    <p class="hint">Для сравнения: MI50 на Qwen3-27B Q4_K_S давала ~21 ток/с — это ориентир «хорошо» для 16 ГБ VRAM.</p>
   </section>`;
  }catch(e){o.className="status bad";o.textContent="нет ответа: "+e}
@@ -1257,8 +1258,12 @@ fn bench(stream: &mut TcpStream, hub: &Hub, engine: Option<&Engine>, req: &Reque
         tps,
         ttft.as_secs_f32() * 1000.0
     ));
+    let stats = engine.backend_stats().unwrap_or_default();
+    if !stats.is_empty() {
+        hub.log.push(format!("профиль бэкенда: {stats}"));
+    }
     let body = format!(
-        "{{\"ok\":true,\"model\":\"{}\",\"backend\":\"{}\",\"threads\":{},\"tokens\":{},\"prompt_tokens\":{},\"tokens_per_sec\":{:.2},\"prompt_tokens_per_sec\":{:.2},\"ttft_ms\":{:.0},\"elapsed_ms\":{:.0},\"chars\":{},\"reason\":\"{}\"}}",
+        "{{\"ok\":true,\"model\":\"{}\",\"backend\":\"{}\",\"threads\":{},\"tokens\":{},\"prompt_tokens\":{},\"tokens_per_sec\":{:.2},\"prompt_tokens_per_sec\":{:.2},\"ttft_ms\":{:.0},\"elapsed_ms\":{:.0},\"chars\":{},\"reason\":\"{}\",\"backend_stats\":\"{}\"}}",
         engine::json_escape(&engine.id),
         engine::json_escape(&engine.info.backend),
         engine.info.threads,
@@ -1269,7 +1274,8 @@ fn bench(stream: &mut TcpStream, hub: &Hub, engine: Option<&Engine>, req: &Reque
         ttft.as_secs_f32() * 1000.0,
         total.as_secs_f32() * 1000.0,
         chars,
-        engine::json_escape(&res.reason)
+        engine::json_escape(&res.reason),
+        engine::json_escape(&stats)
     );
     respond(stream, "200 OK", "application/json; charset=utf-8", &body)
 }

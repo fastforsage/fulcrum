@@ -149,6 +149,11 @@ impl Engine {
         self.tok.kind()
     }
 
+    /// Что происходит внутри бэкенда: кэш весов, PCIe, время по фазам.
+    pub fn backend_stats(&self) -> Option<String> {
+        self.model.lock().ok().and_then(|m| m.backend_stats())
+    }
+
     pub fn last_tokens_per_sec(&self) -> Option<f32> {
         let n = self.last_tokens.load(Ordering::Relaxed);
         let us = self.last_micros.load(Ordering::Relaxed);

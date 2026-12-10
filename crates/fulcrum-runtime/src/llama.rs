@@ -834,6 +834,11 @@ impl LlamaModel {
         self.backend.threads()
     }
 
+    /// Диагностика горячего пути бэкенда (для GPU — кэш/PCIe/время по фазам).
+    pub fn backend_stats(&self) -> Option<String> {
+        self.backend.stats_line()
+    }
+
     /// y = W · x. Работу делает бэкенд; сюда ошибки попадать не должны
     /// (форматы проверены при загрузке), но если попали — честный NaN.
     fn gemv(&self, w: &Weight, x: &[f32], y: &mut [f32]) {

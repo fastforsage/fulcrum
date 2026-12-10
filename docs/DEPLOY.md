@@ -74,7 +74,7 @@ GitHub Actions на каждый пуш в `main`). Альтернатива б�
 | `FULCRUM_CTX` | ограничить контекст | из модели |
 | `FULCRUM_HIP_LIB` | путь к `libamdhip64.so` | ищется сам: `libamdhip64.so*` в `/opt/rocm/lib{,64}`, `/opt/rocm-*/lib`, `$ROCM_PATH/lib`, `LD_LIBRARY_PATH`, `/usr/lib{,64}`, `/usr/lib/x86_64-linux-gnu` — в том числе версии без симлинка |
 | `FULCRUM_HSACO` | путь к собранному ядру `gemv` | — |
-| `FULCRUM_VRAM_MB` | бюджет VRAM под кэш весов | 4096 |
+| `FULCRUM_VRAM_MB` | бюджет VRAM под кэш весов (f32-копии матриц). Не задан — берётся ~85 % свободной VRAM карты; матрицы, которые не влезли, перекачиваются по PCIe на каждом токене (видно в профиле бэкенда) | авто от свободной VRAM |
 | `FULCRUM_HEALTH_URL` | что проверяет `HEALTHCHECK` | `http://127.0.0.1:8090/health` |
 | `FULCRUM_API_KEY` | если задан — `/v1/*` требуют `Authorization: Bearer <ключ>` (или `x-api-key`), иначе 401 | не задан → ключ не нужен |
 

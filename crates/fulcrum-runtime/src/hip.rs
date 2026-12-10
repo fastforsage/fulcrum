@@ -10,9 +10,11 @@
 //! f32 и уезжают в VRAM ([`docs/HIP.md`] §7). Это честный компромисс: ядро
 //! декванта ещё не написано, зато загрузка квантованной модели на GPU уже
 //! работает и проверяется паритетом с CPU. Плата — VRAM: `n_out·n_in·4` байт на
-//! матрицу, поэтому кэш ограничен бюджетом ([`DEFAULT_VRAM_MB`],
-//! `FULCRUM_VRAM_MB`), а матрицы, которые в бюджет не влезли, считаются через
-//! стейджинг-буфер без кэширования (медленнее, но корректно).
+//! матрицу, поэтому кэш ограничен бюджетом (`FULCRUM_VRAM_MB`, а если он не
+//! задан — [`auto_budget_bytes`] от свободной VRAM карты), а матрицы, которые в
+//! бюджет не влезли, считаются через стейджинг-буфер без кэширования: результат
+//! верный, но каждый токен снова платит за PCIe. Именно этот случай показывает
+//! встроенный профиль ([`Stats`]) и подсказывает поднять бюджет.
 //!
 //! ABI ядра `gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out)`:
 //! `grid = ceil(n_out / 64)`, `block = 64`, одна рабочая единица на строку,
@@ -22,6 +24,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use fulcrum_gguf::DType;
 use fulcrum_hip::{Buffer, DeviceInfo, Hip, Kernel, Module};
@@ -32,8 +35,9 @@ use crate::backend::{dequant_row, dequant_supported, Backend, Gemv};
 pub const KERNEL_NAME: &str = "gemv_f32";
 pub const BLOCK: u32 = 64;
 
-/// Сколько VRAM разрешено занять кэшу весов по умолчанию (МиБ).
-/// Переопределяется переменной окружения `FULCRUM_VRAM_MB`.
+/// Устаревший фиксированный бюджет (МиБ). Оставлен для совместимости: по
+/// умолчанию бюджет считается от свободной VRAM ([`auto_budget_bytes`]), а
+/// `FULCRUM_VRAM_MB` его переопределяет.
 pub const DEFAULT_VRAM_MB: usize = 4096;
 
 /// Ключ кэша: (адрес весов в памяти модели, длина, формат).
@@ -108,7 +112,7 @@ impl Cache {
         bytes: usize,
         hip: &Hip,
         data: &[u8],
-    ) -> Result<Arc<Buffer>, String> {
+    ) -> Result<(Arc<Buffer>, bool), String> {
         debug_assert_eq!(bytes, data.len());
         if bytes <= self.budget {
             self.evict_for(bytes);
@@ -118,12 +122,13 @@ impl Cache {
                 self.used += bytes;
                 self.weights.insert(key, Entry { buf: Arc::clone(&buf), bytes });
                 self.order.push_back(key);
-                return Ok(buf);
+                return Ok((buf, true));
             }
         }
+        // Не влезло: счётчик покажет, что каждый токен снова платит за PCIe.
         let buf = self.staging(bytes, hip)?;
         hip.copy_h2d(&buf, data).map_err(|e| e.to_string())?;
-        Ok(buf)
+        Ok((buf, false))
     }
 
     fn staging(&mut self, bytes: usize, hip: &Hip) -> Result<Arc<Buffer>, String> {
@@ -178,6 +183,64 @@ fn eviction_plan(
     out
 }
 
+/// Что происходит на горячем пути: без этих чисел «1.9 ток/с» — загадка.
+#[derive(Default, Clone, Copy)]
+pub struct Stats {
+    /// Сколько раз позвали `gemv` (≈ матриц на токен).
+    pub gemv: u64,
+    /// Матрица уже была в VRAM.
+    pub hits: u64,
+    /// Матрица загружалась (первый раз или после вытеснения).
+    pub loads: u64,
+    /// Загрузки, которые не кэшируются вовсе (матрица больше бюджета).
+    pub staging: u64,
+    /// Байт, уехавших по PCIe при загрузке весов.
+    pub upload_bytes: u64,
+    /// Миллисекунды: деквант+загрузка весов, запуск ядра, обмен x/y.
+    pub ms_upload: f64,
+    pub ms_kernel: f64,
+    pub ms_copy: f64,
+}
+
+impl Stats {
+    /// Человеческая строка для лога и страницы: видно, где время.
+    pub fn line(&self) -> String {
+        let mut out = format!(
+            "gemv {} · кэш {} попаданий / {} загрузок ({:.0} МБ по PCIe) · \
+             загрузка весов {:.0} мс, ядро {:.0} мс, обмен x/y {:.0} мс",
+            self.gemv,
+            self.hits,
+            self.loads,
+            self.upload_bytes as f64 / (1024.0 * 1024.0),
+            self.ms_upload,
+            self.ms_kernel,
+            self.ms_copy
+        );
+        if self.staging > 0 {
+            out.push_str(&format!(
+                " · {} матриц не влезли в бюджет VRAM → каждый токен перекачивает их заново \
+                 (поднимите FULCRUM_VRAM_MB)",
+                self.staging
+            ));
+        }
+        out
+    }
+}
+
+/// Авто-бюджет кэша весов: «сколько реально свободно», а не фиксированные 4 ГиБ.
+///
+/// Зачем: Q8_0-модель после декванта в f32 занимает в 4 раза больше, и при
+/// старом дефолте половина матриц не влезала — каждая платила PCIe на каждом
+/// токене, а выглядело это как «GPU в 10 раз медленнее CPU».
+pub fn auto_budget_bytes(free: usize, total: usize) -> usize {
+    const MIN: usize = 512 << 20;
+    let usable = if free > 0 { free } else { total };
+    // 15% оставляем карте под контекст/мелочи, чтобы не ловить OOM в чужом
+    // процессе и не отбирать VRAM у самой модели.
+    let budget = usable - usable / 7;
+    budget.max(MIN.min(usable)).min(usable.max(MIN))
+}
+
 /// GPU-бэкенд.
 pub struct HipBackend {
     hip: Hip,
@@ -186,6 +249,7 @@ pub struct HipBackend {
     _module: Module,
     kernel: Kernel,
     cache: Mutex<Cache>,
+    stats: Mutex<Stats>,
 }
 
 impl std::fmt::Debug for HipBackend {
@@ -215,19 +279,24 @@ impl HipBackend {
             .ok_or_else(|| "HIP не вернул ни одного устройства".to_string())?;
         let module = hip.module(hsaco).map_err(|e| e.to_string())?;
         let kernel = module.kernel(KERNEL_NAME).map_err(|e| e.to_string())?;
-        let budget = std::env::var("FULCRUM_VRAM_MB")
+        let budget = match std::env::var("FULCRUM_VRAM_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|v| *v > 0)
-            .unwrap_or(DEFAULT_VRAM_MB)
-            * 1024
-            * 1024;
+        {
+            Some(mb) => mb * 1024 * 1024,
+            // Не задано — берём столько, сколько карта реально может отдать:
+            // фиксированные DEFAULT_VRAM_MB на 16-гигабайтной карте означали
+            // «половина модели не кэшируется» и лишний PCIe на каждом токене.
+            None => auto_budget_bytes(device.vram_free, device.vram_total),
+        };
         Ok(HipBackend {
             hip,
             device,
             _module: module,
             kernel,
             cache: Mutex::new(Cache::new(budget)),
+            stats: Mutex::new(Stats::default()),
         })
     }
 
@@ -268,10 +337,11 @@ impl HipBackend {
             "CU не сообщаются".to_string()
         };
         format!(
-            "{} ({}, {:.0} ГиБ VRAM), HIP {}",
+            "{} ({}, {:.0} ГиБ VRAM, кэш весов {:.1} ГиБ), HIP {}",
             self.device.name,
             specs,
             self.device.vram_total as f64 / (1u64 << 30) as f64,
+            self.vram_budget() as f64 / (1u64 << 30) as f64,
             self.hip.version_string().unwrap_or_else(|| "?".into()),
         )
     }
@@ -320,8 +390,23 @@ impl Backend for HipBackend {
         self.cached_bytes()
     }
 
+    /// Сколько потоков CPU считает то, что осталось на хосте (внимание, нормы,
+    /// сэмплинг). Ноль здесь выглядел как «ничего не работает» — пишем правду.
     fn threads(&self) -> usize {
-        0
+        std::env::var("FULCRUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
+            .clamp(1, 32)
+    }
+
+    fn stats_line(&self) -> Option<String> {
+        Some(self.stats.lock().map(|s| s.line()).unwrap_or_default())
     }
 
     fn gemv(&self, g: &Gemv<'_>, y: &mut [f32]) -> Result<(), String> {
@@ -344,8 +429,10 @@ impl Backend for HipBackend {
             .lock()
             .map_err(|_| "кэш буферов отравлен".to_string())?;
 
-        let wbuf = match cache.get(&key) {
-            Some(buf) => buf,
+        // Тайминги: без них «1.9 ток/с» невозможно объяснить.
+        let t_load = Instant::now();
+        let (wbuf, cached, fresh) = match cache.get(&key) {
+            Some(buf) => (buf, true, false),
             None => {
                 let mut scratch = std::mem::take(&mut cache.scratch);
                 let placed = match HipBackend::dense_prepare(g, in_dim, &mut scratch)? {
@@ -356,17 +443,21 @@ impl Backend for HipBackend {
                     }
                 };
                 cache.scratch = scratch;
-                placed?
+                let (buf, cached) = placed?;
+                (buf, cached, true)
             }
         };
+        let ms_load = t_load.elapsed().as_secs_f64() * 1000.0;
 
         let x_bytes = std::mem::size_of_val(g.x);
         let y_bytes = g.n_out * 4;
+        let t_copy = Instant::now();
         let xbuf = Cache::slot(&mut cache.x, x_bytes, &self.hip)?;
         let copied = self.hip.copy_h2d(xbuf, as_bytes(g.x));
         let xptr = xbuf.device_ptr();
         copied.map_err(|e| e.to_string())?;
         let ybuf = Cache::slot(&mut cache.y, y_bytes, &self.hip)?;
+        let ms_before_kernel = t_copy.elapsed().as_secs_f64() * 1000.0;
 
         // Аргументы ядра: адреса значений (контракт hipModuleLaunchKernel).
         let mut p_w = wbuf.device_ptr();
@@ -382,13 +473,34 @@ impl Backend for HipBackend {
             &mut p_out as *mut _ as *mut _,
         ];
         let grid = (g.n_out as u32).div_ceil(BLOCK);
+        let t_kernel = Instant::now();
         self.kernel
             .launch((grid, 1, 1), (BLOCK, 1, 1), 0, &mut params)
             .map_err(|e| format!("{}: {e}", g.name))?;
         self.hip.sync().map_err(|e| e.to_string())?;
+        let ms_kernel = t_kernel.elapsed().as_secs_f64() * 1000.0;
+        let t_d2h = Instant::now();
         self.hip
             .copy_d2h(as_bytes_mut(&mut y[..g.n_out]), ybuf)
             .map_err(|e| format!("{}: {e}", g.name))?;
+        let ms_copy = ms_before_kernel + t_d2h.elapsed().as_secs_f64() * 1000.0;
+
+        // Учёт: где время и сколько уехало по PCIe (см. `Backend::stats_line`).
+        if let Ok(mut st) = self.stats.lock() {
+            st.gemv += 1;
+            if cached {
+                st.hits += 1;
+            } else {
+                st.staging += 1;
+            }
+            if fresh {
+                st.loads += 1;
+                st.ms_upload += ms_load;
+                st.upload_bytes += wbuf.len() as u64;
+            }
+            st.ms_kernel += ms_kernel;
+            st.ms_copy += ms_copy;
+        }
         Ok(())
     }
 }
@@ -436,6 +548,36 @@ mod tests {
         assert_eq!(plan, vec![(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
         // то, что больше бюджета, кэшировать нельзя вообще — план пуст
         assert!(eviction_plan(&order, 0, 100, 200, |_| 20).is_empty());
+    }
+
+    #[test]
+    fn auto_budget_takes_the_free_vram_not_a_constant() {
+        // 16 ГиБ свободно → около 13.7 ГиБ, а не 4 ГиБ по умолчанию
+        let b = auto_budget_bytes(16 << 30, 16 << 30);
+        assert!(b > 12 << 30 && b < 16 << 30, "{b}");
+        // маленькая карта: не уходим ниже 512 МиБ и не больше свободного
+        let small = auto_budget_bytes(600 << 20, 2 << 30);
+        assert!(small >= 512 << 20 && small <= 600 << 20, "{small}");
+        // свободного не сообщили — считаем от полного объёма
+        assert!(auto_budget_bytes(0, 8 << 30) > 6 << 30);
+    }
+
+    #[test]
+    fn stats_line_names_the_bottleneck() {
+        let mut s = Stats::default();
+        s.gemv = 112;
+        s.hits = 100;
+        s.loads = 12;
+        s.staging = 12;
+        s.upload_bytes = 768 << 20;
+        s.ms_kernel = 180.0;
+        let line = s.line();
+        assert!(line.contains("gemv 112"), "{line}");
+        assert!(line.contains("768 МБ"), "{line}");
+        assert!(line.contains("FULCRUM_VRAM_MB"), "подсказка про бюджет: {line}");
+        // без стейджинга — без паники на «нет матриц»
+        let clean = Stats { staging: 0, ..Stats::default() };
+        assert!(!clean.line().contains("FULCRUM_VRAM_MB"));
     }
 
     #[test]
