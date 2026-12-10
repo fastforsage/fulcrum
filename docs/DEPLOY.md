@@ -589,6 +589,8 @@ PPL на `tests/data/ppl-sample.txt` — **568.9945**. На другом жел�
 | `hipErrorNoBinaryForGpu` / «ядро не найдено» | `.hsaco` собран под другую архитектуру | пересобрать `./scripts/build-hip.sh` на этой машине и смонтировать новый файл |
 | контейнер `unhealthy`, но сервер отвечает | `FULCRUM_BIND`/порт не совпадает с `FULCRUM_HEALTH_URL` | задать `-e FULCRUM_HEALTH_URL=http://127.0.0.1:<порт>/health` |
 | `503 модель не загружена` | не задан `FULCRUM_MODEL` (или файл не виден) | `-e FULCRUM_MODEL=/models/x.gguf`, проверить `-v "$PWD/models:/models:ro"` |
+| на странице «Скачать модель» — «каталог моделей только для чтения» (`409`) | `/models` смонтирован `:ro`, записать туда нельзя | заменить `:/models:ro` на `:/models:rw` и пересоздать контейнер (`docker compose up -d --force-recreate`); в compose-файлах уже `:rw` |
+| скачивание: «файла нет по этому имени или репозиторий требует токен» (`403`/`404`) | gated-репозиторий (Llama, Gemma) или опечатка в имени | принять согласие на huggingface.co, затем `-e HF_TOKEN=...` (или `hf auth login` внутри контейнера); имя — ровно `owner/name` |
 | `Permission denied` на модели | файл недоступен uid 10001 | `chmod 644 models/*.gguf` или `--user $(id -u):$(id -g)` |
 | `Permission denied` на `/dev/kfd` | нет прав на устройство | `--group-add video --group-add render`; проверить `ls -l /dev/kfd` |
 | OOM-killer убивает контейнер | модель не влезает в RAM (mmap пока нет) | взять квант поменьше (`Q4_K` вместо `F16`), увеличить память |

@@ -62,8 +62,8 @@ services:
     ports:
       - "${PORT:-8090}:8090"
     volumes:
-      # модели — только чтение (внутри станут /models)
-      - ${MODELS_DIR:-./models}:/models:ro
+      # модели (внутри станут /models); rw — чтобы работало скачивание со страницы
+      - ${MODELS_DIR:-./models}:/models:rw
       # метрики GPU/VRAM для монитора
       - /sys/class/drm:/sys/class/drm:ro
     devices:

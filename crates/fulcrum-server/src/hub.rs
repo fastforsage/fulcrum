@@ -146,19 +146,26 @@ fn hip_backend(vram_mb: Option<usize>) -> Result<Box<dyn fulcrum_runtime::backen
 /// Состояние сервера, общее для всех соединений.
 pub struct Hub {
     engine: RwLock<Option<Arc<Engine>>>,
-    pub log: Log,
+    /// `Arc`, а не голый `Log`: менеджер загрузок пишет в тот же журнал из
+    /// своего потока, и «кто чем владеет» должен быть честным.
+    pub log: Arc<Log>,
     models_dir: PathBuf,
+    /// Скачивание моделей с Hugging Face (вкладка «модель»).
+    pub downloads: Arc<crate::downloads::Manager>,
     /// Один загрузчик за раз: два клика «загрузить» не должны тянуть файл дважды.
     loading: Mutex<()>,
 }
 
 impl Hub {
     pub fn new(engine: Option<Arc<Engine>>, models_dir: PathBuf) -> Arc<Hub> {
+        let log = Arc::new(Log::new());
+        let downloads = crate::downloads::Manager::new(models_dir.clone(), log.clone());
         let hub = Arc::new(Hub {
             engine: RwLock::new(engine),
-            log: Log::new(),
+            log,
             models_dir,
             loading: Mutex::new(()),
+            downloads,
         });
         if let Some(e) = hub.engine() {
             hub.log.push(format!("модель загружена: {}", e.describe()));

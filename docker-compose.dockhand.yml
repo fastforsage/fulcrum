@@ -45,7 +45,7 @@ services:
       # ROCm пишет кэш ядер в $HOME; при read_only rootfs или без дома это ломается
       - HOME=/tmp
     volumes:
-      - /home/admin/fulcrum/models:/models:ro    # СЮДА: свой путь к моделям
+      - /home/admin/fulcrum/models:/models:rw    # СЮДА: свой путь к моделям (rw — для скачивания)
       - /opt/rocm:/opt/rocm:ro                   # ROCm с хоста, та же версия, что у драйвера
     ports:
       - "8090:8090"
