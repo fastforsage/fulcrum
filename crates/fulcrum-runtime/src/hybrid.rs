@@ -647,14 +647,14 @@ impl HybridModel {
         }
         self.cfg.ctx = ctx;
         let kv_dim = self.cfg.kv_dim();
-        if self.gpu_attn {
-            // Кэш в VRAM пересоздаётся под новый контекст; если карта не
-            // потянула — уходим на хост (пустые срезы ниже его и означают).
-            self.gpu_attn = self
-                .backend
-                .kv_init(self.n_kv_slots().max(1), kv_dim, ctx)
-                .is_ok();
-        }
+        // Пробуем заново **всегда**: модель могла прийти с ctx из файла (128K+),
+        // под который KV в VRAM не влез, а с `--ctx 4096` — влезает с запасом.
+        // Раньше здесь стояло `if self.gpu_attn`, и неудача на старте навсегда
+        // оставляла внимание на хосте, даже когда место уже есть.
+        self.gpu_attn = self
+            .backend
+            .kv_init(self.n_kv_slots().max(1), kv_dim, ctx)
+            .is_ok();
         let len = if self.gpu_attn {
             0
         } else {
