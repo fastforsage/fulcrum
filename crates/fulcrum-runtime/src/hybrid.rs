@@ -203,8 +203,22 @@ pub struct HybridModel {
     pub output: Weight,
     pub output_norm: Vec<f32>,
     pub state: HybridState,
+    /// Внимание и KV-кэш живут на устройстве (`kv_init` вернул `Ok`). Тогда
+    /// `state.k`/`state.v` пустые: держать ту же копию на хосте незачем.
+    pub gpu_attn: bool,
     data: Arc<ModelData>,
     backend: Box<dyn Backend>,
+}
+
+/// Где живёт KV-кэш полного внимания и, значит, где считается само внимание.
+enum KvStore<'a> {
+    /// Как было: f32 на хосте, внимание — циклом по позициям.
+    Host {
+        k: &'a mut [f32],
+        v: &'a mut [f32],
+    },
+    /// В VRAM: одна строка за токен уезжает на карту, остальное там же.
+    Dev { backend: &'a dyn Backend, layer: usize },
 }
 
 /// Только чтение: данные файла и бэкенд. Отдельный тип нужен, чтобы можно было
@@ -328,9 +342,7 @@ fn full_attn(
     f: &FullAttn,
     h: &[f32],
     pos: usize,
-    slot: usize,
-    kcache: &mut [f32],
-    vcache: &mut [f32],
+    kvs: KvStore<'_>,
 ) -> Vec<f32> {
     let d = cfg.d;
     let dh = cfg.head_dim;
@@ -362,36 +374,64 @@ fn full_attn(
     llama::rope_neox(&mut q, cfg.n_heads, dh, cfg.rope_dim, pos, cfg.rope_base);
     llama::rope_neox(&mut k, cfg.n_kv, dh, cfg.rope_dim, pos, cfg.rope_base);
 
-    let stride = cfg.ctx * kv;
-    let base = slot * stride + pos * kv;
-    kcache[base..base + kv].copy_from_slice(&k);
-    vcache[base..base + kv].copy_from_slice(&v);
-
     let group = (cfg.n_heads / cfg.n_kv.max(1)).max(1);
     let scale = 1.0 / (dh as f32).sqrt();
     let mut out = vec![0f32; qdim];
-    let mut scores = vec![0f32; pos + 1];
-    for hd in 0..cfg.n_heads {
-        let kvh = hd / group;
-        let qoff = hd * dh;
-        for t in 0..=pos {
-            let koff = slot * stride + t * kv + kvh * dh;
-            let mut acc = 0f32;
-            for i in 0..dh {
-                acc += q[qoff + i] * kcache[koff + i];
+
+    match kvs {
+        // KV на хосте: строка в кэш, затем цикл по позициям — как было.
+        KvStore::Host { k: kcache, v: vcache } => {
+            let base = pos * kv;
+            kcache[base..base + kv].copy_from_slice(&k);
+            vcache[base..base + kv].copy_from_slice(&v);
+            let mut scores = vec![0f32; pos + 1];
+            for hd in 0..cfg.n_heads {
+                let kvh = hd / group;
+                let qoff = hd * dh;
+                for (t, score) in scores.iter_mut().enumerate() {
+                    let koff = t * kv + kvh * dh;
+                    let mut acc = 0f32;
+                    for i in 0..dh {
+                        acc += q[qoff + i] * kcache[koff + i];
+                    }
+                    *score = acc * scale;
+                }
+                softmax(&mut scores);
+                for i in 0..dh {
+                    let mut acc = 0f32;
+                    for (t, score) in scores.iter().enumerate() {
+                        acc += score * vcache[t * kv + kvh * dh + i];
+                    }
+                    out[qoff + i] = acc;
+                }
             }
-            scores[t] = acc * scale;
         }
-        softmax(&mut scores);
-        for i in 0..dh {
-            let mut acc = 0f32;
-            for t in 0..=pos {
-                let voff = slot * stride + t * kv + kvh * dh;
-                acc += scores[t] * vcache[voff + i];
+        // KV в VRAM: одна строка за токен на карту, дальше всё там же.
+        KvStore::Dev { backend, layer } => {
+            if let Err(e) = backend.kv_append(layer, pos, &k, &v) {
+                eprintln!("KV (запись): {e}");
             }
-            out[qoff + i] = acc * sigmoid(gate[qoff + i]);
+            if let Err(e) = backend.attn_decode(
+                layer,
+                &q,
+                cfg.n_heads,
+                cfg.n_kv,
+                dh,
+                pos + 1,
+                scale,
+                &mut out,
+            ) {
+                eprintln!("внимание на карте: {e}");
+                out.iter_mut().for_each(|v| *v = f32::NAN);
+            }
         }
     }
+
+    // Гейт внимания — по головам, на хосте: это одна сигмоида на значение.
+    for i in 0..qdim {
+        out[i] *= sigmoid(gate[i]);
+    }
+
     let mut y = vec![0f32; d];
     ctx.gemv(&f.wout, &out, &mut y);
     y
@@ -551,7 +591,14 @@ impl HybridModel {
 
         let n_full = (0..cfg.n_layers).filter(|&il| !cfg.is_linear(il)).count()
             + usize::from(mtp.is_some());
-        let kv_len = n_full.max(1) * cfg.ctx * cfg.kv_dim();
+        // Внимание на карте: KV-кэш в VRAM. Не получилось — считаем на хосте,
+        // как раньше (никакой тихой подмены: `gpu_attn` — это правда).
+        let gpu_attn = backend.kv_init(n_full.max(1), cfg.kv_dim(), cfg.ctx).is_ok();
+        let kv_len = if gpu_attn {
+            0
+        } else {
+            n_full.max(1) * cfg.ctx * cfg.kv_dim()
+        };
         let delta = (0..cfg.n_layers)
             .filter(|&il| cfg.is_linear(il))
             .map(|_| DeltaState::new(&cfg.delta))
@@ -570,6 +617,7 @@ impl HybridModel {
                 delta,
                 pos: 0,
             },
+            gpu_attn,
             data,
             backend,
         })
@@ -591,7 +639,20 @@ impl HybridModel {
             return;
         }
         self.cfg.ctx = ctx;
-        let len = self.n_kv_slots().max(1) * ctx * self.cfg.kv_dim();
+        let kv_dim = self.cfg.kv_dim();
+        if self.gpu_attn {
+            // Кэш в VRAM пересоздаётся под новый контекст; если карта не
+            // потянула — уходим на хост (пустые срезы ниже его и означают).
+            self.gpu_attn = self
+                .backend
+                .kv_init(self.n_kv_slots().max(1), kv_dim, ctx)
+                .is_ok();
+        }
+        let len = if self.gpu_attn {
+            0
+        } else {
+            self.n_kv_slots().max(1) * ctx * kv_dim
+        };
         self.state.k = vec![0.0; len];
         self.state.v = vec![0.0; len];
         self.reset();
@@ -644,6 +705,7 @@ impl HybridModel {
         embed_row(&self.tok_embd, &self.data, token, &mut x);
 
         let mut kv_slot = 0usize;
+        let kv_dim = cfg.kv_dim();
         let mut linear_slot = 0usize;
         for li in 0..cfg.n_layers {
             let layer = &self.layers[li];
@@ -657,16 +719,20 @@ impl HybridModel {
                     out
                 }
                 Attn::Full(f) => {
-                    let out = full_attn(
-                        cfg,
-                        &ctx,
-                        f,
-                        &h,
-                        pos,
-                        kv_slot,
-                        &mut self.state.k,
-                        &mut self.state.v,
-                    );
+                    let kv = if self.gpu_attn {
+                        KvStore::Dev {
+                            backend: &*self.backend,
+                            layer: kv_slot,
+                        }
+                    } else {
+                        let stride = cfg.ctx * kv_dim.max(1);
+                        let from = kv_slot * stride;
+                        KvStore::Host {
+                            k: &mut self.state.k[from..from + stride],
+                            v: &mut self.state.v[from..from + stride],
+                        }
+                    };
+                    let out = full_attn(cfg, &ctx, f, &h, pos, kv);
                     kv_slot += 1;
                     out
                 }
@@ -741,9 +807,22 @@ impl HybridModel {
             Attn::Full(f) => f,
             Attn::Linear(_) => return None,
         };
-        let stride = (cfg.ctx * cfg.kv_dim()).max(1);
-        let slot = (self.state.k.len() / stride).saturating_sub(1);
-        let attn = full_attn(cfg, &ctx, f, &h1, pos, slot, &mut self.state.k, &mut self.state.v);
+        // MTP-блок занимает последний KV-слот (свой, а не общий со стволом).
+        let slot = self.n_kv_slots().saturating_sub(1);
+        let kv = if self.gpu_attn {
+            KvStore::Dev {
+                backend: &*self.backend,
+                layer: slot,
+            }
+        } else {
+            let stride = (cfg.ctx * cfg.kv_dim()).max(1);
+            let from = slot * stride;
+            KvStore::Host {
+                k: &mut self.state.k[from..from + stride],
+                v: &mut self.state.v[from..from + stride],
+            }
+        };
+        let attn = full_attn(cfg, &ctx, f, &h1, pos, kv);
         for i in 0..d {
             cur[i] += attn[i] + inp_sa[i];
         }

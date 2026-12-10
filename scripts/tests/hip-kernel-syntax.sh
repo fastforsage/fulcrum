@@ -34,10 +34,13 @@ struct uint2 { unsigned x, y; };
 struct ThreadIdx { unsigned x, y, z; };
 extern ThreadIdx threadIdx, blockIdx, blockDim;
 inline float __shfl_down(float v, int, int) { return v; }
+inline float __shfl(float v, int, int) { return v; }
 inline int __shfl_down(int v, int, int) { return v; }
 inline float __int_as_float(int) { return 0.f; }
 inline float4 __ldg(const float4* p) { return *p; }
 inline float fmaf(float a, float b, float c) { return a * b + c; }
+inline float expf(float a) { return __builtin_expf(a); }
+inline float fmaxf(float a, float b) { return a > b ? a : b; }
 #define INFINITY 1e30f
 void __syncthreads();
 SHIM
