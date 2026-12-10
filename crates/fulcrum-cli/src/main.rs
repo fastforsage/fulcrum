@@ -422,6 +422,13 @@ fn hsaco_path(flag: Option<&str>) -> Option<String> {
         .or_else(|| std::env::var("FULCRUM_HIP_MODULE").ok())
         .or_else(|| std::env::var("FULCRUM_HSACO").ok())
         .filter(|s| !s.is_empty())
+        // Ровно тот путь, который ставит образ и ищет `doctor`: без этого
+        // `fulcrum bench --device hip` на машине с ROCm требовал `--hsaco`,
+        // хотя ядро уже лежит на месте.
+        .or_else(|| {
+            let p = "/usr/local/lib/fulcrum/gemv_f32.hsaco";
+            std::path::Path::new(p).exists().then(|| p.to_string())
+        })
 }
 
 /// Открыть GPU-бэкенд (или вернуть текст, почему не вышло).
