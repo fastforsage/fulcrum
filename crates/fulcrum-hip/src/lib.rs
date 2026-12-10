@@ -61,7 +61,7 @@ impl fmt::Display for Error {
                     f,
                     "libamdhip64.so не найдена (искали: {}). ROCm не виден из процесса: \
                      /opt/rocm не смонтирован, или в базе нет ROCm. Для gfx906 есть готовый \
-                     образ с ROCm внутри (`docker build --target gfx906`), для своего ROCm — \
+                     образ с ROCm внутри (`docker build -t fulcrum:gfx906 .`), для своего ROCm — \
                      `-v /opt/rocm:/opt/rocm:ro` и LD_LIBRARY_PATH=/opt/rocm/lib, либо путь \
                      напрямую: FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so.{hint}",
                     candidates.join(", ")
@@ -75,15 +75,15 @@ impl fmt::Display for Error {
                      хост-дистрибутива. Либо смонтируйте её \
                      (`-v /usr/lib64/libfmt.so.12:/usr/lib64/libfmt.so.12:ro`, путь \
                      подскажет `ldd` на хосте), либо соберите образ с ROCm внутри: \
-                     `docker build --target gfx906`"
+                     `docker build -t fulcrum:gfx906 .`"
                 } else if reason.contains("GLIBC_") || reason.contains("version `") {
                     " — ROCm собран под другую glibc: соберите образ на базе своей ROCm \
-                     (`docker build --target gfx906`) или поставьте ROCm под вашу систему"
+                     (`docker build -t fulcrum:gfx906 .`) или поставьте ROCm под вашу систему"
                 } else if reason.contains("cannot open shared object file") {
                     if std::env::var("LD_LIBRARY_PATH").map_or(false, |v| v.contains("/opt/rocm")) {
                         " — LD_LIBRARY_PATH уже указывает на /opt/rocm, значит зависимости \
                          там нет: она из системы хоста. Смонтируйте её или соберите образ \
-                         с ROCm внутри (`docker build --target gfx906`)"
+                         с ROCm внутри (`docker build -t fulcrum:gfx906 .`)"
                     } else {
                         " — не хватает зависимостей ROCm: добавьте LD_LIBRARY_PATH=/opt/rocm/lib \
                          и проверьте, что /opt/rocm смонтирован целиком"
@@ -1276,6 +1276,26 @@ mod tests {
             msg.contains("не найдена") || msg.contains("не удалось открыть"),
             "неожиданная ошибка: {msg}"
         );
+    }
+
+    /// Подсказка обязана называть работающую команду: стадии `--target gfx906`
+    /// в Dockerfile больше нет (один образ), и совет вёл в никуда.
+    #[test]
+    fn missing_lib_hint_names_a_working_command() {
+        let e = Error::LibNotFound {
+            candidates: vec!["/opt/rocm/lib/libamdhip64.so".to_string()],
+        };
+        let msg = e.to_string();
+        assert!(!msg.contains("--target"), "стадии gfx906 больше нет: {msg}");
+        assert!(msg.contains("docker build -t fulcrum:gfx906 ."), "{msg}");
+        assert!(msg.contains("FULCRUM_HIP_LIB"), "{msg}");
+        // рецепт монтирования есть всегда, а «похоже, /opt/rocm не смонтирован» —
+        // только когда его и правда искали
+        assert!(msg.contains("-v /opt/rocm:/opt/rocm:ro"), "{msg}");
+        assert!(msg.contains("Похоже, /opt/rocm не смонтирован"), "{msg}");
+        let no_rocm = Error::LibNotFound { candidates: vec!["libamdhip64.so".to_string()] };
+        let msg2 = no_rocm.to_string();
+        assert!(!msg2.contains("Похоже, /opt/rocm"), "{msg2}");
     }
 
     #[test]
