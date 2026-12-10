@@ -137,9 +137,9 @@ FULCRUM_MODEL=model.gguf fulcrum doctor     # строка «контракт» 
 (Llama-3.1, Gemma) нужен токен: `HF_TOKEN` в окружении контейнера или
 `hf auth login` внутри него (мы прочитаем `~/.cache/huggingface/token`).
 Свой репозиторий — поля `owner/name` и (необязательно) имя файла. Скачивание
-делает `curl` (своих TLS-крейтов у сервера нет) — официальные образы `fulcrum`
-(`runtime`, `tiny`, `gfx906`) ставят его вместе с `ca-certificates`; если база
-своя и curl в ней нет, страница скажет об этом прямо и попросит его поставить.
+делает `curl` (своих TLS-крейтов у сервера нет) — образ `fulcrum:gfx906` ставит
+его вместе с `ca-certificates`; если база своя и curl в ней нет, страница скажет
+об этом прямо и попросит его поставить.
 
 Команды для терминала (нужен `pip install huggingface_hub`):
 
@@ -173,9 +173,9 @@ for f in models/*.gguf; do fulcrum inspect "$f" --check; done
 fulcrum inspect models/*Qwen2.5-7B*Q4_K_M.gguf
 fulcrum bench models/*Qwen2.5-7B*Q4_K_M.gguf
 
-# 3. на карте (после ./scripts/gfx906-up.sh)
+# 3. на карте (после `docker compose up -d`)
 fulcrum generate models/*Qwen2.5-7B*Q4_K_M.gguf "Привет" --backend hip --n 32
-fulcrum ppl models/*Qwen2.5-7B*Q4_K_M.gguf @docs/DEMO.md
+fulcrum ppl models/*Qwen2.5-7B*Q4_K_M.gguf
 ```
 
 Про память: MI50 бывает на 16 и 32 ГБ. Пункты 1–3, 5 и 6 влезают в 16 ГБ с
@@ -186,7 +186,7 @@ fulcrum ppl models/*Qwen2.5-7B*Q4_K_M.gguf @docs/DEMO.md
 
 ## 5. Что дальше
 
-- Скачанные файлы — в `./models` (или `FULCRUM_MODELS_DIR`); `gfx906-up.sh`
+- Скачанные файлы — в `./models` (или `FULCRUM_MODELS_DIR`); compose (`MODELS_DIR`)
   сам их увидит и подхватит в мониторе.
 - Каждый файл, который «не подошёл», стоит прогнать через
   `fulcrum inspect <файл> --check --json`: там `missing_params` — готовый

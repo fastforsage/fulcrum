@@ -60,8 +60,9 @@ KV-cache → out-proj → SwiGLU → lm_head), сэмплинг (greedy и temp+
 ядра gfx906. До E4 зона была пуста осознанно — сначала CPU-эталон.
 
 **R4.** `install.sh` (идемпотентный, MSRV-проверка, `--locked`), Docker-образ
-`fastforsage/fulcrum` на `rust:1-alpine` → `alpine:3.21` (uid 10001, ~8 МБ),
-compose с `read_only`, CI: тесты + buildx-пуш по тегам.
+`fastforsage/fulcrum` на `rust:1-slim-bookworm` → база с ROCm под gfx906 (ядро
+`.hsaco` внутри, uid 10001), compose с `read_only`, CI: тесты + buildx-пуш по
+тегам.
 
 **R5.** Методика сверки в три уровня (деквант ↔ ggml, логиты ↔ llama.cpp,
 f32-модель ↔ llama.cpp), оракулы: подмена `output.weight` на единичную

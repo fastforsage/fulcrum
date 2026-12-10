@@ -12,5 +12,5 @@
 # локальный env (пути этой машины); образец — .env.example
 /.env
 
-# env-файл от scripts/gfx906-up.sh (gid групп и пути этой машины)
+# env-файл узлов этой машины (gid групп video/render, пути)
 /.env.gfx906

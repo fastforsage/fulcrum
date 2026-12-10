@@ -1,49 +1,82 @@
-# Fulcrum: веб-монитор + движок в одном контейнере.
+# Fulcrum на gfx906 (MI50/MI60/Radeon Pro VII): ROCm внутри образа, от хоста
+# нужны только драйвер amdgpu и /dev/kfd. Это ЕДИНСТВЕННЫЙ стек проекта.
 #
-#   docker compose up -d                    # образ из Docker Hub (fastforsage/fulcrum)
-#   FULCRUM_IMAGE=fulcrum:dev docker compose up -d   # локально собранный
-#   docker compose up -d --build            # собрать из Dockerfile
-#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d   # с GPU
+#   docker build -t fulcrum:gfx906 .
+#   MODELS_DIR=/home/admin/models docker compose up -d
+#   docker exec fulcrum fulcrum devices
+#   docker exec fulcrum fulcrum generate /models/model.gguf "Привет" --backend hip --vram-mb 13000
 #
-# Модель подключается переменной FULCRUM_MODEL (путь внутри контейнера).
-# Без неё контейнер остаётся монитором: /v1/* отвечают 503.
+# Переменные (все — через .env, см. .env.example):
+#   MODELS_DIR   — каталог с моделями на ХОСТЕ (по умолчанию ./models рядом с этим файлом)
+#   MODEL_FILE   — имя файла внутри /models; пусто = монитор + вкладка «анализ»
+#   CONTAINER_NAME, PORT, THREADS, CTX, VRAM_MB, PUID/PGID
 #
-#   FULCRUM_MODEL=/models/tinyllama.gguf docker compose up -d
-#
-# GPU-метрики берутся из sysfs amdgpu — поэтому /sys/class/drm монтируется
-# внутрь read-only. Без него карточка GPU будет «нет данных», остальное живёт.
+# Права на /dev/kfd: образ работает не от root, нужны gid групп video/render
+# ХОСТА — они в VIDEO_GID/RENDER_GID (по умолчанию 44/109).
+
 services:
   fulcrum:
-    image: ${FULCRUM_IMAGE:-fastforsage/fulcrum:latest}
-    # имя фиксированное: по нему demo.sh делает exec/inspect и остановку
-    container_name: ${FULCRUM_NAME:-fulcrum-demo}
-    build:
-      context: .
-    # если аргументов нет — `serve` берёт FULCRUM_* из окружения
+    image: fulcrum:gfx906
+    # имя можно переопределить: CONTAINER_NAME=fulcrum-gpu docker compose …
+    # (иначе compose ругается «name "/fulcrum" is already in use», если рядом
+    #  живёт контейнер, запущенный вручную через docker run)
+    container_name: ${CONTAINER_NAME:-fulcrum}
+    command:
+      - "serve"
+      - "0.0.0.0:8090"
+      - "--backend"
+      - "hip"
+      # эксперты (MoE) фиксируем в RAM: иначе своп и вытеснение page cache
+      # съедают весь смысл кэша. Нужен ulimits.memlock ниже — он уже стоит.
+      - "--mlock"
     environment:
-      FULCRUM_MODEL: ${FULCRUM_MODEL:-}
-      FULCRUM_BACKEND: ${FULCRUM_BACKEND:-cpu}
-      FULCRUM_THREADS: ${FULCRUM_THREADS:-}
-      FULCRUM_CTX: ${FULCRUM_CTX:-}
+      # пусто → контейнер остаётся монитором с вкладкой «анализ»
+      FULCRUM_MODEL: ${MODEL_FILE:-}
+      FULCRUM_MODELS_DIR: /models
+      FULCRUM_BACKEND: hip
+      # GPU-only: без HIP сервер не поднимется совсем (а не «CPU работает»)
+      FULCRUM_REQUIRE_GPU: "1"
+      FULCRUM_THREADS: ${THREADS:-8}
+      FULCRUM_CTX: ${CTX:-4096}
+      # пусто → 6/7 от реально свободной VRAM (лучше, чем фиксированное число:
+      # на 16-гигабайтной карте 8192 оставлял бы половину модели вне кэша)
+      FULCRUM_VRAM_MB: ${VRAM_MB:-}
+      # пусто → ключ не нужен (страница так и напишет: «любое слово»)
+      FULCRUM_API_KEY: ${FULCRUM_API_KEY:-}
+      # libamdhip64 и .hsaco уже прописаны в образе (ENV), HOME=/tmp тоже —
+      # ROCm пишет кэш ядер в домашний каталог, а rootfs только для чтения
+      # Скачивание моделей со страницы: токен HF (`hf auth login` на хосте).
+      # Раскомментируйте, когда токен есть — файл монтируется в путь, который
+      # сервер ищет сам (до логина docker создал бы на его месте каталог).
+      #   - ${HF_TOKEN_FILE:-${HOME}/.cache/huggingface/token}:/models/.hf-token:ro
+      ROCR_VISIBLE_DEVICES: "0"
+      HOME: /tmp
+    # Под чьим uid работает контейнер. Образ собран под 10001, но каталог
+    # моделей на хосте принадлежит вам (обычно 1000) — и запись не работала,
+    # хотя смонтировано `:rw`. Теперь по умолчанию работаем от вашего uid;
+    # если он не 1000, передайте PUID=$(id -u) PGID=$(id -g).
+    user: "${PUID:-1000}:${PGID:-1000}"
     ports:
-      # порт снаружи настраивается: FULCRUM_PORT=9000 docker compose up -d
-      - "${FULCRUM_PORT:-8090}:8090"
+      - "${PORT:-8090}:8090"
     volumes:
-      # метрики GPU/VRAM (amdgpu)
-      - /sys/class/drm:/sys/class/drm:ro
-      # модели: сюда кладут .gguf и сюда же пишет страница («Скачать модель»),
-      # поэтому rw. Нужен только чтение — верните :ro, скачивание откажет с подсказкой.
-      # MODELS_DIR — АБСОЛЮТНЫЙ путь на хосте, если модели лежат не рядом с compose:
-      #   MODELS_DIR=/home/admin/models docker compose up -d
+      # модели (внутри станут /models); rw — чтобы работало скачивание со страницы
       - ${MODELS_DIR:-./models}:/models:rw
+      # метрики GPU/VRAM для монитора
+      - /sys/class/drm:/sys/class/drm:ro
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-109}"
+    ulimits:
+      # без этого RLIMIT_MEMLOCK = 64 КиБ и `--mlock` зафиксирует 0 байт
+      memlock: -1
+    ipc: host
     read_only: true
     tmpfs:
       - /tmp
     restart: unless-stopped
-    healthcheck:
-      # сам бинарь умеет `health` — ни curl, ни wget в образе не нужны
-      test: ["CMD", "/usr/local/bin/fulcrum", "health"]
-      interval: 30s
-      timeout: 5s
-      start_period: 5s
-      retries: 3
+    # на хостах с SELinux (Fedora/RHEL) иначе «permission denied» на /dev/kfd
+    security_opt:
+      - label=disable

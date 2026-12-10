@@ -38,9 +38,7 @@
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | как устроен движок: крейты, путь токена, KV-cache, деквант на лету, точки расширения под GPU ([схема](docs/architecture.png)) |
 | [docs/PLAN.md](docs/PLAN.md) | этапы E0–E5, роли (R1–R6), оценки, матрица ответственности, риски ([схема](docs/plan.png)) |
 | [docs/HIP.md](docs/HIP.md) | GPU-путь: `dlopen`, контракт ядра, запуск на ROCm, чек-лист приёмки на железе |
-| [docs/DEMO.md](docs/DEMO.md) | как поднять демо одной командой (Docker или локально) и что смотреть |
 | [docs/DEPLOY.md](docs/DEPLOY.md) | как развернуть образ на реальном железе: модели, GPU/ROCm, чек-лист приёмки, если не работает |
-| [docs/ROCM-STACK.md](docs/ROCM-STACK.md) | стек ROCm под gfx906: что мы берём из ROCm, почему не rocBLAS, TheRock против пересборки из исходников |
 | [docs/MOE.md](docs/MOE.md) | MoE-модели (`qwen3moe`): маршрутизация, QK-нормы, память/скорость, что не поддержано |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | бэклог гипотез: «гипотеза → метрика → что опровергнет», статусы и очередь |
 | [docs/TESTING.md](docs/TESTING.md) | пирамида тестов, карта «какой тест что ловит», работа с численными эталонами |
@@ -72,15 +70,14 @@
 
 ## Быстрый старт
 
-**Посмотреть демо сразу** (модель скачивать не нужно — соберётся на месте):
+Сборка и запуск на этой машине (gfx906, ROCm внутри образа):
 
 ```bash
-./scripts/demo.sh          # Docker, а если его нет — локально; монитор на :8090
-./scripts/demo.sh --stop   # остановить
+git pull
+docker build -t fulcrum:gfx906 .
+MODELS_DIR=/home/admin/models docker compose up -d --force-recreate
+docker exec fulcrum fulcrum devices
 ```
-
-Подробности, что видно на экране и как гонять `generate` в контейнере —
-[docs/DEMO.md](docs/DEMO.md).
 
 Дальше — сборка и установка одной командой из корня репозитория:
 
@@ -413,159 +410,53 @@ cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатат
 
 ## Docker
 
-Образ: **`fastforsage/fulcrum`**. Две цели сборки, и разница между ними не в
-размере, а в возможностях:
-
-| Цель | База | Размер | GPU (`--backend hip`) |
-|---|---|---|---|
-| `runtime` (по умолчанию) | Debian 12, glibc, **динамическая** линковка | ≈ 90 МБ | ✅ `dlopen(libamdhip64.so)` работает |
-| `tiny` | `alpine:3.21`, статический musl | ≈ 9 МБ | ❌ статический бинарь не умеет `dlopen` |
-| `ext` | **ваш** образ (`--build-arg RUNTIME_BASE=…`), например с ROCm внутри | зависит от базы | ✅ если база glibc |
-| `gfx906` | `ROCM_BASE` (по умолчанию `mixa3607/rocm-gfx906:10.1-complete`) или **свой ROCm из исходников** (`--rocm-from-source`), `.hsaco` собирается внутри | ≈ база + 6 МБ | ✅ ROCm и ядро внутри |
-
-Раньше образ собирался только статическим — и тогда GPU-путь молча выключался
-(библиотеку ROCm статический бинарь не загружает в принципе). Теперь по
-умолчанию динамический образ, а `tiny` остаётся для «просто монитор» на слабом
-железе.
-
-**ROCm: хотим, но в рантайме.** Движок не линкуется с ROCm, а грузит
-`libamdhip64.so` через `dlopen`, поэтому по умолчанию ROCm монтируется с хоста
-(`-v /opt/rocm:/opt/rocm:ro`) — версия всегда совпадает с драйвером. Если на
-хосте её нет, соберите самодостаточный образ поверх базы с ROCm:
-`docker build --target gfx906 -t fulcrum:gfx906 .`
-Подробнее — [docs/DEPLOY.md §4](docs/DEPLOY.md#4-rocm-хотим-её-или-нет).
-
-Для gfx906 это не роскошь: свежие ROCm собраны без кернелов под MI50, и
-хостовый `/opt/rocm` может не инициализировать карту. Нашему движку, впрочем,
-rocBLAS/Tensile не нужны — только `hipInit` и собственное ядро, собранное
-`--offload-arch=gfx906` (движок грузит его через HIP runtime).
-
-**Свой ROCm из исходников, без чужого образа.** Готовая база `mixa3607/…` — это
-~15 ГБ чужой сборки ROCm, из которой нам нужны три библиотеки и компилятор.
-Есть своя сборка ровно того, что потребляет движок (`libamdhip64`,
-`libhsa-runtime64`, `libamd_comgr`, `amdclang++` с gfx906) — ~1.5–2 ГБ:
+Образ один: **gfx906** (MI50/MI60/Radeon Pro VII). ROCm лежит внутри, ядро
+`gemv_f32.hsaco` собирается там же тем же hipcc под `--offload-arch=gfx906`, так
+что на хосте не нужны ни ROCm, ни hipcc. Бинарь динамический (glibc) — `dlopen`
+`libamdhip64.so` иначе не работает в принципе.
 
 ```bash
-./scripts/build-rocm-src.sh --check         # теги и план, без сборки
-./scripts/build-rocm-src.sh                # собрать фундамент (LLVM — часы)
-./scripts/gfx906-up.sh --rocm-from-source  # fulcrum поверх своего ROCm
+docker build -t fulcrum:gfx906 .
+docker compose up -d                      # тот же стек: порт 8090, /dev/kfd, /sys для метрик
+docker exec fulcrum fulcrum devices       # карта и версия HIP
+docker exec fulcrum fulcrum generate /models/model.gguf "Привет" --backend hip --vram-mb 13000
 ```
 
-Подробности и стоимость — [docs/ROCM-STACK.md §10](docs/ROCM-STACK.md#10-своя-сборка-из-исходников-сделано-dockerrocm-hip-srcdockerfile).
-
-**Загрузка моделей — с диагнозом, а не «нет embedding_length».** Файл
-проверяется по контракту до чтения весов: обязательные ключи, умолчания
-(`context_length`, `rope.freq_base`, `head_count_kv`), тензоры, форматы. В ответ
-и в журнал попадает **весь** список того, чего не хватает, с пояснением, зачем
-это нужно:
+Каталог моделей — на хосте, монтируется в `/models`. По умолчанию compose берёт
+`./models` рядом с собой, поэтому **единственная** переменная, которую обычно
+надо поменять:
 
 ```bash
-fulcrum inspect model.gguf --check        # параметры + тензоры + вердикт
-fulcrum inspect model.gguf --check --json # missing_params для скриптов
+cp .env.example .env
+# MODELS_DIR=/home/admin/models
+docker compose up -d --force-recreate
+docker exec fulcrum ls /models
 ```
 
-Что именно требуется от GGUF и какие модели скачать для проверки —
-[MODELS.md](docs/MODELS.md).
+Остальные переменные (`.env.example`): `MODEL_FILE` — что грузить при старте (по
+умолчанию только монитор и вкладка «анализ»), `CONTAINER_NAME`, `PORT`,
+`THREADS`, `CTX`, `VRAM_MB`, `PUID`/`PGID`, `VIDEO_GID`/`RENDER_GID` (права на
+`/dev/kfd`).
 
-**Скачать модель — из веб-страницы, с прогресс-баром.** На вкладке «модель»
-лежит тот же список, что в [MODELS.md](docs/MODELS.md): размер, назначение,
-«нужен токен». Кнопка «Скачать» тянет файл с `huggingface.co` в `FULCRUM_MODELS_DIR`
-(`/models`), показывает проценты, скорость и остаток; отмена убирает `.part`,
-готовый файл проверяется на магию `GGUF` и сразу появляется в списке моделей.
-Свой репозиторий — `owner/name` и (необязательно) имя файла: без имени файл
-подбирается по списку (`Q4_K_M` → `Q4_K_S` → `Q5_K_M` → `Q8_0`, IQ-кванты не
-берём). Каталог в контейнере должен быть `:rw` (иначе — подсказка заменить
-`:ro`), для gated-моделей нужен токен: `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN` в
-окружении или `hf auth login` в контейнере (`~/.cache/huggingface/token`).
-Токен передаётся `curl` через временный конфиг с правами `0600`, в argv его нет.
-`curl` и `ca-certificates` есть во всех официальных образах (`runtime`, `tiny`,
-`gfx906`); если собираете `ext` на своей базе — поставьте их туда сами.
-
-Модель в образ не входит — её монтируют: без `FULCRUM_MODEL` контейнер остаётся
-монитором, с ним поднимается и HTTP-API.
+Сборка без compose (перенос файлом, свой реестр):
 
 ```bash
-# из файла (без Docker Hub): docker save | gzip → docker load
-docker load -i fulcrum-0.1.0-e5-image.tar.gz
-
-# GPU-only стенд: без HIP сервер не поднимется (в образе gfx906 это уже включено)
-#   -e FULCRUM_REQUIRE_GPU=1
-# запуск готового образа (sysfs нужен для метрик GPU, без него gpu=null)
-# слева — путь НА ХОСТЕ, где лежат .gguf (он может быть любым: /home/admin/models, /data/llm…)
-docker run -d --name fulcrum -p 8090:8090 \
-  -v /sys/class/drm:/sys/class/drm:ro \
-  -v "/home/admin/models:/models:rw" \
-  -e FULCRUM_MODEL=/models/model.gguf \
-  fulcrum:0.1.0-e5
-
-# имя контейнера: у голого compose — fulcrum-demo (FULCRUM_NAME=fulcrum вернёт
-# короткое), у gfx906 — fulcrum (CONTAINER_NAME=…). `docker exec <имя> …` идёт по
-# имени контейнера, `docker compose exec fulcrum …` — по имени сервиса (не зависит
-# от имени контейнера, так надёжнее в скриптах).
-#
-# ВАЖНО: голый `docker compose up` поднимает образ БЕЗ ROCm — GPU там нет.
-# На MI50/MI60 запускайте gfx906-стек (ROCm в образе, контейнер `fulcrum`):
-#   docker build --target gfx906 -t fulcrum:gfx906 .
-#   docker compose -f docker-compose.gfx906.yml up -d
-# или оверлей с ROCm с хоста (образ runtime):
-#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
-
-# или через compose (read_only rootfs, tmpfs /tmp, healthcheck);
-# MODELS_DIR — хостовый каталог с .gguf; по умолчанию ./models рядом с compose-файлом,
-# поэтому «в /models 2 файла, но ни одного .gguf» = смонтирован не тот каталог.
-# Образец всех переменных: cp .env.example .env
-MODELS_DIR=/home/admin/models FULCRUM_MODEL=/models/model.gguf docker compose up -d
-docker compose up -d --build     # собрать локально
-FULCRUM_PORT=9000 docker compose up -d   # другой внешний порт
-
-# GPU: ROCm с хоста, ядро собрано на хосте (подробно — docs/DEPLOY.md)
-docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
-
-# сборка вручную (нужен демон docker)
-./scripts/build-image.sh --tag fulcrum:dev --save --check
-./scripts/gfx906-up.sh --model ./models/qwen3.gguf   # MI50: образ + compose + проверки
-
-# сборка БЕЗ docker (песочница, CI без Docker-in-Docker) — тот же формат
-cargo build --release --locked && ./scripts/mkimage.py --tag fulcrum:dev
+./scripts/build-image.sh --check                  # собрать + smoke
+./scripts/build-image.sh --tag fulcrum:0.1.0 --save --push
 ```
 
-`HEALTHCHECK` — это `fulcrum health` (встроенная команда: GET на `/health` и код
-возврата), поэтому ни `curl`, ни busybox в образе не нужны.
+`HEALTHCHECK` — это `fulcrum health` (встроенная команда), поэтому ни `curl`, ни
+busybox в образе не нужны.
 
-Модели монтируются в `/models` (WORKDIR образа), дальше — как обычно:
-
-```bash
-docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
-  inspect /models/model.gguf
-docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
-  generate /models/model.gguf "Once upon a time" --n 32
-```
-
-Теги (`.github/workflows/docker.yml`):
-
-| Тег | Что | Когда |
-|---|---|---|
-| `latest`, `0.1.0` | цель `runtime` (Debian 12, **GPU работает**) | git-тег `v*` или ручной `workflow_dispatch` |
-| `main`, `sha-<короткий>` | тот же образ по ветке/коммиту | тот же прогон (по тегу/вручную) |
-| `tiny`, `tiny-0.1.0` | alpine + musl static, ~9 МБ, **без GPU** | тот же прогон |
-| `pr-<N>` | pull request (только сборка, без пуша) | PR |
-| `1.2.3`, `1.2` | git-тег `v1.2.3` | тег |
-
-Пуш в `main` образы **не** собирает: это стоило 15–26 минут на каждый мерж и
-копило очередь. На main гоняются только тесты (`build.yml`, ~минута), образы
-собираются локально (`scripts/build-image.sh`) и льются в CI «по готовности» —
-тегом или вручную. У `docker.yml` включён `concurrency: cancel-in-progress`:
-новый прогон отменяет предыдущий.
-
-`latest` собирается из цели `runtime` (`target:` в workflow) — иначе CI брал бы
-последнюю стадию `Dockerfile`, а это `tiny`, где `dlopen` (и значит GPU) не
-работает. Готовый стек для dockhand/Portainer —
-[`docker-compose.dockhand.yml`](docker-compose.dockhand.yml).
+Теги (`.github/workflows/docker.yml`): образ собирается на PR (стадия на
+минимальной базе + smoke), а в Docker Hub льётся только по тегу `v*` или вручную
+— `latest`, `1.2.3`, `1.2`, `sha-<короткий>`. На `main` образы не собираются: там
+только тесты (`build.yml`).
 
 Для пуша нужны секреты репозитория `DOCKERHUB_USERNAME` и `DOCKERHUB_TOKEN`
-(токен Docker Hub с правами Read & Write). PR собирается без логина.
+(токен Docker Hub с правами Read & Write).
 
-Развёртывание на реальном железе (GPU, ROCm, чек-лист приёмки, диагностика) —
+Развёртывание на реальном железе, чек-лист приёмки и «если не работает» —
 [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Тесты
@@ -610,13 +501,14 @@ llama.cpp на реальной модели — [docs/TESTING.md §6](docs/TEST
 .
 ├── docs/                      # архитектура, план, тестовая стратегия, схемы, tools/
 ├── install.sh                 # первичная установка: тулчейн → сборка → тесты
-├── Dockerfile                 # сборка на rust:1-alpine → alpine:3.21
-├── docker-compose.yml         # развёртывание: порт 8090, /sys для GPU
+├── Dockerfile                 # образ gfx906: ROCm + бинарь + ядро .hsaco
+├── docker-compose.yml         # тот же стек: /dev/kfd, порт 8090, /sys для метрик
+├── .env.example               # MODELS_DIR/MODEL_FILE/CONTAINER_NAME/VRAM_MB/…
 ├── Cargo.toml                 # workspace (MSRV 1.73, без внешних крейтов)
 ├── Cargo.lock                 # зафиксированные версии (deps нет, но lock в git)
 ├── rust-toolchain.toml        # единый тулчейн для локальной сборки и CI
-├── scripts/demo.sh            # демо: модель → контейнер/процесс → health → подсказки
-├── scripts/build-hip.sh       # HSACO-ядра gfx906 (нужен ROCm)
+├── scripts/build-image.sh     # docker build gfx906 + smoke/--save/--push
+├── scripts/build-hip.sh       # HSACO-ядра gfx906 ядром хоста (нужен ROCm)
 ├── scripts/gpu-acceptance.sh  # приёмка GPU на карте одной командой
 ├── CONTRIBUTING.md            # правила участия, стиль, тесты, релизы
 ├── SECURITY.md                # модель угроз и раскрытие уязвимостей

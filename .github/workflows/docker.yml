@@ -1,16 +1,14 @@
 name: docker
 
+# Образ один — gfx906 (ROCm внутри). Собираем на каждый PR (проверка стадии и
+# smoke), но пушим в Docker Hub только на тег `v*` или по кнопке: на main
+# образы не льём, там остаются тесты (build.yml).
 on:
-  # Образы собираются локально; в CI полная матрица и push в Docker Hub идут
-  # только когда есть что лить: тег `v*` или ручной запуск. Пуш в main больше
-  # не запускает шесть сборок по 15–25 минут — на main остаются тесты (build.yml).
   push:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
-# Один прогон на ветку/тег: новый пуш отменяет предыдущий, а не встаёт в очередь
-# за ним (до этого на main висели две сборки подряд по 20+ минут).
 concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: true
@@ -20,7 +18,7 @@ env:
 
 jobs:
   image:
-    name: образ (runtime, с GPU)
+    name: образ gfx906
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -37,58 +35,27 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # Версия для тега берётся из Cargo.toml, а не из головы: один источник
-      # правды. Тег `0.1.0` — «текущая версия», он переезжает вместе с main;
-      # прибить образ навсегда можно по `sha-<короткий>`.
-      - name: версия из Cargo.toml
-        id: ver
-        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d\" -f2)" >> "$GITHUB_OUTPUT"
+      # Реальная база с ROCm под gfx906 весит ~15 ГБ, в CI это лишние 20–40
+      # минут на каждый PR. Стадию проверяем на минимальной glibc-базе: бинарь
+      # запускается, ветка «компилятора HIP нет» отрабатывает с понятным
+      # предупреждением, dlopen-путь на месте. Сборка .hsaco проверяется на
+      # железе (`docker build` без --build-arg).
+      - name: build стадии gfx906 на debian:12-slim
+        run: |
+          docker build --build-arg ROCM_BASE=debian:12-slim --build-arg GIT_SHA=ci \
+            -t fulcrum:gfx906-ci . 2>&1 | tee /tmp/build.log
+          grep -q 'HIP-компилятора в базе нет' /tmp/build.log \
+            || { echo "ожидали понятное предупреждение про отсутствие hipcc" >&2; exit 1; }
+          docker image inspect fulcrum:gfx906-ci \
+            --format 'env={{.Config.Env}} user={{.Config.User}}'
+          docker run --rm fulcrum:gfx906-ci --help | head -3
+          docker run --rm fulcrum:gfx906-ci devices 2>&1 | grep -q 'libamdhip64'
 
-      - name: теги и метки
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE }}
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=${{ steps.ver.outputs.version }}
-            type=ref,event=branch
-            type=ref,event=pr
-            type=sha,prefix=sha-,format=short
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-
-      # target обязателен: последняя стадия в Dockerfile — `tiny` (alpine, без
-      # dlopen), и без него в Docker Hub уехал бы образ, в котором GPU не
-      # работает в принципе. По умолчанию публикуем `runtime`.
-      - name: build + push
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: runtime
-          # на PR образ не пушим, а загружаем в демон: нужно для smoke-проверки
-          push: ${{ github.event_name != 'pull_request' }}
-          # buildx не разрешает push и load одновременно: на PR загружаем в
-          # демон (для smoke), на main пушим и в smoke тянем обратно — так
-          # проверяется ровно то, что уехало в Docker Hub
-          load: ${{ github.event_name == 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          provenance: ${{ github.event_name != 'pull_request' }}
-
-      # Собирается — не значит запускается. Проверяем, что контейнер стартует,
-      # отвечает /health и /api/stats, отдаёт страницу и корректно ругается на
-      # отсутствующий GGUF. Именно это видит пользователь в `docker run`.
+      # Собирается — не значит запускается: контейнер стартует, отвечает /health,
+      # отдаёт страницу и корректно ругается на отсутствующий GGUF.
       - name: "smoke: контейнер стартует и отвечает"
         run: |
-          image="$(echo '${{ steps.meta.outputs.tags }}' | head -n1)"
-          echo "образ: $image"
-          # на main образ уже в реестре — тянем его, чтобы проверить публикацию
-          if [ "${{ github.event_name }}" != "pull_request" ]; then docker pull "$image"; fi
-          docker run -d --name fulcrum-smoke -p 8090:8090 "$image" serve 0.0.0.0:8090
+          docker run -d --name fulcrum-smoke -p 8090:8090 fulcrum:gfx906-ci serve 0.0.0.0:8090
           trap 'docker logs fulcrum-smoke || true; docker rm -f fulcrum-smoke || true' EXIT
 
           for i in $(seq 1 30); do
@@ -98,133 +65,48 @@ jobs:
 
           echo "--- /health"; curl -fsS http://127.0.0.1:8090/health; echo
           echo "--- /api/stats"; curl -fsS http://127.0.0.1:8090/api/stats | head -c 200; echo
-          echo "--- /"; curl -fsS http://127.0.0.1:8090/ | head -c 80; echo
-
           test "$(curl -fsS http://127.0.0.1:8090/health)" = '{"ok":true}'
           curl -fsS http://127.0.0.1:8090/api/stats | grep -q '"cpu"'
           curl -fsS http://127.0.0.1:8090/ | grep -q '<!doctype html>'
           docker exec fulcrum-smoke fulcrum --help | grep -q 'usage: fulcrum inspect'
 
-          # ожидаемая ошибка: код 1, а не паника
-          if docker run --rm "$image" inspect /nonexistent.gguf; then
+          if docker run --rm fulcrum:gfx906-ci inspect /nonexistent.gguf; then
             echo "inspect на отсутствующем файле должен возвращать 1" >&2
             exit 1
           fi
 
-          # dlopen в образе: статический (musl) бинарь этого не умеет, и GPU-путь
-          # молча выключился бы — поэтому проверяем, что поиск libamdhip64 идёт
-          docker run --rm "$image" devices 2>&1 | grep -q 'libamdhip64' \
-            || { echo "в образе нет dlopen-пути (статическая сборка?)" >&2; exit 1; }
-
-          # healthcheck без shell: сам бинарь умеет `health`
           docker exec fulcrum-smoke /usr/local/bin/fulcrum health \
             || { echo "health-команда не работает" >&2; exit 1; }
 
-          echo "smoke ok: образ живой"
-
-  # Тот же Dockerfile, но цель `tiny` (alpine + musl static, ~9 МБ): монитор и
-  # CPU-инференс на слабом железе. Отдельный тег `-tiny`, чтобы никто не взял
-  # его вместо GPU-образа по ошибке.
-  tiny:
-    name: образ tiny (CPU, без GPU)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: hub login
+      # Реальный образ (с ROCm) собирается и льётся только по тегу/кнопке.
+      - name: версия из Cargo.toml
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: версия и sha
         id: ver
-        run: |
-          echo "version=$(grep -m1 '^version' Cargo.toml | cut -d\" -f2)" >> "$GITHUB_OUTPUT"
-          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d\" -f2)" >> "$GITHUB_OUTPUT"
 
-      # Теги только raw: у `tiny` свой набор имён, чтобы он никогда не совпал с
-      # тегом GPU-образа (`tiny` вместо `latest`, `tiny-sha-…` вместо `sha-…`).
       - name: теги
+        if: github.event_name != 'pull_request'
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=tiny,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=tiny-${{ steps.ver.outputs.version }}
-            type=raw,value=tiny-sha-${{ steps.ver.outputs.sha }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+            type=sha,prefix=sha-,format=short
 
-      - name: build + push
+      - name: build + push (реальная база gfx906)
+        if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v6
         with:
           context: .
-          target: tiny
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # Цель ext: движок поверх произвольного базового образа (например, с ROCm
-  # внутри). Здесь проверяем синтаксис стадии на минимальной базе — если стадия
-  # сломана, пользователь узнает об этом в CI, а не при попытке собрать GPU-образ.
-  ext:
-    name: образ ext (свой базовый образ)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: build ext на debian:12-slim + запуск
-        run: |
-          docker build --target ext --build-arg RUNTIME_BASE=debian:12-slim \
-            -t fulcrum:ext-ci .
-          docker image inspect fulcrum:ext-ci --format 'cmd={{.Config.Cmd}} entry={{.Config.Entrypoint}} user={{.Config.User}}'
-          docker run --rm fulcrum:ext-ci --help | head -3
-          # dlopen-путь в ext тоже есть (база glibc, бинарь динамический)
-          docker run --rm fulcrum:ext-ci devices 2>&1 | grep -q 'libamdhip64'
-          echo "ext ok"
-
-  # Цель gfx906: ROCm внутри образа + ядро gemv, собранное hipcc. Полный
-  # rocm/dev-ubuntu-22.04 в CI тянуть слишком долго, поэтому проверяем стадию на
-  # минимальной glibc-базе: бинарь запускается, а ветка «нет компилятора HIP»
-  # отрабатывает с понятным предупреждением. Сборка .hsaco проверяется на железе.
-  gfx906:
-    name: образ gfx906 (ROCm внутри)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: build gfx906 на debian:12-slim (проверка стадии)
-        run: |
-          docker build --target gfx906 --build-arg ROCM_BASE=debian:12-slim \
-            -t fulcrum:gfx906-ci . 2>&1 | tee /tmp/build.log
-          grep -q 'HIP-компилятора в базе нет' /tmp/build.log \
-            || { echo "ожидали понятное предупреждение про отсутствие hipcc" >&2; exit 1; }
-          docker image inspect fulcrum:gfx906-ci \
-            --format 'env={{.Config.Env}} user={{.Config.User}}'
-          docker run --rm fulcrum:gfx906-ci --help | head -3
-          docker run --rm fulcrum:gfx906-ci devices 2>&1 | grep -q 'libamdhip64'
-          echo "gfx906 ok"
-
-  # Сборка на СТАРОМ docker без BuildKit (legacy-билдер). Именно так выглядит
-  # хост пользователя: buildx не установлен, а `docker build` — классический.
-  # Такой прогон ловит BuildKit-only фичи в Dockerfile: `RUN --mount=type=cache`
-  # однажды прошёл все остальные jobs (там есть setup-buildx) и упал у человека
-  # на 7-м шаге с «the --mount option requires BuildKit».
-  # Быстрая проверка на каждом PR: инструкции, которых legacy-билдер не знает.
   dockerfile-lint:
     name: Dockerfile без BuildKit (статика)
     runs-on: ubuntu-latest
@@ -232,103 +114,3 @@ jobs:
       - uses: actions/checkout@v5
       - name: Dockerfile совместим с legacy-билдером
         run: ./scripts/tests/dockerfile-legacy.sh
-
-  legacy:
-    name: образ без BuildKit (старый docker)
-    runs-on: ubuntu-latest
-    # Настоящая сборка legacy-билдером занимает ~16 минут (cargo с LTO), поэтому
-    # на каждом PR её не гоняем: статика ловит BuildKit-only инструкции за
-    # секунды, а полная сборка идёт на main и по кнопке. Метка `docker` на PR
-    # включает и её.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'docker')
-    timeout-minutes: 60
-    env:
-      DOCKER_BUILDKIT: "0"
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: версия docker
-        run: docker version --format 'клиент {{.Client.Version}}, демон {{.Server.Version}}'
-
-      - name: build runtime legacy-билдером
-        run: |
-          docker build --target runtime -t fulcrum:legacy-ci . 2>&1 | tee /tmp/legacy.log
-          if grep -q 'requires BuildKit' /tmp/legacy.log; then
-            echo "в Dockerfile вернулась BuildKit-only инструкция" >&2
-            exit 1
-          fi
-          docker run --rm fulcrum:legacy-ci --help | head -3
-          echo "runtime legacy ok"
-
-      - name: build gfx906 legacy-билдером
-        run: |
-          docker build --target gfx906 --build-arg ROCM_BASE=debian:12-slim \
-            -t fulcrum:gfx906-legacy-ci . 2>&1 | tee /tmp/legacy906.log
-          if grep -q 'requires BuildKit' /tmp/legacy906.log; then
-            echo "стадия gfx906 снова требует BuildKit" >&2
-            exit 1
-          fi
-          docker image inspect fulcrum:gfx906-legacy-ci --format 'user={{.Config.User}}'
-          docker run --rm fulcrum:gfx906-legacy-ci devices 2>&1 | grep -q 'libamdhip64'
-          echo "gfx906 legacy ok"
-
-  # Образ, собранный БЕЗ docker build (scripts/mkimage.py): именно такой файл
-  # отдают пользователю, когда на машине нет демона. Здесь он же грузится в
-  # докер раннера и проверяется по API — иначе скрипт жил бы без тестов.
-  nodocker:
-    name: образ без docker build
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: кэш cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-image-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: собрать бинарь и демо-модель
-        run: |
-          cargo build --release --locked
-          mkdir -p models
-          cargo run -q --release --locked --example demo_model -- models/demo-tiny.gguf
-
-      - name: собрать образ скриптом (без docker build)
-        run: |
-          ./scripts/mkimage.py --tag fulcrum:ci-nodocker --out /tmp/fulcrum-ci.tar.gz \
-            --list | tail -3
-          ./scripts/mkimage.py --tag fulcrum:ci-nodocker --out /tmp/fulcrum-ci.tar.gz
-
-      - name: docker load + проверки
-        run: |
-          docker load -i /tmp/fulcrum-ci.tar.gz
-          docker image inspect fulcrum:ci-nodocker --format 'size={{.Size}} cmd={{.Config.Cmd}} entry={{.Config.Entrypoint}}'
-          docker run -d --name nd -p 18081:8090 \
-            -v "$PWD/models:/models:ro" \
-            -e FULCRUM_MODEL=/models/demo-tiny.gguf -e FULCRUM_THREADS=2 \
-            fulcrum:ci-nodocker
-          trap 'docker logs nd || true; docker rm -f nd || true' EXIT
-
-          for i in $(seq 1 30); do
-            docker exec nd /usr/local/bin/fulcrum health >/dev/null 2>&1 && break
-            sleep 1
-          done
-          docker exec nd /usr/local/bin/fulcrum health
-
-          echo "--- /v1/models"; curl -fsS http://127.0.0.1:18081/v1/models; echo
-          echo "--- /v1/completions"
-          curl -fsS -X POST http://127.0.0.1:18081/v1/completions \
-            -d '{"prompt":"Привет","max_tokens":4,"temperature":0}'; echo
-          echo "--- stats"
-          curl -fsS http://127.0.0.1:18081/api/stats | grep -o '"model":{[^}]*}'
-
-          test "$(curl -fsS http://127.0.0.1:18081/health)" = '{"ok":true}'
-          curl -fsS -X POST http://127.0.0.1:18081/v1/completions \
-            -d '{"prompt":"Привет","max_tokens":2,"temperature":0,"stream":true}' | grep -q '\[DONE\]'
-
-          # в образе есть загрузчик и dlopen: `devices` должен искать libamdhip64.so
-          docker run --rm fulcrum:ci-nodocker devices 2>&1 | grep -q 'libamdhip64'

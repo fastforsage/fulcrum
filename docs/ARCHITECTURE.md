@@ -286,10 +286,10 @@ TinyLlama 1.1B, 22 слоя, `d = 2048`, heads 32/4, ff 5632, ctx 2048, vocab 32
 | `fulcrum tensor <gguf> <name> [row]` | отладка: деквант строки тензора (mean/std/first8) |
 | `fulcrum serve [addr] [--model FILE] [--backend …] [--threads N] [--ctx N]` | монитор на `0.0.0.0:8090`: `/`, `/api/stats`, `/health`; с `--model` ещё `/v1/models`, `/v1/completions` (JSON и SSE), `/api/generate` |
 | `install.sh` | тулчейн → сборка `--locked` → тесты; `--run`, `--check`, `--install-bin` |
-| `Dockerfile` | `rust:1-alpine` (musl, статический бинарь) → `alpine:3.21`, uid 10001, `WORKDIR /models` |
-| `docker-compose.yml` | порт 8090, `read_only` rootfs, tmpfs `/tmp`, healthcheck, `/sys/class/drm:ro` |
+| `Dockerfile` | `rust:1-slim-bookworm` (бинарь) → база с ROCm под gfx906, ядро `.hsaco` собирается внутри, uid 10001, `WORKDIR /models` |
+| `docker-compose.yml` | единственный стек: `fulcrum:gfx906`, `/dev/kfd`, порт 8090, `read_only` rootfs, tmpfs `/tmp`, healthcheck, `/sys/class/drm:ro` |
 | `.github/workflows/build.yml` | `cargo test` + сборка на каждый PR и пуш в `main` |
-| `.github/workflows/docker.yml` | buildx → Docker Hub `fastforsage/fulcrum` (теги `latest`, `sha-*`, `pr-*`, semver) |
+| `.github/workflows/docker.yml` | стадия + smoke на каждый PR; push `fastforsage/fulcrum` только по тегу `v*` (semver, `latest`, `sha-*`) |
 
 ### 9.1 HTTP-API генерации (E5)
 

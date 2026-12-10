@@ -45,14 +45,11 @@ jobs:
       - name: cargo build --release
         run: cargo build --release --locked
 
-      # скрипты развёртывания: синтаксис + поведение gfx906-up.sh на заглушке docker
-      # + свой ROCm из исходников (Dockerfile, теги, выбор базы) — без Docker и сети
+      # скрипты развёртывания: синтаксис всех и статика Dockerfile (legacy-билдер)
       - name: скрипты развёртывания
         run: |
           for f in scripts/*.sh scripts/tests/*.sh; do bash -n "$f"; done
-          ./scripts/tests/gfx906-up.sh
-          ./scripts/tests/rocm-src.sh
-          ./scripts/tests/dockerfile-prune.sh
+          ./scripts/tests/dockerfile-legacy.sh
 
       # doctor обязан досказать до конца даже там, где нет ни карты, ни ROCm:
       # код возврата может быть 1, а вывод — валидный JSON

@@ -398,4 +398,3 @@ FULCRUM_HSACO=target/hip/gemv_f32.hsaco \
 * [ARCHITECTURE.md §7](ARCHITECTURE.md) — точки расширения под GPU.
 * [PLAN.md](PLAN.md) — этап E4 и критерии приёмки.
 * [TESTING.md](TESTING.md) — пирамида тестов, включая слой бэкендов.
-* [DEMO.md](DEMO.md) — демо без весов (CPU-путь).
