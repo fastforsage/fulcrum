@@ -127,14 +127,23 @@ impl AnyModel {
         }
     }
 
-    /// Прижать веса в RAM (mlock), чтобы первая загрузка не ждала диск.
-    /// Гибриду пока недоступно: у него своя раскладка, и прижатие там не
-    /// реализовано — возвращаем `None`, а вызывающий говорит это вслух.
+    /// Прижать веса в RAM (mlock), чтобы чтение экспертов не уходило на диск.
+    ///
+    /// `experts_only` — фиксировать только матрицы экспертов (23 ГБ файла в
+    /// RAM целиком влезают не всегда, а именно эксперты и есть то, что
+    /// вытесняется из VRAM и читается заново каждый токен).
     pub fn lock_weights(&mut self, experts_only: bool) -> Option<crate::mlock::Report> {
-        let _ = experts_only;
         match self {
-            AnyModel::Dense(m) => Some(if m.cfg.is_moe() { m.lock_experts() } else { m.lock_all() }),
-            AnyModel::Hybrid(_) => None,
+            AnyModel::Dense(m) => Some(if experts_only || m.cfg.is_moe() {
+                m.lock_experts()
+            } else {
+                m.lock_all()
+            }),
+            AnyModel::Hybrid(m) => Some(if experts_only {
+                m.lock_experts()
+            } else {
+                m.lock_all()
+            }),
         }
     }
 

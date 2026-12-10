@@ -386,3 +386,34 @@ fn gpu_attention_matches_host_math() {
         "в профиле нет внимания на карте: {line}"
     );
 }
+
+/// `mlock` на гибриде: раньше он честно отказывался («своя раскладка»), и
+/// 23-гигабайтная модель читала вытесненных экспертов с диска. Теперь диапазоны
+/// матриц экспертов известны, а отчёт говорит правду о том, что удалось.
+#[test]
+fn hybrid_can_lock_expert_ranges() {
+    let m = load("hybrid-mlock");
+    let ranges = m.expert_ranges();
+    assert_eq!(
+        ranges.len(),
+        (N_LAYERS + N_MTB) * 3,
+        "gate/up/down каждого MoE-слоя, включая MTP"
+    );
+    assert!(
+        ranges.iter().all(|(off, len)| *len > 0 && *off < 1 << 20),
+        "диапазоны должны быть внутри файла: {ranges:?}"
+    );
+
+    let rep = m.lock_experts();
+    // лимит RLIMIT_MEMLOCK в песочнице может быть нулевым — это не провал теста.
+    // `requested` считается по страницам, поэтому он не меньше суммы длин.
+    let sum: u64 = ranges.iter().map(|(_, l)| *l as u64).sum();
+    assert!(rep.requested >= sum, "{} < {sum}", rep.requested);
+    assert!(rep.requested > 0);
+    assert!(
+        rep.locked <= rep.requested,
+        "зафиксировать больше, чем просили, нельзя"
+    );
+    let text = rep.describe();
+    assert!(text.contains("mlock"), "{text}");
+}

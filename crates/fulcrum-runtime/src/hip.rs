@@ -181,6 +181,11 @@ struct Cache {
     weights: HashMap<Key, Entry>,
     /// Порядок для вытеснения: спереди — самая давняя матрица.
     order: VecDeque<Key>,
+    /// Сколько раз матрицу спрашивали. У MoE-модели роутер выбирает экспертов
+    /// неравномерно, и «горячие» должны оставаться в VRAM: чисто LRU при
+    /// бюджете меньше рабочего набора каждый токен выбивает всех подряд
+    /// (классическое прокручивание цикла), и попадания падают до нуля.
+    freq: HashMap<Key, u32>,
     used: usize,
     budget: usize,
     /// Матрицы, не влезшие в бюджет: один переиспользуемый буфер.
@@ -235,6 +240,7 @@ impl Cache {
         Cache {
             weights: HashMap::new(),
             order: VecDeque::new(),
+            freq: HashMap::new(),
             used: 0,
             budget,
             staging: None,
@@ -289,6 +295,8 @@ impl Cache {
         let buf = self.weights.get(key).map(|e| Arc::clone(&e.buf))?;
         self.order.retain(|k| k != key);
         self.order.push_back(*key);
+        let n = self.freq.entry(*key).or_insert(0);
+        *n = n.saturating_add(1);
         Some(buf)
     }
 
@@ -298,7 +306,7 @@ impl Cache {
     /// вытеснение случается десятки раз за токен, и аллокация на горячем пути
     /// стоила дороже самого ядра.
     fn evict_for(&mut self, bytes: usize) {
-        let plan = eviction_plan(&self.order, self.used, self.budget, bytes, |k| {
+        let plan = eviction_plan(&self.order, &self.freq, self.used, self.budget, bytes, |k| {
             self.weights.get(k).map(|e| e.bytes).unwrap_or(0)
         });
         for key in plan {
@@ -309,6 +317,7 @@ impl Cache {
                 }
             }
             self.order.retain(|k| *k != key);
+            self.freq.remove(&key);
         }
     }
 
@@ -332,6 +341,7 @@ impl Cache {
                 self.used += bytes;
                 self.weights.insert(key, Entry { buf: Arc::clone(&buf), bytes });
                 self.order.push_back(key);
+                self.freq.entry(key).or_insert(1);
                 return Ok((buf, true));
             }
         }
@@ -359,6 +369,7 @@ impl Cache {
 /// поэтому и тестируется без HIP).
 fn eviction_plan(
     order: &VecDeque<Key>,
+    freq: &HashMap<Key, u32>,
     used: usize,
     budget: usize,
     need: usize,
@@ -369,12 +380,22 @@ fn eviction_plan(
     if need > budget {
         return out;
     }
-    for key in order {
+    // Кого вытеснять: сначала самых редких, при равенстве — самых давних.
+    // Чистый LRU на MoE прокручивает весь набор экспертов каждый токен и не
+    // даёт ни одного попадания; частота держит в VRAM тех, кого роутер
+    // выбирает постоянно.
+    let mut cands: Vec<(u32, usize, Key)> = order
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (freq.get(k).copied().unwrap_or(0), i, *k))
+        .collect();
+    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, key) in cands {
         if used + need <= budget + freed {
             break;
         }
-        freed += size_of(key);
-        out.push(*key);
+        freed += size_of(&key);
+        out.push(key);
     }
     out
 }
@@ -1585,16 +1606,37 @@ mod tests {
     #[test]
     fn eviction_frees_the_oldest_first() {
         let order: VecDeque<Key> = [(0, 0, 0), (1, 0, 0), (2, 0, 0)].into_iter().collect();
+        let same: HashMap<Key, u32> = HashMap::new(); // частоты равны → порядок LRU
         // бюджет 100, занято 80, нужно ещё 40 → мало вытеснить одну (80+40-20=100)
-        let plan = eviction_plan(&order, 80, 100, 40, |_| 20);
+        let plan = eviction_plan(&order, &same, 80, 100, 40, |_| 20);
         assert_eq!(plan, vec![(0, 0, 0)]);
         // 80 + 60 = 140 > 100: двух по 20 Б хватает (140 − 40 = 100)
-        let plan = eviction_plan(&order, 80, 100, 60, |_| 20);
+        let plan = eviction_plan(&order, &same, 80, 100, 60, |_| 20);
         assert_eq!(plan, vec![(0, 0, 0), (1, 0, 0)]);
-        let plan = eviction_plan(&order, 80, 100, 100, |_| 20);
+        let plan = eviction_plan(&order, &same, 80, 100, 100, |_| 20);
         assert_eq!(plan, vec![(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
         // то, что больше бюджета, кэшировать нельзя вообще — план пуст
-        assert!(eviction_plan(&order, 0, 100, 200, |_| 20).is_empty());
+        assert!(eviction_plan(&order, &same, 0, 100, 200, |_| 20).is_empty());
+    }
+
+    /// Бюджет меньше рабочего набора — и чистое LRU прокручивает весь набор:
+    /// каждый токен выбивает всех подряд, попаданий ноль. Роутер MoE выбирает
+    /// экспертов неравномерно, поэтому вытеснять надо самых редких.
+    #[test]
+    fn eviction_keeps_the_hot_matrix_even_if_it_is_oldest() {
+        let order: VecDeque<Key> = [(7, 1, 0), (8, 1, 0), (9, 1, 0)].into_iter().collect();
+        let mut freq: HashMap<Key, u32> = HashMap::new();
+        freq.insert((7, 1, 0), 500); // «горячий» эксперт, но по LRU он самый давний
+        freq.insert((8, 1, 0), 3);
+        freq.insert((9, 1, 0), 1);
+
+        // занято 80 из 100, нужно ещё 40 → хватает одной вытесненной (80+40−20=100)
+        let plan = eviction_plan(&order, &freq, 80, 100, 40, |_| 20);
+        assert_eq!(plan, vec![(9, 1, 0)], "вытесняется самый редкий");
+        // а если освобождать надо две — уходят два редких, горячий остаётся
+        let plan = eviction_plan(&order, &freq, 80, 100, 60, |_| 20);
+        assert_eq!(plan, vec![(9, 1, 0), (8, 1, 0)]);
+        assert!(!plan.contains(&(7, 1, 0)), "горячий должен остаться");
     }
 
     #[test]
