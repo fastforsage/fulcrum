@@ -140,6 +140,90 @@ __device__ __forceinline__ float q6_k_block_dot(const unsigned char *blk,
     return acc;
 }
 
+// --- Q4_K / Q5_K: 256 значений на блок, 4-битные кванты со сдвигом ---
+// y = d·sc·q − dmin·m. 12 байт шкал упакованы шестибитками: для j < 4 это
+// прямые байты, для j ≥ 4 — старшие два бита берутся из q[j−4].
+__device__ __forceinline__ void k_scale_min(const int j, const unsigned char *q,
+                                            float *sc, float *m) {
+    if (j < 4) {
+        *sc = (float)(q[j] & 63);
+        *m = (float)(q[j + 4] & 63);
+    } else {
+        *sc = (float)((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+        *m = (float)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+// Один подблок (32 значения) Q4_K/Q5_K: лейн берёт значение `l` из двух
+// подблоков пары — младшие и старшие 4 бита одного и того же байта qs.
+__device__ __forceinline__ float k4_pair_dot(const unsigned char *qs,
+                                             const unsigned char *qh,
+                                             int bit, int l, int base,
+                                             float d1, float m1, float d2,
+                                             float m2,
+                                             const float *__restrict__ x,
+                                             bool five_bit) {
+    const unsigned char byte = qs[l];
+    const float lo = (float)(byte & 0x0F) + (five_bit ? 16.0f * (float)((qh[l] >> bit) & 1) : 0.0f);
+    const float hi = (float)(byte >> 4) + (five_bit ? 16.0f * (float)((qh[l] >> (bit + 1)) & 1) : 0.0f);
+    return (d1 * lo - m1) * x[base + l] + (d2 * hi - m2) * x[base + l + 32];
+}
+
+__device__ __forceinline__ float q45_k_block_dot(const unsigned char *blk,
+                                                 const float *__restrict__ x,
+                                                 int lane, bool five_bit) {
+    const float d = h2f(*(const unsigned short *)blk);
+    const float dmin = h2f(*(const unsigned short *)(blk + 2));
+    const unsigned char *scales = blk + 4;
+    // у Q5_K старшие биты (qh[32]) лежат ДО qs[128] — как в ggml
+    const unsigned char *qh = blk + 16;
+    const unsigned char *qs = five_bit ? blk + 48 : blk + 16;
+
+    const int half = lane >> 5;  // 0 или 1: какая половина блока (128 значений)
+    const int l = lane & 31;
+    float acc = 0.0f;
+    for (int k = 0; k < 2; ++k) {
+        const int is = 4 * half + 2 * k;
+        float s1, m1, s2, m2;
+        k_scale_min(is, scales, &s1, &m1);
+        k_scale_min(is + 1, scales, &s2, &m2);
+        acc += k4_pair_dot(qs + (2 * half + k) * 32, qh, 2 * (2 * half + k), l,
+                           half * 128 + k * 64, d * s1, dmin * m1, d * s2,
+                           dmin * m2, x, five_bit);
+    }
+    return acc;
+}
+
+// --- IQ4_XS: 136 байт на 256 значений, шкала подблока — 6-битка минус 32,
+// сами значения — по таблице IQ4_NL (нелинейной).
+__device__ __forceinline__ float iq4_xs_block_dot(const unsigned char *blk,
+                                                  const float *__restrict__ x,
+                                                  int lane) {
+    const float KV[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                          1,    13,   25,  38,  53,  69,  89,  113};
+    const float d = h2f(*(const unsigned short *)blk);
+    const unsigned int sh =
+        (unsigned int)blk[2] | ((unsigned int)blk[3] << 8);  // scales_h
+    const unsigned char *sl = blk + 4;                       // scales_l[4]
+    const unsigned char *qs = blk + 8;                       // 128 байт 4-биток
+
+    const int half = lane >> 5;  // 0 или 1: 128 значений
+    const int l = lane & 31;
+    const int j = l & 15;        // внутри подблока: младшая или старшая 4-битка
+    const bool high = (l >> 4) != 0;
+    float acc = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+        const int ib = 4 * half + k;
+        const int lo = (sl[ib >> 1] >> (4 * (ib & 1))) & 0x0F;
+        const int hi = (int)((sh >> (2 * ib)) & 3);
+        const float dl = d * (float)((lo | (hi << 4)) - 32);
+        const unsigned char byte = qs[ib * 16 + j];
+        const int nib = high ? (byte >> 4) : (byte & 0x0F);
+        acc += dl * KV[nib] * x[half * 128 + k * 32 + l];
+    }
+    return acc;
+}
+
 extern "C" __global__ void gemv_quant(const unsigned char *__restrict__ w,
                                       const float *__restrict__ x,
                                       float *__restrict__ y,
@@ -168,6 +252,16 @@ extern "C" __global__ void gemv_quant(const unsigned char *__restrict__ w,
         // (half внутри q6_k_block_dot: 64 лейна × 4 значения = 256)
         for (int b = 0; b < n_in / QK_K; ++b) {
             acc += q6_k_block_dot(r + b * 210, x + b * QK_K, lane);
+        }
+    } else if (dtype == 12 || dtype == 13) { // Q4_K / Q5_K: 144 / 176 байт
+        const int rb = (dtype == 12) ? 144 : 176;
+        const bool five = (dtype == 13);
+        for (int b = 0; b < n_in / QK_K; ++b) {
+            acc += q45_k_block_dot(r + b * rb, x + b * QK_K, lane, five);
+        }
+    } else if (dtype == 23) { // IQ4_XS: 136 байт на 256 значений
+        for (int b = 0; b < n_in / QK_K; ++b) {
+            acc += iq4_xs_block_dot(r + b * 136, x + b * QK_K, lane);
         }
     }
 

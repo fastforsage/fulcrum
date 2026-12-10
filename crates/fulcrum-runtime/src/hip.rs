@@ -469,6 +469,20 @@ impl HipBackend {
     }
 }
 
+/// Сколько значений в блоке у форматов, которые разбирает `gemv_quant`.
+///
+/// `None` — формат идёт старым путём (деквант на CPU → плотный f32). Q4_K,
+/// Q5_K, Q6_K и IQ4_XS здесь потому, что именно они лежат в рабочих файлах
+/// (APEX/UD-кванты 35B): без них веса раздувались бы в 4–8 раз и не влезали
+/// в 32 ГБ HBM.
+pub fn quant_block(dtype: DType) -> Option<usize> {
+    match dtype {
+        DType::Q8_0 => Some(32),
+        DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::IQ4_XS => Some(256),
+        _ => None,
+    }
+}
+
 impl Backend for HipBackend {
     fn name(&self) -> &'static str {
         "hip"
@@ -524,15 +538,12 @@ impl Backend for HipBackend {
         // Квантованные веса (Q8_0/Q6_K) не раздуваем в f32: гоняем ядро прямо
         // по байтам файла. 22 ГБ модели в f32 стали бы 88 ГБ — это и был стоп.
         if let Some(kq) = &self.kernel_quant {
-            let block = match g.dtype {
-                fulcrum_gguf::DType::Q8_0 => 32,
-                fulcrum_gguf::DType::Q6_K => 256,
-                _ => 0,
-            };
             // Ядро читает строку блоками целиком: если ширина на блок не
             // делится, честнее деквантовать на CPU, чем вернуть половину суммы.
-            if block > 0 && g.in_dim() % block == 0 {
-                return self.gemv_quant_kernel(kq, g, y);
+            if let Some(block) = quant_block(g.dtype) {
+                if g.in_dim() % block == 0 {
+                    return self.gemv_quant_kernel(kq, g, y);
+                }
             }
         }
 
@@ -639,20 +650,21 @@ mod tests {
     /// действительно разбирает: иначе получили бы нули вместо логитов.
     #[test]
     fn quant_kernel_covers_the_formats_it_claims() {
-        let supported = |d: fulcrum_gguf::DType| {
-            matches!(d, fulcrum_gguf::DType::Q8_0 | fulcrum_gguf::DType::Q6_K)
-        };
-        assert!(supported(fulcrum_gguf::DType::Q8_0));
-        assert!(supported(fulcrum_gguf::DType::Q6_K));
-        // эти форматы идут старым путём (деквант на CPU → f32), пока для них
-        // нет декванта в ядре
-        for d in [
-            fulcrum_gguf::DType::IQ4_XS,
-            fulcrum_gguf::DType::Q4_K,
-            fulcrum_gguf::DType::Q5_K,
-            fulcrum_gguf::DType::F32,
-        ] {
-            assert!(!supported(d), "{d:?} не должен считаться поддержанным ядром");
+        use fulcrum_gguf::DType;
+        // рабочие файлы 35B: эксперты и внимание в IQ4_XS / Q4_K, хвост — Q5_K/Q6_K
+        for d in [DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::IQ4_XS] {
+            assert_eq!(quant_block(d), Some(256), "{d:?}");
+        }
+        assert_eq!(quant_block(DType::Q8_0), Some(32));
+
+        // блок ядра не должен быть мельче блока формата: иначе лейн прочитает
+        // часть блока и посчитает половину суммы
+        for d in [DType::Q4_K, DType::Q5_K, DType::Q6_K, DType::IQ4_XS, DType::Q8_0] {
+            let (per_block, _) = d.block().expect("у квантованного формата есть блок");
+            assert_eq!(per_block as usize, quant_block(d).unwrap(), "{d:?}");
+        }
+        for d in [DType::F32, DType::F16, DType::Q2_K, DType::IQ2_XXS, DType::Q3_K] {
+            assert_eq!(quant_block(d), None, "{d:?} должен идти старым путём");
         }
     }
 

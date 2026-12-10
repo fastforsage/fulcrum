@@ -323,6 +323,91 @@ fn q6_k_row(vals: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Q4_K: `d = 1`, `dmin = 0`, все шкалы = 1 → значение = 4-битка 0..15.
+fn q4_k_row(vals: &[f32]) -> Vec<u8> {
+    assert_eq!(vals.len() % 256, 0);
+    let mut out = Vec::with_capacity(vals.len() / 256 * 144);
+    for chunk in vals.chunks(256) {
+        let q: Vec<u8> = chunk.iter().map(|v| (*v).round().clamp(0.0, 15.0) as u8).collect();
+        let mut blk = vec![0u8; 144];
+        blk[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1
+                                                             // dmin = 0
+        let scales = [1u8, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1];
+        blk[4..16].copy_from_slice(&scales);
+        for i in 0..4usize {
+            for l in 0..32usize {
+                blk[16 + i * 32 + l] = q[i * 64 + l] | (q[i * 64 + 32 + l] << 4);
+            }
+        }
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+/// Q5_K: то же, но 5 бит — значения 0..31, старший бит в `qh[32]`.
+fn q5_k_row(vals: &[f32]) -> Vec<u8> {
+    assert_eq!(vals.len() % 256, 0);
+    let mut out = Vec::with_capacity(vals.len() / 256 * 176);
+    for chunk in vals.chunks(256) {
+        let q: Vec<u8> = chunk.iter().map(|v| (*v).round().clamp(0.0, 31.0) as u8).collect();
+        let mut blk = vec![0u8; 176];
+        blk[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        let scales = [1u8, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1];
+        blk[4..16].copy_from_slice(&scales);
+        for i in 0..4usize {
+            for l in 0..32usize {
+                let (lo, hi) = (q[i * 64 + l], q[i * 64 + 32 + l]);
+                blk[48 + i * 32 + l] = (lo & 0xF) | ((hi & 0xF) << 4);
+                let b1 = (lo >> 4) & 1;
+                let b2 = (hi >> 4) & 1;
+                blk[16 + l] |= b1 << (2 * i) | b2 << (2 * i + 1);
+            }
+        }
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+/// Таблица IQ4_NL — значения, которые может выдать IQ4_XS.
+const KV_IQ4NL: [f32; 16] = [
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0,
+    89.0, 113.0,
+];
+
+/// IQ4_XS: `d = 1`, код шкалы подблока 33 (`1 | 2<<4` → 33 − 32 = 1), значения
+/// берутся по таблице IQ4_NL.
+fn iq4_xs_row(vals: &[f32]) -> Vec<u8> {
+    assert_eq!(vals.len() % 256, 0);
+    let mut out = Vec::with_capacity(vals.len() / 256 * 136);
+    for chunk in vals.chunks(256) {
+        // индекс в таблице — по значению (кодируем именно табличные значения)
+        let idx: Vec<u8> = chunk
+            .iter()
+            .map(|v| {
+                let mut best = (0usize, f32::MAX);
+                for (i, k) in KV_IQ4NL.iter().enumerate() {
+                    let d = (v - k).abs();
+                    if d < best.1 {
+                        best = (i, d);
+                    }
+                }
+                best.0 as u8
+            })
+            .collect();
+        let mut blk = vec![0u8; 136];
+        blk[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1
+        blk[2..4].copy_from_slice(&0xAAAAu16.to_le_bytes()); // все старшие 2 бита шкал = 2
+        blk[4..8].copy_from_slice(&[0x11, 0x11, 0x11, 0x11]); // все младшие 4 бита = 1
+        for ib in 0..8usize {
+            for j in 0..16usize {
+                blk[8 + ib * 16 + j] = idx[ib * 32 + j] | (idx[ib * 32 + j + 16] << 4);
+            }
+        }
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
 /// Модель с настоящими (не нулевыми) весами в квантованном формате — чтобы
 /// сравнение HIP и CPU было содержательным.
 ///
@@ -330,25 +415,33 @@ fn q6_k_row(vals: &[f32]) -> Vec<u8> {
 /// Q6_K размерности берутся кратными 256.
 fn synth_quantized(tag: &str, dtype: u32) -> std::path::PathBuf {
     use fulcrum_testkit::{GgufBuilder, MetaVal};
-    let d = if dtype == 14 { 256 } else { 64 };
+    let d = if matches!(dtype, 12 | 13 | 14 | 23) { 256 } else { 64 };
     let ff = d;
     let (vocab, n_heads, n_kv, n_layers, ctx) = (32usize, 4usize, 2usize, 2usize, 32usize);
     let dh = d / n_heads;
     let val = |n: usize, seed: f32| -> Vec<f32> {
         let raw: Vec<f32> = (0..n).map(|i| (((i as f32 + 1.0) * seed).sin()) * 0.5).collect();
-        if dtype == 14 {
+        if dtype == 23 {
+            // IQ4_XS кодирует только значения из таблицы IQ4_NL
+            raw.iter().map(|v| v * 110.0).collect()
+        } else if dtype == 14 {
             // Q6_K здесь кодирует только целые из [-32, 31]
             raw.iter().map(|v| (v * 20.0).round()).collect()
+        } else if dtype == 12 || dtype == 13 {
+            // Q4_K/Q5_K — целые 0..15 / 0..31
+            raw.iter().map(|v| (v * 30.0).round()).collect()
         } else {
             raw
         }
     };
     let w = |n: usize, seed: f32| {
         let v = val(n, seed);
-        if dtype == 14 {
-            q6_k_row(&v)
-        } else {
-            q8_0_row(&v)
+        match dtype {
+            14 => q6_k_row(&v),
+            12 => q4_k_row(&v),
+            13 => q5_k_row(&v),
+            23 => iq4_xs_row(&v),
+            _ => q8_0_row(&v),
         }
     };
 
@@ -418,11 +511,11 @@ fn hip_quant_kernel_matches_cpu_on_q8_0_weights() {
     }
 }
 
-/// Q6_K: блок 210 байт на 256 значений, `d` на смещении 208. Раскладка
-/// `ql/qh/sc` должна совпадать с `dequant_q6_k` байт-в-байт, иначе 35B-модель
-/// посчитается тихо неправильно.
-#[test]
-fn hip_quant_kernel_matches_cpu_on_q6_k_weights() {
+/// Квантованные k-форматы, на которых работают реальные файлы (Q4_K/IQ4_XS —
+/// основные в APEX/UD-квантах 35B, Q5_K/Q6_K — хвост), сверяются с CPU
+/// байт-в-байт: раскладка `ql/qh/sc` и таблица IQ4_NL должны совпадать с
+/// `quant.rs`, иначе модель посчитается тихо неправильно.
+fn quant_parity(dtype: u32, name: &str) {
     let Some(lib) = fulcrum_testkit::build_hip_stub() else {
         eprintln!("пропуск: нет gcc");
         return;
@@ -430,7 +523,7 @@ fn hip_quant_kernel_matches_cpu_on_q6_k_weights() {
     let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
     let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
 
-    let path = synth_quantized("hip-q6k-parity", 14);
+    let path = synth_quantized(&format!("hip-{name}-parity"), dtype);
     let mut cpu = LlamaModel::load(&path).unwrap();
     let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
 
@@ -438,6 +531,26 @@ fn hip_quant_kernel_matches_cpu_on_q6_k_weights() {
         let a = cpu.eval_tokens(prompt);
         let b = gpu.eval_tokens(prompt);
         let diff = max_rel_diff(&a, &b);
-        assert!(diff < 1e-6, "Q6_K: HIP и CPU разошлись на {prompt:?}: {diff:e}");
+        assert!(diff < 1e-6, "{name}: HIP и CPU разошлись на {prompt:?}: {diff:e}");
     }
+}
+
+#[test]
+fn hip_quant_kernel_matches_cpu_on_q4_k_weights() {
+    quant_parity(12, "Q4_K");
+}
+
+#[test]
+fn hip_quant_kernel_matches_cpu_on_q5_k_weights() {
+    quant_parity(13, "Q5_K");
+}
+
+#[test]
+fn hip_quant_kernel_matches_cpu_on_q6_k_weights() {
+    quant_parity(14, "Q6_K");
+}
+
+#[test]
+fn hip_quant_kernel_matches_cpu_on_iq4_xs_weights() {
+    quant_parity(23, "IQ4_XS");
 }
