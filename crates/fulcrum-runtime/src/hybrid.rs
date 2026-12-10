@@ -553,7 +553,7 @@ impl HybridModel {
         data: Arc<ModelData>,
         backend: Box<dyn Backend>,
     ) -> Result<Self, String> {
-        let cfg = HybridConfig::from_gguf(g)?;
+        let mut cfg = HybridConfig::from_gguf(g)?;
         let ctx = Ctx { data: &data, backend: &*backend };
 
         let mut layers = Vec::with_capacity(cfg.n_layers);
@@ -588,6 +588,13 @@ impl HybridModel {
             tok_embd.clone()
         };
         let output_norm = llama::load_f32(g, &data, "output_norm.weight")?;
+        // В файле может не быть `<arch>.vocab_size` (у APEX/MTP-квантов его нет),
+        // и тогда словарь выходил нулевым: логиты обрезались до одного, сэмплер
+        // всегда отдавал токен 0. Размер словаря — это ровно число строк
+        // выходной матрицы.
+        if cfg.vocab == 0 {
+            cfg.vocab = output.out_dim;
+        }
 
         let n_full = (0..cfg.n_layers).filter(|&il| !cfg.is_linear(il)).count()
             + usize::from(mtp.is_some());

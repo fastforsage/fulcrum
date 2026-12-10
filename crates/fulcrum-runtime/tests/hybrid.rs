@@ -46,6 +46,11 @@ fn pat(n: usize, seed: f32) -> Vec<f32> {
 }
 
 fn build(tag: &str) -> std::path::PathBuf {
+    build_with(tag, true)
+}
+
+/// `with_vocab_meta = false` — файл без `<arch>.vocab_size` (так у APEX/MTP-квантов).
+fn build_with(tag: &str, with_vocab_meta: bool) -> std::path::PathBuf {
     let d = D as u64;
     let q_dim = (N_HEADS * HEAD) as u64;
     let kv_dim = (N_KV * HEAD) as u64;
@@ -61,7 +66,6 @@ fn build(tag: &str) -> std::path::PathBuf {
         .meta("qwen35moe.attention.key_length", MetaVal::U32(HEAD as u32))
         .meta("qwen35moe.rope.dimension_count", MetaVal::U32(HEAD as u32))
         .meta("qwen35moe.context_length", MetaVal::U32(64))
-        .meta("qwen35moe.vocab_size", MetaVal::U32(VOCAB as u32))
         .meta("qwen35moe.attention.layer_norm_rms_epsilon", MetaVal::F32(1e-5))
         .meta("qwen35moe.expert_count", MetaVal::U32(N_EXPERT as u32))
         .meta("qwen35moe.expert_used_count", MetaVal::U32(1))
@@ -77,6 +81,9 @@ fn build(tag: &str) -> std::path::PathBuf {
         .meta("qwen35moe.ssm.state_size", MetaVal::U32(HEAD_K as u32))
         .meta("qwen35moe.ssm.inner_size", MetaVal::U32(INNER as u32));
 
+    if with_vocab_meta {
+        b = b.meta("qwen35moe.vocab_size", MetaVal::U32(VOCAB as u32));
+    }
     b = b
         .tensor_f32("token_embd.weight", &[d, VOCAB as u64], &pat(D * VOCAB, 0.1))
         .tensor_f32("output_norm.weight", &[d], &ones(D))
@@ -416,4 +423,16 @@ fn hybrid_can_lock_expert_ranges() {
     );
     let text = rep.describe();
     assert!(text.contains("mlock"), "{text}");
+}
+
+/// В APEX/MTP-квантах в файле нет `<arch>.vocab_size`, и словарь получался
+/// нулевым: логиты обрезались до одного, сэмплер всегда отдавал токен 0, а
+/// `decode` печатал пустоту. Размер словаря берём из выходной матрицы.
+#[test]
+fn vocab_falls_back_to_output_matrix() {
+    let path = build_with("hybrid-no-vocab-meta", false);
+    let m = HybridModel::load(&path, Box::new(CpuBackend::default())).unwrap();
+    assert_eq!(m.vocab(), VOCAB, "словарь — число строк output.weight");
+    let mut m = m;
+    assert_eq!(m.forward(3, 0).len(), VOCAB, "логиты не должны обрезаться");
 }
