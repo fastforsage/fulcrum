@@ -629,7 +629,26 @@ fn scan(
     }
 
     // --- тензоры ---
-    let need: Vec<String> = {
+    // У гибрида qwen3.5 другая раскладка: в линейных слоях `attn_qkv`/`ssm_*`,
+    // в полных — `attn_q` с воротми, в хвосте MTP. Список плотной модели к
+    // нему неприменим, поэтому спрашиваем гибридную проверку — она и говорит,
+    // чего не хватает (список один, в `llama.rs`).
+    let hybrid = crate::model::AnyModel::is_hybrid_arch(&arch);
+    if hybrid {
+        let rep = crate::llama::check_layout(g);
+        for name in &rep.missing {
+            c.tensors.push(TensorNeed { present: false, name: name.clone() });
+        }
+        for b in &rep.bad_quants {
+            c.bad_quants.push(b.clone());
+        }
+        if let Some(note) = &rep.note {
+            c.notes.push(note.clone());
+        }
+    }
+    let need: Vec<String> = if hybrid {
+        Vec::new()
+    } else {
         let mut v: Vec<String> = vec!["token_embd.weight".to_string()];
         let is_moe = has_experts;
         let per_layer: Vec<&str> = if is_moe {
@@ -662,7 +681,11 @@ fn scan(
         }
     }
 
-    // лишние тензоры — не мешают, но знать полезно
+    // лишние тензоры — не мешают, но знать полезно; у гибрида свой набор имён,
+    // и он уже разобран гибридной проверкой выше
+    if hybrid {
+        return c;
+    }
     let base_of = |n: &str| {
         n.strip_prefix("blk.")
             .and_then(|r| r.split_once('.'))

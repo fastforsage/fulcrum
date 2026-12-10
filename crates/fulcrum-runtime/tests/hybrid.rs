@@ -308,3 +308,32 @@ fn check_layout_recognises_the_hybrid_graph() {
     assert!(note.contains("1 MTP"), "{note}");
     assert!(rep.missing.is_empty(), "лишние жалобы: {:?}", rep.missing);
 }
+
+/// Два шлюза, через которые `fulcrum generate` проходит до первого токена:
+/// контракт файла и выбор графа по шапке. Раньше CLI грузил `LlamaModel`
+/// напрямую и на гибридном файле падал «нужен другой граф», хотя граф есть.
+#[test]
+fn contract_and_any_model_accept_the_hybrid_file() {
+    let path = build("hybrid-cli-gates");
+
+    let c = fulcrum_runtime::contract::of_path(&path).expect("контракт читается");
+    // В синтетическом файле нет словаря — это его собственная нехватка. А вот
+    // претензий к тензорам быть не должно: список плотной раскладки к гибриду
+    // неприменим (там `attn_qkv`/`ssm_*`, а MTP-блок в хвосте).
+    let lines = c.log_lines().join("\n");
+    assert!(
+        !lines.contains("нет тензора"),
+        "гибрид не должен проверяться плотным списком тензоров:\n{lines}"
+    );
+    assert!(lines.contains("tokenizer.ggml.tokens"), "{lines}");
+
+    let m = fulcrum_runtime::model::AnyModel::open(&path, Box::new(CpuBackend::default()))
+        .expect("AnyModel должен выбрать гибридный граф");
+    assert_eq!(m.kind(), "qwen3.5-гибрид");
+    assert!(m.has_mtp(), "MTP-блок в файле есть");
+    // в основном проходе только ствол: MTP-блок в хвосте файла считается
+    // отдельно и в `block_count` входит
+    assert_eq!(m.n_layers(), N_LAYERS);
+    assert_eq!(m.vocab(), VOCAB);
+    assert_eq!(m.heads().1, N_KV, "kv-головы для KV-кэша");
+}

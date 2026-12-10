@@ -183,7 +183,7 @@ PCIe — то есть виновата была не пересылка.
 ./scripts/build-hip.sh                 # gfx906 → target/hip/gemv_f32.hsaco
 ./scripts/build-hip.sh gfx90a out.hsaco
 
-# 3. Запустить модель (нужен F32-GGUF: кванты на GPU пока не поддержаны)
+# 3. Запустить модель (кванты Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS читаются ядром как есть)
 FULCRUM_HIP_MODULE=target/hip/gemv_f32.hsaco \
   ./target/release/fulcrum generate model-f32.gguf "Hello" --backend hip
 
@@ -200,7 +200,13 @@ FULCRUM_HIP_MODULE=target/hip/gemv_f32.hsaco \
 | `--backend auto` | пробуем GPU; любая проблема → CPU + объяснение в stderr |
 | `--backend hip` | GPU обязателен: нет библиотеки/ядер/поддержки формата → exit 1 |
 | `--hsaco FILE` | путь к HSACO-модулю (важнее `FULCRUM_HSACO`/`FULCRUM_HIP_MODULE`) |
-| `--vram-mb N` | бюджет VRAM под веса (по умолчанию 4096 МиБ; `FULCRUM_VRAM_MB`) |
+| `--vram-mb N` | бюджет VRAM под веса: по умолчанию 6/7 от **свободной** VRAM; `FULCRUM_VRAM_MB` |
+
+Бюджет — это не «сколько весит модель», а сколько весов осядет в VRAM. Что не
+осело, перекачивается по PCIe на каждом токене (`staging` в строке профиля):
+корректно, но медленно. На 16-гигабайтной карте 22-гигабайтный файл целиком не
+влезает ни в каком кванте — поднимайте `--vram-mb` до реально свободного
+объёма минус ~1 ГиБ под контекст, остальное будет стримиться.
 
 Переменные окружения: `FULCRUM_HIP_LIB` (путь к `libamdhip64.so`),
 `FULCRUM_HIP_MODULE` или `FULCRUM_HSACO` (путь к `.hsaco`), `FULCRUM_VRAM_MB`
