@@ -30,6 +30,7 @@
 
 #define WAVE 64
 
+
 extern "C" __global__ void gemv_f32(const float* __restrict__ w,
                                    const float* __restrict__ x,
                                    float* __restrict__ y,
@@ -62,6 +63,106 @@ extern "C" __global__ void gemv_f32(const float* __restrict__ w,
     } else {
         for (int i = lane; i < n_in; i += WAVE) {
             acc = fmaf(r[i], x[i], acc);
+        }
+    }
+
+    #pragma unroll
+    for (int off = WAVE / 2; off > 0; off >>= 1) {
+        acc += __shfl_down(acc, off, WAVE);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+
+// ----------------------------------------------------------------------------
+// Квантованные веса: деквант в момент чтения, без промежуточной копии в f32.
+// Раскладки блоков сверены с dequant_q8_0/dequant_q6_k в
+// crates/fulcrum-kernels/src/quant.rs и лежат байт-в-байт как в файле GGUF.
+// ----------------------------------------------------------------------------
+#define WAVE 64
+#define QK8_0 32
+#define QK_K 256
+
+__device__ __forceinline__ float h2f(const unsigned short h) {
+    // f16 → f32 без инструкций половинной точности: gfx906 их не любит
+    const unsigned int sign = (h >> 15) & 1u;
+    const unsigned int exp = (h >> 10) & 0x1Fu;
+    const unsigned int mant = h & 0x3FFu;
+    if (exp == 0) {
+        const float v = (float)mant * (1.0f / (1u << 24));
+        return sign ? -v : v;
+    }
+    if (exp == 31) {
+        return sign ? -INFINITY : INFINITY;
+    }
+    const unsigned int bits = (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13);
+    return __int_as_float((int)bits);
+}
+
+// --- Q8_0: строка разбита на блоки по 32 значения ---
+__device__ __forceinline__ float q8_0_block_dot(const unsigned char *blk,
+                                                const float *__restrict__ x,
+                                                int lane) {
+    const float d = h2f(*(const unsigned short *)blk);
+    const signed char q = (signed char)blk[2 + lane];
+    return d * (float)q * x[lane];
+}
+
+// --- Q6_K: блок 256 значений, лейн забирает четыре: l, l+32, l+64, l+96 ---
+// Повторяет dequant_q6_k построчно: ql[0..64) и ql[64..128) — две половины по
+// 128 значений; qh[0..32) и qh[32..64); шкалы sc[0..8) и sc[8..16).
+__device__ __forceinline__ float q6_k_block_dot(const unsigned char *blk,
+                                                const float *__restrict__ x,
+                                                int lane) {
+    const int half = lane >> 5;        // 0 или 1: какая половина блока
+    const int l = lane & 31;           // 0..31
+    const unsigned char *ql = blk + half * 64;
+    const unsigned char *qh = blk + 128 + half * 32;
+    const signed char *sc = (const signed char *)(blk + 192 + half * 8);
+
+    const int is = l / 16;
+    const float d = h2f(*(const unsigned short *)(blk + 208));
+
+    const int q1 = (int)(ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4);
+    const int q2 = (int)(ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4);
+    const int q3 = (int)(ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+    const int q4 = (int)(ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+
+    const int base = half * 128;
+    const int i0 = base + l;
+    float acc = d * (float)sc[is] * (float)(q1 - 32) * x[i0];
+    acc += d * (float)sc[is + 2] * (float)(q2 - 32) * x[i0 + 32];
+    acc += d * (float)sc[is + 4] * (float)(q3 - 32) * x[i0 + 64];
+    acc += d * (float)sc[is + 6] * (float)(q4 - 32) * x[i0 + 96];
+    return acc;
+}
+
+extern "C" __global__ void gemv_quant(const unsigned char *__restrict__ w,
+                                      const float *__restrict__ x,
+                                      float *__restrict__ y,
+                                      int n_in,
+                                      int n_out,
+                                      int dtype,
+                                      int row_bytes) {
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wave = threadIdx.x / WAVE;
+    const int row = blockIdx.x * (blockDim.x / WAVE) + wave;
+    if (row >= n_out) {
+        return;
+    }
+
+    const unsigned char *r = w + (long long)row * row_bytes;
+    float acc = 0.0f;
+
+    if (dtype == 8) { // Q8_0: 32 значения на блок
+        for (int b = 0; b < n_in / QK8_0; ++b) {
+            acc += q8_0_block_dot(r + b * 34, x + b * QK8_0, lane);
+        }
+    } else if (dtype == 14) { // Q6_K: 256 значений на блок
+        for (int b = 0; b < n_in / QK_K; ++b) {
+            acc += q6_k_block_dot(r + b * 210, x + b * QK_K, lane);
         }
     }
 
