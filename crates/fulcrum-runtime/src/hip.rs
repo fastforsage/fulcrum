@@ -413,9 +413,10 @@ impl Backend for HipBackend {
         g.validate()?;
         if !self.supports(g.dtype) {
             return Err(format!(
-                "{}: формат {} не поддержан (см. docs/HIP.md)",
+                "{}: формат {} не поддержан — читаем: {}",
                 g.name,
-                g.dtype.name()
+                g.dtype.name(),
+                fulcrum_kernels::quant::supported_list()
             ));
         }
         if y.len() < g.n_out {

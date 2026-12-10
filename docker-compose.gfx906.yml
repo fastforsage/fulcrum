@@ -68,6 +68,11 @@ services:
       #   - ${HF_TOKEN_FILE:-${HOME}/.cache/huggingface/token}:/models/.hf-token:ro
       ROCR_VISIBLE_DEVICES: "0"
       HOME: /tmp
+    # Под чьим uid работает контейнер. Образ собран под 10001, но каталог
+    # моделей на хосте принадлежит вам (обычно 1000) — и запись не работала,
+    # хотя смонтировано `:rw`. Теперь по умолчанию работаем от вашего uid;
+    # если он не 1000, передайте PUID=$(id -u) PGID=$(id -g).
+    user: "${PUID:-1000}:${PGID:-1000}"
     ports:
       - "${PORT:-8090}:8090"
     volumes:

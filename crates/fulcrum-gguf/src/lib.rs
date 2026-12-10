@@ -45,14 +45,21 @@ pub enum DType {
     IQ2_XXS = 16,
     IQ2_XS = 17,
     IQ3_XXS = 18,
+    IQ1_S = 19,
     IQ4_NL = 20,
+    IQ3_S = 21,
+    IQ2_S = 22,
     IQ4_XS = 23,
     I8 = 24,
     I16 = 25,
     I32 = 26,
-    F64 = 27,
-    I64 = 28,
+    I64 = 27,
+    F64 = 28,
+    IQ1_M = 29,
     BF16 = 30,
+    TQ1_0 = 34,
+    TQ2_0 = 35,
+    MXFP4 = 39,
 }
 
 impl DType {
@@ -75,14 +82,21 @@ impl DType {
             16 => DType::IQ2_XXS,
             17 => DType::IQ2_XS,
             18 => DType::IQ3_XXS,
+            19 => DType::IQ1_S,
             20 => DType::IQ4_NL,
+            21 => DType::IQ3_S,
+            22 => DType::IQ2_S,
             23 => DType::IQ4_XS,
             24 => DType::I8,
             25 => DType::I16,
             26 => DType::I32,
-            27 => DType::F64,
-            28 => DType::I64,
+            27 => DType::I64,
+            28 => DType::F64,
+            29 => DType::IQ1_M,
             30 => DType::BF16,
+            34 => DType::TQ1_0,
+            35 => DType::TQ2_0,
+            39 => DType::MXFP4,
             _ => return None,
         })
     }
@@ -126,8 +140,15 @@ impl DType {
             DType::IQ2_XXS => (256, 66),
             DType::IQ2_XS => (256, 74),
             DType::IQ3_XXS => (256, 98),
+            DType::IQ1_S => (256, 50),
             DType::IQ4_NL => (32, 18),
+            DType::IQ3_S => (256, 110),
+            DType::IQ2_S => (256, 82),
             DType::IQ4_XS => (256, 136),
+            DType::IQ1_M => (256, 56),
+            DType::TQ1_0 => (256, 54),
+            DType::TQ2_0 => (256, 66),
+            DType::MXFP4 => (32, 17),
         })
     }
 
@@ -164,6 +185,13 @@ impl DType {
             DType::F64 => "f64",
             DType::I64 => "i64",
             DType::BF16 => "bf16",
+            DType::IQ1_S => "iq1_s",
+            DType::IQ1_M => "iq1_m",
+            DType::IQ2_S => "iq2_s",
+            DType::IQ3_S => "iq3_s",
+            DType::TQ1_0 => "tq1_0",
+            DType::TQ2_0 => "tq2_0",
+            DType::MXFP4 => "mxfp4",
         }
     }
 }
@@ -527,6 +555,14 @@ mod tests {
     #[test]
     fn dtype_names_and_bytes() {
         assert_eq!(DType::from_u32(12), Some(DType::Q4_K));
+        // редкие форматы тоже узнаются — чтобы сказать «не поддержан, возьмите
+        // Q4_K_M», а не «неизвестный тип 21»
+        assert_eq!(DType::from_u32(21), Some(DType::IQ3_S));
+        assert_eq!(DType::from_u32(22), Some(DType::IQ2_S));
+        assert_eq!(DType::from_u32(39), Some(DType::MXFP4));
+        // номера как в ggml: 27 — I64, 28 — F64 (было перепутано)
+        assert_eq!(DType::from_u32(27), Some(DType::I64));
+        assert_eq!(DType::from_u32(28), Some(DType::F64));
         assert_eq!(DType::from_u32(999), None);
         assert_eq!(DType::F16.bytes(), Some(2));
         assert_eq!(DType::Q4_K.bytes(), None); // квант — E2

@@ -40,6 +40,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+# Хеш коммита: попадает в образ (FULCRUM_BUILD) и печатается сервером при
+# старте — «образ не пересобрался» перестаёт быть догадкой.
+GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo local)"
+BUILD_ARGS+=(--build-arg "GIT_SHA=${GIT_SHA}")
+
 command -v docker >/dev/null || {
     echo "docker не найден." >&2
     echo "Без демона образ собирается скриптом: cargo build --release && ./scripts/mkimage.py" >&2

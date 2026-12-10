@@ -186,6 +186,7 @@ select{max-width:320px}
    <div><span>Адрес (base URL)</span><span class="mono" id="c-url">…</span><button class="copy" data-c="url">копировать</button></div>
    <div><span>Модель</span><span class="mono" id="c-model">—</span><button class="copy" data-c="model">копировать</button></div>
    <div><span>API-ключ</span><span class="mono" id="c-key">—</span><button class="copy" data-c="key">копировать</button></div>
+   <div><span>Сборка</span><span class="mono" id="c-build">—</span></div>
   </div>
   <div class="tabs"><button data-t="curl" class="on">cURL</button><button data-t="py">Python</button><button data-t="js">JavaScript</button></div>
   <pre id="snippet">…</pre>
@@ -316,12 +317,25 @@ async function info_load(){
   $("c-url").textContent=info.base;
   $("c-model").textContent=info.model||"— (модель не загружена)";
   $("c-key").textContent=info.key;
+  if($("c-build"))$("c-build").textContent=j.build||"—";
   $("dot").className="dot "+(j.loaded?"ok":"bad");
   $("state").textContent=j.loaded?(j.model+" · загружена"):"модель не загружена";
   $("gen").hidden=!(j.loaded&&!j.key_required);
   if(j.loaded&&j.key_required)$("upd").textContent="генерация из браузера выключена: сервер требует ключ";
   snippet();renderCurrent();
  }catch(e){$("state").textContent="нет связи";$("dot").className="dot bad"}
+}
+// Бэкенд по умолчанию: если у сервера есть GPU (или он запущен с
+// FULCRUM_REQUIRE_GPU=1), выбираем hip, а не cpu — иначе на GPU-стенде модель
+// молча считалась на процессоре и это выглядело как «GPU не работает».
+let backendTouched=false;
+async function pickBackend(){
+ if(backendTouched)return;
+ try{
+  const j=await(await fetch("/api/stats")).json().catch(()=>({}));
+  const sel=$("m-backend");
+  if(sel&&j.gpu)sel.value="hip";
+ }catch(e){}
 }
 let tab="curl";
 function snippet(){
@@ -394,7 +408,8 @@ async function tick(){
   $("tiles").innerHTML=h;
  }catch(e){$("tiles").innerHTML=`<div class="err">нет связи: ${esc(e)}</div>`}
 }
-info_load();tick();
+info_load();tick();pickBackend();
+const msel=$("m-backend");if(msel)msel.addEventListener("change",()=>{backendTouched=true});
 setInterval(tick,2000);setInterval(info_load,10000);
 
 // ---- модель ----
@@ -918,13 +933,26 @@ fn base_url(host: &str, bind: &str) -> String {
     format!("http://{h}")
 }
 
+/// Чем собран этот бинарь: версия + хеш коммита из `FULCRUM_BUILD`.
+///
+/// Зачем в логе и на странице: «я пересобрал образ, а ничего не изменилось»
+/// невозможно отличить от «образ не пересобрался», пока не видно, что внутри.
+pub fn build_stamp() -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    match std::env::var("FULCRUM_BUILD") {
+        Ok(b) if !b.trim().is_empty() => format!("{v}+{}", b.trim()),
+        _ => format!("{v}+local"),
+    }
+}
+
 /// `/api/info`: всё, что нужно, чтобы подключить клиент, — одним JSON.
 fn info_json(req: &Request, hub: &Hub, key: Option<&str>) -> String {
     let engine = hub.engine();
     let engine = engine.as_deref();
     let base = base_url(&req.host, "localhost:8080");
     format!(
-        "{{\"base_url\":\"{}\",\"api_base\":\"{}/v1\",\"model\":{},\"loaded\":{},\"model_info\":{},\"key_required\":{},\"key_hint\":\"{}\",\"endpoints\":[\"/v1/models\",\"/v1/completions\",\"/api/stats\",\"/api/log\",\"/api/bench\",\"/health\"]}}",
+        "{{\"build\":\"{}\",\"base_url\":\"{}\",\"api_base\":\"{}/v1\",\"model\":{},\"loaded\":{},\"model_info\":{},\"key_required\":{},\"key_hint\":\"{}\",\"endpoints\":[\"/v1/models\",\"/v1/completions\",\"/api/stats\",\"/api/log\",\"/api/bench\",\"/health\"]}}",
+        engine::json_escape(&build_stamp()),
         engine::json_escape(&base),
         engine::json_escape(&base),
         match engine {
@@ -1495,10 +1523,15 @@ pub fn serve_hub(bind: &str, hub: Arc<Hub>) -> io::Result<()> {
         LISTEN_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
     }
     let key = api_key();
-    hub.log.push(match hub.engine() {
+    hub.log.push(format!("Fulcrum {} · {}", build_stamp(), match hub.engine() {
         Some(e) => format!("сервер на http://{bind}/ · модель {e:?}"),
         None => format!("сервер на http://{bind}/ · без модели (загрузить можно со страницы)"),
-    });
+    }));
+    hub.log.push(format!(
+        "каталог моделей: {} · читаем форматы: {}",
+        analyze::models_dir().display(),
+        fulcrum_runtime::backend::supported_formats()
+    ));
     if key.is_some() {
         hub.log.push("/v1/* требует ключ из FULCRUM_API_KEY".to_string());
     }

@@ -760,13 +760,102 @@ fn writable(dir: &Path) -> Result<(), String> {
             let _ = std::fs::remove_file(&probe);
             Ok(())
         }
-        Err(e) => Err(format!(
-            "в каталог {} нельзя писать ({e}). В контейнере модели обычно монтируют \
-             только для чтения: замените `:/models:ro` на `:/models:rw` и проверьте \
-             права (`chown` каталога на uid 10001)",
-            dir.display()
-        )),
+        Err(e) => Err(format!("в каталог {} нельзя писать ({e}). {}", dir.display(), diagnosis(dir))),
     }
+}
+
+/// Почему именно нельзя писать и что ровно сделать.
+///
+/// Раньше здесь был один совет «замените :ro на :rw» — и он не помогал, когда
+/// монтирование уже rw, а uid контейнера (10001) не совпадает с владельцем
+/// каталога на хосте (обычно 1000). Гадать не нужно: смонтирован ли каталог
+/// только для чтения, видно в `/proc/self/mountinfo`, владельца — в `stat`.
+fn diagnosis(dir: &Path) -> String {
+    if is_read_only_mount(dir) {
+        return "Каталог смонтирован только для чтения. В docker-compose.gfx906.yml \
+                замените `:/models:ro` на `:/models:rw` и пересоздайте контейнер: \
+                `docker compose -f docker-compose.gfx906.yml up -d --force-recreate`."
+            .to_string();
+    }
+    let euid = libc_geteuid();
+    let (owner_uid, owner_gid, mode) = owner_of(dir);
+    let euid_s = if euid == 0 { "0 (root)".to_string() } else { euid.to_string() };
+    let hint = format!(
+        "Каталог принадлежит uid {owner_uid}:{owner_gid} (права {:o}), а процесс работает \
+         под uid {euid_s}.",
+        mode & 0o7777
+    );
+    if owner_uid != euid {
+        // строки с ${...} держим отдельно: в format! фигурные скобки пришлось
+        // бы экранировать, и текст команды перестаёт быть копируемым глазами
+        const COMPOSE_USER: &str = "user: \"${PUID:-1000}:${PGID:-1000}\"";
+        const RUN_AS_ME: &str = "PUID=$(id -u) PGID=$(id -g) MODELS_DIR=/home/admin/models docker compose -f docker-compose.gfx906.yml up -d --force-recreate";
+        format!(
+            "{hint} Проще всего — запустить контейнер под собой: в docker-compose.gfx906.yml \
+             уже есть `{COMPOSE_USER}`, поэтому достаточно передать ваши номера: \
+             `{RUN_AS_ME}`. Либо один раз разрешить запись всем: `chmod 777 {}`.",
+            dir.display()
+        )
+    } else {
+        format!(
+            "{hint} Права на запись нет: `chmod u+rwx {}` (или `chmod 777`).",
+            dir.display()
+        )
+    }
+}
+
+/// Смонтирован ли каталог (или его предок) только для чтения.
+fn is_read_only_mount(dir: &Path) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut best: Option<bool> = None;
+    let mut best_len = 0;
+    for line in info.lines() {
+        // «36 25 0:32 / /models ro,relatime - ext4 /dev/sda1 rw»
+        let Some((left, right)) = line.split_once(" - ") else { continue };
+        let fields: Vec<&str> = left.split(' ').collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let mnt = PathBuf::from(fields[4]);
+        if !dir.starts_with(&mnt) {
+            continue;
+        }
+        let ro = fields[5].split(',').any(|o| o == "ro")
+            || right.split(' ').nth(2).map(|o| o.split(',').any(|x| x == "ro")) == Some(true);
+        let len = mnt.components().count();
+        if len >= best_len {
+            best_len = len;
+            best = Some(ro);
+        }
+    }
+    best.unwrap_or(false)
+}
+
+fn owner_of(dir: &Path) -> (u32, u32, u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::metadata(dir) {
+            return (m.uid(), m.gid(), m.mode());
+        }
+    }
+    (0, 0, 0o755)
+}
+
+#[cfg(unix)]
+fn libc_geteuid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid(2) без аргументов, без побочных эффектов, всегда успешен.
+    unsafe { geteuid() }
+}
+#[cfg(not(unix))]
+fn libc_geteuid() -> u32 {
+    0
 }
 
 /// `owner/name` — и ничего больше: ни схемы, ни лишних слэшей, ни `..`.
@@ -1090,5 +1179,29 @@ mod tests {
         for bad in ["", "model.bin", "../x.gguf", "sub/x.gguf", "x\\y.gguf", ".gguf"] {
             assert!(check_file(bad).is_err(), "должно отклоняться: {bad}");
         }
+    }
+
+    /// Отказ должен называть uid и готовую команду, а не «замените :ro на :rw»
+    /// (этот совет не помогал: монтирование уже было rw, но uid не совпадал).
+    #[test]
+    fn unwritable_dir_explains_who_owns_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fulcrum-ro-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = writable(&dir).expect_err("в 0555 писать нельзя (кроме root)");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir(&dir);
+        if libc_geteuid() == 0 {
+            return; // root пишет всюду: проверять нечего
+        }
+        assert!(
+            err.contains("uid") || err.contains("только для чтения"),
+            "нет диагноза: {err}"
+        );
+        assert!(
+            err.contains("chmod") || err.contains("PUID") || err.contains(":rw"),
+            "нет готового действия: {err}"
+        );
     }
 }

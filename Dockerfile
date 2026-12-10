@@ -76,6 +76,11 @@ RUN cargo build --release --locked \
 # ---------- tiny: статический musl, только CPU (dlopen нет) ----------
 
 FROM alpine:3.21 AS tiny
+# Хеш коммита, из которого собран образ: печатается в логе старта и на странице,
+# чтобы больше не гадать «пересобрался ли образ». `scripts/build-image.sh`
+# передаёт его сам; при ручной сборке — `--build-arg GIT_SHA=$(git rev-parse --short HEAD)`.
+ARG GIT_SHA=local
+ENV FULCRUM_BUILD=${GIT_SHA}
 
 LABEL org.opencontainers.image.title="fulcrum-tiny" \
       org.opencontainers.image.description="Fulcrum: монитор и CPU-инференс, без GPU (статический musl)" \
@@ -108,6 +113,11 @@ CMD ["serve"]
 # ---------- ext: свой базовый образ (например, с ROCm внутри) ----------
 
 FROM ${RUNTIME_BASE} AS ext
+# Хеш коммита, из которого собран образ: печатается в логе старта и на странице,
+# чтобы больше не гадать «пересобрался ли образ». `scripts/build-image.sh`
+# передаёт его сам; при ручной сборке — `--build-arg GIT_SHA=$(git rev-parse --short HEAD)`.
+ARG GIT_SHA=local
+ENV FULCRUM_BUILD=${GIT_SHA}
 
 LABEL org.opencontainers.image.title="fulcrum-ext" \
       org.opencontainers.image.description="Fulcrum поверх выбранного базового образа (ROCm и т.п.)" \
@@ -174,6 +184,11 @@ CMD ["serve"]
 # пользователю не нужен ни hipcc, ни ./scripts/build-hip.sh на хосте.
 
 FROM ${ROCM_BASE} AS gfx906
+# Хеш коммита, из которого собран образ: печатается в логе старта и на странице,
+# чтобы больше не гадать «пересобрался ли образ». `scripts/build-image.sh`
+# передаёт его сам; при ручной сборке — `--build-arg GIT_SHA=$(git rev-parse --short HEAD)`.
+ARG GIT_SHA=local
+ENV FULCRUM_BUILD=${GIT_SHA}
 
 LABEL org.opencontainers.image.title="fulcrum-gfx906" \
       org.opencontainers.image.description="Fulcrum с ROCm под gfx906 (MI50/MI60) внутри образа" \
@@ -255,6 +270,11 @@ CMD ["serve"]
 # ---------- runtime: цель по умолчанию (glibc, GPU через ROCm с хоста) ----------
 
 FROM debian:12-slim AS runtime
+# Хеш коммита, из которого собран образ: печатается в логе старта и на странице,
+# чтобы больше не гадать «пересобрался ли образ». `scripts/build-image.sh`
+# передаёт его сам; при ручной сборке — `--build-arg GIT_SHA=$(git rev-parse --short HEAD)`.
+ARG GIT_SHA=local
+ENV FULCRUM_BUILD=${GIT_SHA}
 
 LABEL org.opencontainers.image.title="fulcrum" \
       org.opencontainers.image.description="Инференс-движок Fulcrum: GGUF, токенизатор, llama-рантайм, веб-монитор и HTTP-API" \

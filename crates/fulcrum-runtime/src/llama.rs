@@ -60,6 +60,14 @@ pub const KNOWN_ARCHS: &[&str] = &[
     "yi", "tinyllama", "stablelm", "smollm",
 ];
 
+/// Что за архитектуры движок считает по своему графу — для подсказок.
+pub fn supported_archs_list() -> String {
+    format!(
+        "{} (и любая другая с той же раскладкой тензоров)",
+        KNOWN_ARCHS.join(", ")
+    )
+}
+
 /// `Some(текст)` — имя незнакомо, но граф мы считаем совместимым.
 ///
 /// Это предупреждение, а не отказ: решает раскладка тензоров, а имя нужно
@@ -134,8 +142,9 @@ impl LlamaConfig {
         // DeepSeek): молча выдать NaN или чужой ответ хуже, чем отказать.
         if let Some(why) = unsupported_arch(arch) {
             return Err(format!(
-                "архитектура «{arch}» не поддерживается: {why}; \
-                 `fulcrum inspect` покажет параметры модели"
+                "архитектура «{arch}» не поддерживается: {why}. Читаем: {}; \
+                 `fulcrum inspect` покажет параметры модели",
+                supported_archs_list()
             ));
         }
         let get = |k: &str| -> Option<u64> {
