@@ -9,6 +9,13 @@
 
 ### Исправлено
 
+- **«в /models 2 файла, но ни одного *.gguf» — теперь видно, что именно
+  смонтировано.** Подсказка читает `/proc/self/mountinfo` и печатает хостовый
+  каталог, который уехал в `/models` (например `./models` рядом с compose вместо
+  `/home/admin/models`), с прямым указанием задать `MODELS_DIR`. Плюс
+  `.env.example` с `MODELS_DIR`/`FULCRUM_NAME`/`FULCRUM_MODEL`, чтобы это не
+  повторялось: по умолчанию compose берёт `./models`, а не `~/models`.
+
 - **Сборка больше не сыплет предупреждениями**: `HybridModel::from_gguf_with_backend`
   торчал `pub` при `pub(crate) ModelData` (после перехода CLI на `AnyModel` он
   вообще перестал быть нужен — удалён), мёртвый `w_of` (его заменил `f32_of`),

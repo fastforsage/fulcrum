@@ -499,7 +499,9 @@ docker run -d --name fulcrum -p 8090:8090 \
   fulcrum:0.1.0-e5
 
 # или через compose (read_only rootfs, tmpfs /tmp, healthcheck);
-# MODELS_DIR — тот же хостовый каталог, по умолчанию ./models рядом с compose-файлом
+# MODELS_DIR — хостовый каталог с .gguf; по умолчанию ./models рядом с compose-файлом,
+# поэтому «в /models 2 файла, но ни одного .gguf» = смонтирован не тот каталог.
+# Образец всех переменных: cp .env.example .env
 MODELS_DIR=/home/admin/models FULCRUM_MODEL=/models/model.gguf docker compose up -d
 docker compose up -d --build     # собрать локально
 FULCRUM_PORT=9000 docker compose up -d   # другой внешний порт
