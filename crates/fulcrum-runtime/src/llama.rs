@@ -116,11 +116,12 @@ pub fn unsupported_arch(arch: &str) -> Option<&'static str> {
     // полное — раз в N слоёв, плюс гейт на выходе внимания. Это не «другая
     // раскладка», а другая формула: ни один тензор `attn_q/k/v` в линейных
     // слоях не значит того же, что в llama.
-    if hit("qwen3next") || hit("qwen35") || hit("qwen4") {
+    // qwen3.5 (`qwen35moe`) считается своим графом — см. `hybrid.rs`. Здесь
+    // остаются только те, для которых графа нет вовсе.
+    if hit("qwen4") {
         return Some(
-            "гибридное внимание: линейные слои gated delta net (состояние вместо KV) и \
-             полное внимание раз в несколько слоёв — нужен отдельный граф, его в движке \
-             пока нет",
+            "гибрид qwen4: линейное внимание плюс разреженные эксперты другого вида — \
+             графа в движке пока нет",
         );
     }
     if hit("inkling") {
@@ -342,6 +343,10 @@ use crate::contract::{DENSE_FFN, LAYER_TENSORS, MOE_FFN};
 
 /// Проверить раскладку файла, ничего не загружая.
 pub fn check_layout(g: &GgufFile) -> LayoutReport {
+    let arch_name = g.str_meta("general.architecture").unwrap_or("?").to_ascii_lowercase();
+    if crate::model::AnyModel::is_hybrid_arch(&arch_name) {
+        return check_hybrid_layout(g);
+    }
     let cfg = match LlamaConfig::from_gguf(g) {
         Ok(c) => c,
         Err(e) => {
@@ -482,6 +487,150 @@ pub fn check_layout(g: &GgufFile) -> LayoutReport {
     }
 }
 
+/// Проверка раскладки гибрида qwen3.5: у линейных слоёв другой набор тензоров.
+///
+/// Список нужных тензоров берётся из того же места, что и загрузчик
+/// (`hybrid::load_layer`): если они разойдутся, «граф поддержан» станет ложью.
+fn check_hybrid_layout(g: &GgufFile) -> LayoutReport {
+    let cfg = match crate::hybrid::HybridConfig::from_gguf(g) {
+        Ok(c) => c,
+        Err(e) => {
+            return LayoutReport {
+                arch: g.str_meta("general.architecture").unwrap_or("?").to_string(),
+                note: None,
+                n_layers: 0,
+                n_expert: 0,
+                is_moe: false,
+                missing: Vec::new(),
+                bad_quants: Vec::new(),
+                extra: Vec::new(),
+                verdict: Verdict::Reject(format!("шапка гибрида не разобрана: {e}")),
+                kind: RejectKind::BrokenHeader,
+            }
+        }
+    };
+    let names: std::collections::HashSet<&str> = g.tensors.iter().map(|t| t.name.as_str()).collect();
+    let has = |n: &str| names.contains(n);
+
+    let mut missing: Vec<String> = Vec::new();
+    let check = |il: usize, linear: bool, missing: &mut Vec<String>| {
+        let p = |n: &str| format!("blk.{il}.{n}");
+        let mut need: Vec<&str> = vec![
+            "attn_norm.weight",
+            "post_attention_norm.weight",
+            "ffn_gate_inp.weight",
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ];
+        if linear {
+            need.extend([
+                "attn_qkv.weight",
+                "attn_gate.weight",
+                "ssm_beta.weight",
+                "ssm_alpha.weight",
+                "ssm_out.weight",
+            ]);
+        } else {
+            need.extend([
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "attn_q_norm.weight",
+                "attn_k_norm.weight",
+            ]);
+        }
+        for t in need {
+            if !has(&p(t)) {
+                missing.push(format!("blk.{il}.{t}"));
+            }
+        }
+        if linear {
+            for t in ["ssm_conv1d", "ssm_norm"] {
+                if !has(&p(&format!("{t}.weight"))) && !has(&p(t)) {
+                    missing.push(format!("blk.{il}.{t}"));
+                }
+            }
+            // часть тензоров лежит без суффикса `.weight` (ssm_a), часть с ним —
+            // поэтому проверяем пару имён, а не каждое по отдельности
+            if !has(&p("ssm_dt.bias")) {
+                missing.push(format!("blk.{il}.ssm_dt.bias"));
+            }
+            if !has(&p("ssm_a")) && !has(&p("ssm_a.weight")) {
+                missing.push(format!("blk.{il}.ssm_a"));
+            }
+        }
+    };
+
+    check(0, cfg.is_linear(0), &mut missing);
+    // тип слоя и на «полном» слое: проверяем первый полный и первый линейный
+    if let Some(full) = (0..cfg.n_layers).find(|&il| !cfg.is_linear(il)) {
+        check(full, false, &mut missing);
+    }
+    if !has("token_embd.weight") {
+        missing.push("token_embd.weight".to_string());
+    }
+    if !has("output_norm.weight") {
+        missing.push("output_norm.weight".to_string());
+    }
+
+    let mut bad_quants: Vec<String> = Vec::new();
+    for t in &g.tensors {
+        let ok = fulcrum_gguf::DType::from_u32(t.dtype)
+            .map(crate::backend::dequant_supported)
+            .unwrap_or(false);
+        if !ok {
+            bad_quants.push(format!("{}: {}", t.name, dtype_name(t.dtype)));
+        }
+    }
+
+    let n_linear = (0..cfg.n_layers).filter(|&il| cfg.is_linear(il)).count();
+    let n_full = cfg.n_layers - n_linear;
+    let note = format!(
+        "гибрид: {n_linear} линейных + {n_full} полных слоёв{}",
+        if cfg.n_mtp > 0 {
+            format!(" + {} MTP", cfg.n_mtp)
+        } else {
+            String::new()
+        }
+    );
+
+    let (verdict, kind) = if !missing.is_empty() {
+        (
+            Verdict::Reject(format!(
+                "нет тензоров: {} — раскладка не совпала с гибридным графом",
+                missing.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            )),
+            RejectKind::MissingTensors,
+        )
+    } else if !bad_quants.is_empty() {
+        (
+            Verdict::Reject(format!(
+                "{} тензор(ов) в неподдержанном формате: {}",
+                bad_quants.len(),
+                bad_quants.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            )),
+            RejectKind::BadQuants,
+        )
+    } else {
+        (Verdict::LoadWithNote(note.clone()), RejectKind::None)
+    };
+
+    LayoutReport {
+        arch: cfg.arch.clone(),
+        note: Some(note),
+        n_layers: cfg.n_layers + cfg.n_mtp,
+        n_expert: cfg.n_expert,
+        is_moe: cfg.n_expert > 0,
+        missing,
+        bad_quants,
+        extra: Vec::new(),
+        verdict,
+        kind,
+    }
+}
+
 fn has_mtp_marker(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.contains("mtp") || n.contains("nextn") || n.contains("draft") || n.contains("eagle")
@@ -502,7 +651,7 @@ fn dtype_name(id: u32) -> String {
 /// файл отображается в память (`mmap`), и страницы подтягивает ядро — нужные
 /// сейчас веса в кэше, остальные на диске. Для синтетических моделей из тестов
 /// остаётся вариант с готовым `Vec<u8>`.
-enum ModelData {
+pub(crate) enum ModelData {
     Owned(Vec<u8>),
     Mapped { ptr: *mut c_void, len: usize },
 }
@@ -539,7 +688,7 @@ impl Drop for ModelData {
 
 impl ModelData {
     /// Отобразить файл в память; если не вышло — прочитать целиком.
-    fn map(path: &std::path::Path) -> Result<ModelData, String> {
+    pub(crate) fn open(path: &std::path::Path) -> Result<ModelData, String> {
         use std::os::fd::AsRawFd;
         let fail = |e: std::io::Error| format!("{}: {e}", path.display());
         let file = std::fs::File::open(path).map_err(fail)?;
@@ -607,7 +756,7 @@ fn find_tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a fulcrum_gguf::Tens
         .ok_or_else(|| format!("в модели нет тензора {name}"))
 }
 
-fn load_weight(g: &GgufFile, name: &str) -> Result<Weight, String> {
+pub(crate) fn load_weight(g: &GgufFile, name: &str) -> Result<Weight, String> {
     let t = find_tensor(g, name)?;
     let dtype = t
         .dtype_enum()
@@ -629,7 +778,7 @@ fn load_weight(g: &GgufFile, name: &str) -> Result<Weight, String> {
     })
 }
 
-fn load_f32(g: &GgufFile, data: &[u8], name: &str) -> Result<Vec<f32>, String> {
+pub(crate) fn load_f32(g: &GgufFile, data: &[u8], name: &str) -> Result<Vec<f32>, String> {
     let t = find_tensor(g, name)?;
     let total: usize = t.numel() as usize;
     let nbytes = t
@@ -757,7 +906,7 @@ impl LlamaModel {
         backend: Box<dyn Backend>,
     ) -> Result<LlamaModel, String> {
         let g = GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let data = ModelData::map(path)?;
+        let data = ModelData::open(path)?;
         Self::assemble(&g, data, backend)
     }
 
@@ -892,6 +1041,14 @@ impl LlamaModel {
 
     pub fn vocab(&self) -> usize {
         self.cfg.n_vocab
+    }
+
+    /// Пересоздать KV-кэш под новый контекст (сбрасывает состояние).
+    pub fn resize_cache(&mut self) {
+        let len = self.cfg.n_layers * self.cfg.ctx * self.cfg.n_kv_heads * self.cfg.d_head();
+        self.k = vec![0.0; len];
+        self.v = vec![0.0; len];
+        self.pos = 0;
     }
 
     pub fn reset(&mut self) {
@@ -1146,7 +1303,7 @@ fn top_k(p: &[f32], k: usize, norm: bool, scale: f32) -> (Vec<usize>, Vec<f32>) 
 }
 
 /// RMS-норма по каждой голове отдельно (Qwen3 `attn_q_norm`/`attn_k_norm`).
-fn head_rms_norm(x: &mut [f32], w: &[f32], n_heads: usize, dh: usize, eps: f32) {
+pub(crate) fn head_rms_norm(x: &mut [f32], w: &[f32], n_heads: usize, dh: usize, eps: f32) {
     for hh in 0..n_heads {
         let off = hh * dh;
         let mut ss = 0f32;
@@ -1198,7 +1355,7 @@ fn rope(x: &mut [f32], n_heads: usize, dh: usize, rope_dim: usize, pos: usize, b
 /// `llama_model_rope_type` → `LLAMA_ROPE_TYPE_NEOX` для qwen-семейства).
 /// Разница с `rope()` не косметическая: если повернуть не те пары, модель
 /// выдаёт связный, но неверный текст — это трудно заметить на глаз.
-fn rope_neox(x: &mut [f32], n_heads: usize, dh: usize, rope_dim: usize, pos: usize, base: f32) {
+pub(crate) fn rope_neox(x: &mut [f32], n_heads: usize, dh: usize, rope_dim: usize, pos: usize, base: f32) {
     let half = rope_dim / 2;
     for h in 0..n_heads {
         let off = h * dh;

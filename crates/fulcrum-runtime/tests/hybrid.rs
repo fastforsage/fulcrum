@@ -1,0 +1,310 @@
+//! Тесты гибридного графа `qwen35moe` на синтетической модели.
+//!
+//! Настоящий файл — 22 ГБ, в тестах его нет. Поэтому собираем модель той же
+//! **раскладки**, но крошечную: 4 блока ствола + 1 MTP, d=8, головы 2×4,
+//! линейное внимание с 1 головой k и 2 головами v, 2 эксперта top-1.
+//!
+//! Проверяем то, что можно проверить без эталонных логитов: граф собирается,
+//! считает конечные числа, детерминирован, состояние линейных слоёв растёт от
+//! токена к токену, MTP-голова выдаёт логиты по словарю, а маршрутизатор
+//! выбирает того эксперта, чей строке мы дали больший вес.
+
+use fulcrum_runtime::backend::CpuBackend;
+use fulcrum_runtime::hybrid::HybridModel;
+use fulcrum_testkit::{GgufBuilder, MetaVal};
+
+const D: usize = 8;
+const N_LAYERS: usize = 4;
+const N_MTB: usize = 1;
+const N_HEADS: usize = 2;
+const HEAD: usize = 4;
+const N_KV: usize = 1;
+const N_EXPERT: usize = 2;
+const D_FF_EXP: usize = 4;
+const D_FF_SHEXP: usize = 4;
+const VOCAB: usize = 16;
+const D_CONV: usize = 2;
+const N_K: usize = 1;
+const N_V: usize = 2;
+const INNER: usize = 8;
+const HEAD_K: usize = 4;
+
+fn ones(n: usize) -> Vec<f32> {
+    vec![1.0; n]
+}
+
+/// Детерминированные «веса»: не нули (иначе тест проходит на всём подряд) и не
+/// случайные (иначе падение не воспроизвести).
+fn pat(n: usize, seed: f32) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let x = ((i as f32 + 1.0) * (seed + 1.0) * 0.37).sin();
+            (x * 0.5).clamp(-0.9, 0.9)
+        })
+        .collect()
+}
+
+fn build(tag: &str) -> std::path::PathBuf {
+    let d = D as u64;
+    let q_dim = (N_HEADS * HEAD) as u64;
+    let kv_dim = (N_KV * HEAD) as u64;
+    let conv_dim = (2 * N_K * HEAD_K + N_V * (INNER / N_V)) as u64;
+
+    let mut b = GgufBuilder::new()
+        .meta("general.architecture", MetaVal::Str("qwen35moe".into()))
+        .meta("qwen35moe.block_count", MetaVal::U32((N_LAYERS + N_MTB) as u32))
+        .meta("qwen35moe.nextn_predict_layers", MetaVal::U32(N_MTB as u32))
+        .meta("qwen35moe.embedding_length", MetaVal::U32(d as u32))
+        .meta("qwen35moe.attention.head_count", MetaVal::U32(N_HEADS as u32))
+        .meta("qwen35moe.attention.head_count_kv", MetaVal::U32(N_KV as u32))
+        .meta("qwen35moe.attention.key_length", MetaVal::U32(HEAD as u32))
+        .meta("qwen35moe.rope.dimension_count", MetaVal::U32(HEAD as u32))
+        .meta("qwen35moe.context_length", MetaVal::U32(64))
+        .meta("qwen35moe.vocab_size", MetaVal::U32(VOCAB as u32))
+        .meta("qwen35moe.attention.layer_norm_rms_epsilon", MetaVal::F32(1e-5))
+        .meta("qwen35moe.expert_count", MetaVal::U32(N_EXPERT as u32))
+        .meta("qwen35moe.expert_used_count", MetaVal::U32(1))
+        .meta("qwen35moe.expert_feed_forward_length", MetaVal::U32(D_FF_EXP as u32))
+        .meta(
+            "qwen35moe.expert_shared_feed_forward_length",
+            MetaVal::U32(D_FF_SHEXP as u32),
+        )
+        .meta("qwen35moe.full_attention_interval", MetaVal::U32(2))
+        .meta("qwen35moe.ssm.conv_kernel", MetaVal::U32(D_CONV as u32))
+        .meta("qwen35moe.ssm.group_count", MetaVal::U32(N_K as u32))
+        .meta("qwen35moe.ssm.time_step_rank", MetaVal::U32(N_V as u32))
+        .meta("qwen35moe.ssm.state_size", MetaVal::U32(HEAD_K as u32))
+        .meta("qwen35moe.ssm.inner_size", MetaVal::U32(INNER as u32));
+
+    b = b
+        .tensor_f32("token_embd.weight", &[d, VOCAB as u64], &pat(D * VOCAB, 0.1))
+        .tensor_f32("output_norm.weight", &[d], &ones(D))
+        .tensor_f32("output.weight", &[d, VOCAB as u64], &pat(D * VOCAB, 0.2));
+
+    for il in 0..(N_LAYERS + N_MTB) {
+        let p = |n: &str| format!("blk.{il}.{n}");
+        let linear = il < N_LAYERS && (il + 1) % 2 != 0;
+
+        b = b
+            .tensor_f32(&p("attn_norm.weight"), &[d], &ones(D))
+            .tensor_f32(&p("post_attention_norm.weight"), &[d], &ones(D))
+            // маршрутизатор: у эксперта 1 строка жирнее — его и должен выбрать top-1
+            .tensor_f32(
+                &p("ffn_gate_inp.weight"),
+                &[d, N_EXPERT as u64],
+                &{
+                    // строки матрицы идут экспертами: [эксперт][d], поэтому
+                    // «жирная» строка второго эксперта — это v[D..2*D]
+                    let mut v = vec![0.1f32; D * N_EXPERT];
+                    for i in 0..D {
+                        v[D + i] = 1.0;
+                    }
+                    v
+                },
+            )
+            .tensor_f32(
+                &p("ffn_gate_exps.weight"),
+                &[d, D_FF_EXP as u64, N_EXPERT as u64],
+                &pat(D * D_FF_EXP * N_EXPERT, il as f32 + 0.3),
+            )
+            .tensor_f32(
+                &p("ffn_up_exps.weight"),
+                &[d, D_FF_EXP as u64, N_EXPERT as u64],
+                &pat(D * D_FF_EXP * N_EXPERT, il as f32 + 0.4),
+            )
+            .tensor_f32(
+                &p("ffn_down_exps.weight"),
+                &[D_FF_EXP as u64, d, N_EXPERT as u64],
+                &pat(D * D_FF_EXP * N_EXPERT, il as f32 + 0.5),
+            )
+            .tensor_f32(&p("ffn_gate_inp_shexp.weight"), &[d], &pat(D, il as f32 + 0.6))
+            .tensor_f32(
+                &p("ffn_gate_shexp.weight"),
+                &[d, D_FF_SHEXP as u64],
+                &pat(D * D_FF_SHEXP, il as f32 + 0.7),
+            )
+            .tensor_f32(
+                &p("ffn_up_shexp.weight"),
+                &[d, D_FF_SHEXP as u64],
+                &pat(D * D_FF_SHEXP, il as f32 + 0.8),
+            )
+            .tensor_f32(
+                &p("ffn_down_shexp.weight"),
+                &[D_FF_SHEXP as u64, d],
+                &pat(D * D_FF_SHEXP, il as f32 + 0.9),
+            );
+
+        if linear {
+            b = b
+                .tensor_f32(&p("attn_qkv.weight"), &[d, conv_dim], &pat(D * conv_dim as usize, il as f32 + 1.1))
+                .tensor_f32(
+                    &p("attn_gate.weight"),
+                    &[d, (N_V * (INNER / N_V)) as u64],
+                    &pat(D * INNER, il as f32 + 1.2),
+                )
+                .tensor_f32(&p("ssm_beta.weight"), &[d, N_V as u64], &pat(D * N_V, il as f32 + 1.3))
+                .tensor_f32(&p("ssm_alpha.weight"), &[d, N_V as u64], &pat(D * N_V, il as f32 + 1.4))
+                .tensor_f32(
+                    &p("ssm_conv1d.weight"),
+                    &[D_CONV as u64, conv_dim],
+                    &pat(D_CONV * conv_dim as usize, il as f32 + 1.5),
+                )
+                .tensor_f32(&p("ssm_dt.bias"), &[N_V as u64], &vec![0.5; N_V])
+                .tensor_f32(&p("ssm_a.weight"), &[N_V as u64], &vec![-1.0; N_V])
+                .tensor_f32(
+                    &p("ssm_norm.weight"),
+                    &[(INNER / N_V) as u64],
+                    &ones(INNER / N_V),
+                )
+                .tensor_f32(
+                    &p("ssm_out.weight"),
+                    &[INNER as u64, d],
+                    &pat(D * INNER, il as f32 + 1.6),
+                );
+        } else {
+            b = b
+                .tensor_f32(
+                    &p("attn_q.weight"),
+                    &[d, q_dim * 2],
+                    &pat(D * q_dim as usize * 2, il as f32 + 2.1),
+                )
+                .tensor_f32(&p("attn_k.weight"), &[d, kv_dim], &pat(D * kv_dim as usize, il as f32 + 2.2))
+                .tensor_f32(&p("attn_v.weight"), &[d, kv_dim], &pat(D * kv_dim as usize, il as f32 + 2.3))
+                .tensor_f32(
+                    &p("attn_output.weight"),
+                    &[q_dim, d],
+                    &pat(D * q_dim as usize, il as f32 + 2.4),
+                )
+                .tensor_f32(&p("attn_q_norm.weight"), &[HEAD as u64], &ones(HEAD))
+                .tensor_f32(&p("attn_k_norm.weight"), &[HEAD as u64], &ones(HEAD));
+        }
+
+        // «веса» MTP-головы
+        if il == N_LAYERS {
+            b = b
+                .tensor_f32(
+                    &p("nextn.eh_proj.weight"),
+                    &[(2 * D) as u64, d],
+                    &pat(D * 2 * D, 3.1),
+                )
+                .tensor_f32(&p("nextn.enorm.weight"), &[d], &ones(D))
+                .tensor_f32(&p("nextn.hnorm.weight"), &[d], &ones(D))
+                .tensor_f32(&p("nextn.shared_head_norm.weight"), &[d], &ones(D));
+        }
+    }
+
+    let path = b.write(tag);
+    path
+}
+
+fn load(tag: &str) -> HybridModel {
+    let path = build(tag);
+    HybridModel::load(&path, Box::new(CpuBackend::default()))
+        .expect("гибрид должен загрузиться")
+}
+
+#[test]
+fn hybrid_model_loads_and_splits_layers() {
+    let m = load("hybrid-load");
+    assert_eq!(m.cfg.n_layers, N_LAYERS);
+    assert_eq!(m.cfg.n_mtp, N_MTB);
+    // при интервале 2: слои 0 и 2 линейные, 1 и 3 полные
+    assert_eq!(m.n_linear_layers(), 2);
+    assert!(m.has_mtp(), "MTP-блок должен подхватиться из blk.4");
+}
+
+#[test]
+fn forward_is_finite_and_deterministic() {
+    let mut m = load("hybrid-fwd");
+    let a = m.forward(3, 0);
+    assert_eq!(a.len(), VOCAB);
+    assert!(a.iter().all(|v| v.is_finite()), "логиты: {a:?}");
+
+    m.reset();
+    let b = m.forward(3, 0);
+    assert_eq!(a, b, "один и тот же токен — те же логиты");
+
+    // разные токены не должны давать одинаковый ответ (иначе граф «не видит» вход)
+    m.reset();
+    let c = m.forward(5, 0);
+    assert_ne!(a, c);
+}
+
+#[test]
+fn sequence_advances_linear_state() {
+    let mut m = load("hybrid-seq");
+    // состояние линейных слоёв начинается с нуля и меняется после токена
+    let before: Vec<f32> = m
+        .state
+        .delta
+        .iter()
+        .map(|s| s.s.iter().map(|v| v.abs()).sum::<f32>())
+        .collect();
+    assert!(before.iter().all(|v| *v == 0.0), "старт: пустое состояние");
+
+    for (pos, tok) in [1u32, 4, 7, 2, 9].iter().enumerate() {
+        let _ = m.forward(*tok, pos);
+    }
+    let after: Vec<f32> = m
+        .state
+        .delta
+        .iter()
+        .map(|s| s.s.iter().map(|v| v.abs()).sum::<f32>())
+        .collect();
+    assert!(
+        after.iter().all(|v| *v > 0.0),
+        "после пяти токенов состояние не может остаться нулевым: {after:?}"
+    );
+    assert!(after.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn router_picks_the_expert_with_the_heavier_row() {
+    let m = load("hybrid-route");
+    // слой 0 линейный, но маршрутизатор там такой же
+    let h = vec![1.0f32; D];
+    let (idx, w) = m.route(0, &h).expect("слой 0 с экспертами");
+    assert_eq!(idx, vec![1], "вторая строка гейта жирнее — она и должна выиграть");
+    // веса — это softmax по всем экспертам, а не «1.0 победителю»: второй
+    // эксперт с более слабой строкой всё равно получает небольшую долю
+    assert!(w[0] > 0.99, "доля выбранного эксперта должна быть почти 1, а тут {}", w[0]);
+}
+
+#[test]
+fn mtp_head_produces_logits_over_vocab() {
+    let mut m = load("hybrid-mtp");
+    let (_logits, hidden) = m.forward_with_hidden(3, 0);
+    assert_eq!(hidden.len(), D);
+    // MTP-слот KV: MTP-блок пишет в последний слот, поэтому позиция 1
+    let v = m.mtp_logits(&hidden, 4, 1).expect("MTP должен посчитать логиты");
+    assert_eq!(v.len(), VOCAB);
+    assert!(v.iter().all(|x| x.is_finite()), "логиты MTP: {v:?}");
+}
+
+#[test]
+fn context_longer_than_one_token_is_fine() {
+    let mut m = load("hybrid-ctx");
+    let mut last = Vec::new();
+    for pos in 0..8 {
+        last = m.forward((pos as u32) % VOCAB as u32, pos);
+        assert!(last.iter().all(|v| v.is_finite()), "позиция {pos}: {last:?}");
+    }
+    assert_eq!(m.state.pos, 8);
+}
+
+/// Аудит файла должен узнавать гибрид: «граф поддержан» с раскладкой слоёв.
+/// Это тот же путь, которым `fulcrum inspect /models` отвечает на вопрос
+/// «поедет ли эта модель».
+#[test]
+fn check_layout_recognises_the_hybrid_graph() {
+    use fulcrum_runtime::llama::{check_layout, LayoutReport};
+    let path = build("hybrid-check");
+    let g = fulcrum_gguf::GgufFile::open(&path).expect("шапка");
+    let rep: LayoutReport = check_layout(&g);
+    assert!(rep.verdict.loads(), "вердикт: {:?}", rep.verdict.reason());
+    let note = rep.verdict.reason().unwrap_or("");
+    assert!(note.contains("гибрид"), "{note}");
+    assert!(note.contains("2 линейных") && note.contains("2 полных"), "{note}");
+    assert!(note.contains("1 MTP"), "{note}");
+    assert!(rep.missing.is_empty(), "лишние жалобы: {:?}", rep.missing);
+}

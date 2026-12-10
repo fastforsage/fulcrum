@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use fulcrum_runtime::backend::Backend;
-use fulcrum_runtime::llama::LlamaModel;
+use fulcrum_runtime::model::AnyModel;
 use fulcrum_tokenizer::Tokenizer;
 
 /// Параметры одного запроса на генерацию.
@@ -64,7 +64,7 @@ pub struct ModelInfo {
 /// HTTP-соединения обслуживаются разными потоками. Это честная
 /// последовательная обработка: GPU/CPU всё равно считает один токен за раз.
 pub struct Engine {
-    model: Mutex<LlamaModel>,
+    model: Mutex<AnyModel>,
     tok: Tokenizer,
     pub id: String,
     pub created: u64,
@@ -82,8 +82,13 @@ impl Engine {
     /// они читаются на каждом промахе кэша; для плотной модели — весь файл.
     pub fn lock_weights(&self) -> fulcrum_runtime::mlock::Report {
         match self.model.lock() {
-            Ok(m) if m.cfg.is_moe() => m.lock_experts(),
-            Ok(m) => m.lock_all(),
+            Ok(guard) => match &*guard {
+                AnyModel::Dense(m) if m.cfg.is_moe() => m.lock_experts(),
+                AnyModel::Dense(m) => m.lock_all(),
+                // у гибрида блокировка пока не размечена по диапазонам: молчим,
+                // а не делаем вид, что зафиксировали
+                AnyModel::Hybrid(_) => fulcrum_runtime::mlock::Report::default(),
+            },
             Err(_) => fulcrum_runtime::mlock::Report::default(),
         }
     }
@@ -102,9 +107,14 @@ impl Engine {
         let g = fulcrum_gguf::GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let tok = Tokenizer::from_gguf(&g).map_err(|e| format!("{}: {e}", path.display()))?;
         drop(g);
-        let mut model = LlamaModel::load_with_backend(path, backend)?;
+        // Граф выбирается по архитектуре из шапки: llama-семейство или гибрид
+        // qwen3.5 (линейные слои gated delta net).
+        let mut model = AnyModel::open(path, backend)?;
         if let Some(c) = ctx {
-            model.cfg.ctx = c.min(model.cfg.ctx);
+            let c = c.min(model.ctx());
+            if c != model.ctx() {
+                model.set_ctx(c);
+            }
         }
         let id = path
             .file_stem()
@@ -117,10 +127,10 @@ impl Engine {
         let info = ModelInfo {
             backend: model.backend_name().to_string(),
             threads: model.threads(),
-            layers: model.cfg.n_layers,
-            d_model: model.cfg.d_model,
-            vocab: model.cfg.n_vocab,
-            ctx: model.cfg.ctx,
+            layers: model.n_layers(),
+            d_model: model.d_model(),
+            vocab: model.vocab(),
+            ctx: model.ctx(),
         };
         Ok(Engine {
             model: Mutex::new(model),
@@ -173,7 +183,7 @@ impl Engine {
         mut emit: impl FnMut(&str) -> bool,
     ) -> Result<GenResult, String> {
         let mut model = self.model.lock().map_err(|_| "модель занята".to_string())?;
-        let ctx = model.cfg.ctx;
+        let ctx = model.ctx();
         let started = std::time::Instant::now();
         // BOS — по метаданным словаря: у BPE-моделей (Qwen) его обычно нет,
         // у SPM-моделей (llama/mistral) — есть
@@ -207,7 +217,7 @@ impl Engine {
         let mut emitted_len = 0usize;
 
         while res.completion_tokens < o.max_tokens {
-            if model.pos >= ctx {
+            if model.pos() >= ctx {
                 res.reason = "length";
                 break;
             }
@@ -240,7 +250,7 @@ impl Engine {
                 res.stopped = true;
                 break;
             }
-            let pos = model.pos;
+            let pos = model.pos();
             logits = model.forward(next, pos);
         }
         self.record(&res, started);
