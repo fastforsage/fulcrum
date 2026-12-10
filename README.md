@@ -498,9 +498,17 @@ docker run -d --name fulcrum -p 8090:8090 \
   -e FULCRUM_MODEL=/models/model.gguf \
   fulcrum:0.1.0-e5
 
-# имя контейнера по умолчанию — fulcrum-demo (FULCRUM_NAME=fulcrum вернёт короткое);
-# `docker exec <имя> …` — по имени контейнера, `docker compose exec fulcrum …` — по
-# имени сервиса (не зависит от имени контейнера, так надёжнее в скриптах)
+# имя контейнера: у голого compose — fulcrum-demo (FULCRUM_NAME=fulcrum вернёт
+# короткое), у gfx906 — fulcrum (CONTAINER_NAME=…). `docker exec <имя> …` идёт по
+# имени контейнера, `docker compose exec fulcrum …` — по имени сервиса (не зависит
+# от имени контейнера, так надёжнее в скриптах).
+#
+# ВАЖНО: голый `docker compose up` поднимает образ БЕЗ ROCm — GPU там нет.
+# На MI50/MI60 запускайте gfx906-стек (ROCm в образе, контейнер `fulcrum`):
+#   docker build --target gfx906 -t fulcrum:gfx906 .
+#   docker compose -f docker-compose.gfx906.yml up -d
+# или оверлей с ROCm с хоста (образ runtime):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 
 # или через compose (read_only rootfs, tmpfs /tmp, healthcheck);
 # MODELS_DIR — хостовый каталог с .gguf; по умолчанию ./models рядом с compose-файлом,
