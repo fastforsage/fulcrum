@@ -22,7 +22,7 @@
 //! заглушке `crates/fulcrum-testkit/src/hip_stub.c`, поэтому проводка
 //! проверяется в CI без видеокарты.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -93,6 +93,14 @@ type Key = (usize, usize, u32);
 struct Entry {
     buf: Arc<Buffer>,
     bytes: usize,
+    /// Метка последнего обращения. Монотонно растёт на каждом `get`: сравнение
+    /// двух чисел даёт «давность» без обхода очереди.
+    tick: u64,
+    /// Сколько раз матрицу спрашивали. У MoE роутер выбирает экспертов
+    /// неравномерно, и «горячие» должны оставаться в VRAM: чисто LRU при
+    /// бюджете меньше рабочего набора каждый токен выбивает всех подряд
+    /// (классическое прокручивание цикла), и попадания падают до нуля.
+    freq: u32,
 }
 
 /// Быстрый транспорт «хост ↔ устройство».
@@ -180,15 +188,20 @@ impl Transport {
 
 /// Состояние VRAM под один бэкенд.
 struct Cache {
-    /// Плотные f32-матрицы в VRAM.
+    /// Плотные f32-матрицы в VRAM. Давность и частота лежат в самих записях —
+    /// см. [`Entry::tick`].
+    ///
+    /// Раньше рядом жили `VecDeque<Key> order` и `HashMap<Key, u32> freq`, и
+    /// `get` делал `order.retain(|k| k != key)`. На 35B-модели в бюджет
+    /// 12.8 ГиБ влезает ~16 тысяч матриц, то есть одно попадание стоило
+    /// 16 тысяч сравнений, а GEMV за токен — 1311. Второй раз это же место
+    /// платило за сортировку 16 тысяч кандидатов на каждом вытеснении (их
+    /// сотни за токен). В профиле это выглядело как «загрузка весов 170 мс»,
+    /// хотя по PCIe ехало всего 186 МБ (19 мс при 10 ГБ/с).
     weights: HashMap<Key, Entry>,
-    /// Порядок для вытеснения: спереди — самая давняя матрица.
-    order: VecDeque<Key>,
-    /// Сколько раз матрицу спрашивали. У MoE-модели роутер выбирает экспертов
-    /// неравномерно, и «горячие» должны оставаться в VRAM: чисто LRU при
-    /// бюджете меньше рабочего набора каждый токен выбивает всех подряд
-    /// (классическое прокручивание цикла), и попадания падают до нуля.
-    freq: HashMap<Key, u32>,
+    /// Счётчик обращений: `tick` каждой записи — его значение в момент
+    /// последнего `get`. Растёт монотонно, сравнение чисел = сравнение давности.
+    clock: u64,
     used: usize,
     budget: usize,
     /// Матрицы, не влезшие в бюджет: один переиспользуемый буфер.
@@ -242,8 +255,7 @@ impl Cache {
     fn new(budget: usize) -> Cache {
         Cache {
             weights: HashMap::new(),
-            order: VecDeque::new(),
-            freq: HashMap::new(),
+            clock: 0,
             used: 0,
             budget,
             staging: None,
@@ -294,13 +306,16 @@ impl Cache {
     }
 
     /// Взять матрицу из кэша (и отметить её как «свежую»).
+    ///
+    /// O(1): две записи в найденную запись, без обхода остальных матриц. Это
+    /// горячий путь — 1311 вызовов на токен у 35B-модели.
     fn get(&mut self, key: &Key) -> Option<Arc<Buffer>> {
-        let buf = self.weights.get(key).map(|e| Arc::clone(&e.buf))?;
-        self.order.retain(|k| k != key);
-        self.order.push_back(*key);
-        let n = self.freq.entry(*key).or_insert(0);
-        *n = n.saturating_add(1);
-        Some(buf)
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let e = self.weights.get_mut(key)?;
+        e.tick = tick;
+        e.freq = e.freq.saturating_add(1);
+        Some(Arc::clone(&e.buf))
     }
 
     /// Вытеснить самые давние матрицы, пока не освободится `bytes`.
@@ -309,18 +324,28 @@ impl Cache {
     /// вытеснение случается десятки раз за токен, и аллокация на горячем пути
     /// стоила дороже самого ядра.
     fn evict_for(&mut self, bytes: usize) {
-        let plan = eviction_plan(&self.order, &self.freq, self.used, self.budget, bytes, |k| {
-            self.weights.get(k).map(|e| e.bytes).unwrap_or(0)
-        });
-        for key in plan {
-            if let Some(e) = self.weights.remove(&key) {
-                self.used -= e.bytes;
-                if let Ok(buf) = Arc::try_unwrap(e.buf) {
-                    self.give_buf(buf);
+        // Один проход по кэшу на пачку жертв вместо «собрать всех кандидатов и
+        // отсортировать». Свобождается обычно 1–2 матрицы, а проход по 16
+        // тысячам записей дешевле сортировки в разы (см. `worst_batch`).
+        let mut left = self.used.saturating_add(bytes).saturating_sub(self.budget);
+        while left > 0 {
+            let victims = worst_batch(
+                self.weights.iter().map(|(k, e)| (e.freq, e.tick, *k, e.bytes)),
+                BATCH,
+            );
+            if victims.is_empty() {
+                break;
+            }
+            for (key, size) in victims {
+                if let Some(e) = self.weights.remove(&key) {
+                    self.used -= e.bytes;
+                    let _ = size;
+                    left = left.saturating_sub(e.bytes);
+                    if let Ok(buf) = Arc::try_unwrap(e.buf) {
+                        self.give_buf(buf);
+                    }
                 }
             }
-            self.order.retain(|k| *k != key);
-            self.freq.remove(&key);
         }
     }
 
@@ -342,9 +367,9 @@ impl Cache {
                 self.upload(&buf, data, hip)?;
                 let buf = Arc::new(buf);
                 self.used += bytes;
-                self.weights.insert(key, Entry { buf: Arc::clone(&buf), bytes });
-                self.order.push_back(key);
-                self.freq.entry(key).or_insert(1);
+                self.clock = self.clock.wrapping_add(1);
+                let tick = self.clock;
+                self.weights.insert(key, Entry { buf: Arc::clone(&buf), bytes, tick, freq: 1 });
                 return Ok((buf, true));
             }
         }
@@ -368,39 +393,45 @@ impl Cache {
     }
 }
 
-/// Какие матрицы вытеснить, чтобы освободить `need` байт (чистая арифметика,
-/// поэтому и тестируется без HIP).
-fn eviction_plan(
-    order: &VecDeque<Key>,
-    freq: &HashMap<Key, u32>,
-    used: usize,
-    budget: usize,
-    need: usize,
-    size_of: impl Fn(&Key) -> usize,
-) -> Vec<Key> {
-    let mut out = Vec::new();
-    let mut freed = 0usize;
-    if need > budget {
-        return out;
-    }
-    // Кого вытеснять: сначала самых редких, при равенстве — самых давних.
-    // Чистый LRU на MoE прокручивает весь набор экспертов каждый токен и не
-    // даёт ни одного попадания; частота держит в VRAM тех, кого роутер
-    // выбирает постоянно.
-    let mut cands: Vec<(u32, usize, Key)> = order
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (freq.get(k).copied().unwrap_or(0), i, *k))
-        .collect();
-    cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, _, key) in cands {
-        if used + need <= budget + freed {
-            break;
+/// Сколько жертв ищем за один проход по кэшу.
+///
+/// Свобождается обычно 1–2 матрицы; пачка нужна, чтобы редкий случай «нужно
+/// освободить много» не превращался в N проходов по всему кэшу.
+const BATCH: usize = 8;
+
+/// K самых «дешёвых» на выброс матриц за один проход: сначала самые редкие,
+/// при равной частоте — самые давние (меньший `tick`).
+///
+/// Чистая функция (никакого HIP): вход — `(частота, давность, ключ, байты)`,
+/// выход — ключи в порядке вытеснения, не больше `limit`. Внутри — вставка в
+/// маленький отсортированный список, то есть O(n·limit) сравнений и ни одной
+/// сортировки/аллокации на весь кэш. Прежняя версия собирала вектор из всех
+/// кандидатов и сортировала его на каждом вытеснении: на 16 тысячах матриц это
+/// 1–2 мс, а вытеснений на токен — сотни.
+fn worst_batch(
+    entries: impl Iterator<Item = (u32, u64, Key, usize)>,
+    limit: usize,
+) -> Vec<(Key, usize)> {
+    let limit = limit.max(1);
+    let mut worst: Vec<(u32, u64, Key, usize)> = Vec::with_capacity(limit);
+    for cand in entries {
+        if worst.len() == limit {
+            let last = worst[limit - 1];
+            if (last.0, last.1) <= (cand.0, cand.1) {
+                // хуже уже отобранных не станет — даже не ищем место
+                continue;
+            }
         }
-        freed += size_of(&key);
-        out.push(key);
+        let mut pos = worst.len();
+        while pos > 0 && (worst[pos - 1].0, worst[pos - 1].1) > (cand.0, cand.1) {
+            pos -= 1;
+        }
+        worst.insert(pos, cand);
+        if worst.len() > limit {
+            worst.pop();
+        }
     }
-    out
+    worst.into_iter().map(|(_, _, key, bytes)| (key, bytes)).collect()
 }
 
 /// Что происходит на горячем пути: без этих чисел «1.9 ток/с» — загадка.
@@ -412,7 +443,8 @@ pub struct Stats {
     pub hits: u64,
     /// Матрица загружалась (первый раз или после вытеснения).
     pub loads: u64,
-    /// Загрузки, которые не кэшируются вовсе (матрица больше бюджета).
+    /// Из них легли в стейджинг-буфер, а не в кэш (матрица больше бюджета).
+    /// Это подмножество `loads`, а не отдельная категория.
     pub staging: u64,
     /// Байт, уехавших по PCIe при загрузке весов.
     pub upload_bytes: u64,
@@ -424,6 +456,10 @@ pub struct Stats {
     pub read_bytes: u64,
     /// Миллисекунды: деквант+загрузка весов, запуск ядра, обмен x/y.
     pub ms_upload: f64,
+    /// Из `ms_upload` — только сами копии в VRAM. Разница с `ms_upload` — это
+    /// поиск в кэше и обслуживание вытеснения; 170 мс/токен такой разницы
+    /// означают не шину, а книжку учёта.
+    pub ms_h2d: f64,
     pub ms_kernel: f64,
     pub ms_copy: f64,
     /// Сколько GEMV ушло в квантованное ядро (веса в VRAM те же байты, что в файле).
@@ -449,17 +485,19 @@ impl Stats {
     pub fn line(&self) -> String {
         let mut out = format!(
             "gemv {} · кэш {} попаданий / {} загрузок ({:.0} МБ по PCIe) · \
-             загрузка весов {:.0} мс, ядро {:.0} мс, обмен x/y {:.0} мс",
+             загрузка весов {:.0} мс (копии {:.0} мс), ядро {:.0} мс, обмен x/y {:.0} мс",
             self.gemv,
             self.hits,
             self.loads,
             self.upload_bytes as f64 / (1024.0 * 1024.0),
             self.ms_upload,
+            self.ms_h2d,
             self.ms_kernel,
             self.ms_copy
         );
         // Попадания и `f`: без них «5 ток/с» не отличить от «ядро медленное».
-        let calls = self.hits + self.loads + self.staging;
+        // `staging` — подмножество `loads`, поэтому в знаменателе его нет.
+        let calls = self.hits + self.loads;
         if calls > 0 {
             let hit = self.hits as f64 * 100.0 / calls as f64;
             let f = self.upload_bytes as f64 / self.read_bytes.max(1) as f64;
@@ -757,6 +795,7 @@ impl HipBackend {
 
         // ---- 1. веса в VRAM (или деквант на CPU для форматов без ядра)
         let t_load = Instant::now();
+        let mut ms_h2d = 0.0;
         let (wbuf, cached, fresh) = match cache.get(&key) {
             Some(buf) => (buf, true, false),
             None => {
@@ -779,6 +818,7 @@ impl HipBackend {
                     placed
                 };
                 let (buf, cached) = placed?;
+                ms_h2d = t_load.elapsed().as_secs_f64() * 1000.0;
                 (buf, cached, true)
             }
         };
@@ -906,15 +946,19 @@ impl HipBackend {
         if let Ok(mut st) = self.stats.lock() {
             st.gemv += 1;
             st.read_bytes += g.rows.len() as u64;
-            if cached {
-                st.hits += 1;
-            } else {
-                st.staging += 1;
-            }
+            // Попадание — это только `cache.get`. Загрузка, которая легла в
+            // кэш, раньше считалась попаданием: в профиле выходило «99%
+            // попаданий / 121 загрузка», и по такому счёту `f` врал.
             if fresh {
                 st.loads += 1;
                 st.ms_upload += ms_load;
+                st.ms_h2d += ms_h2d;
                 st.upload_bytes += wbuf.len() as u64;
+                if !cached {
+                    st.staging += 1;
+                }
+            } else {
+                st.hits += 1;
             }
             st.ms_kernel += ms_kernel;
             st.ms_copy += ms_copy;
@@ -968,9 +1012,11 @@ impl HipBackend {
         let t_load = Instant::now();
         let mut wbufs: Vec<Arc<Buffer>> = Vec::with_capacity(n);
         let mut fresh = 0usize;
+        let mut staged = 0usize;
         let mut hits = 0usize;
         let mut upload_bytes = 0usize;
         let mut read_bytes = 0usize;
+        let mut ms_h2d = 0.0;
         for j in jobs.iter() {
             let g = &j.g;
             read_bytes += g.rows.len();
@@ -981,11 +1027,12 @@ impl HipBackend {
                     wbufs.push(buf);
                 }
                 None => {
+                    let t_h2d = Instant::now();
                     let (buf, cached) = cache.place(key, g.rows.len(), &self.hip, g.rows)?;
-                    if cached {
-                        hits += 1;
-                    } else {
-                        fresh += 1;
+                    ms_h2d += t_h2d.elapsed().as_secs_f64() * 1000.0;
+                    fresh += 1;
+                    if !cached {
+                        staged += 1;
                     }
                     upload_bytes += buf.len();
                     wbufs.push(buf);
@@ -1153,6 +1200,8 @@ impl HipBackend {
             st.gemv += n as u64;
             st.hits += hits as u64;
             st.loads += fresh as u64;
+            st.staging += staged as u64;
+            st.ms_h2d += ms_h2d;
             st.upload_bytes += upload_bytes as u64;
             st.read_bytes += read_bytes as u64;
             st.ms_upload += ms_load;
@@ -1687,20 +1736,26 @@ mod tests {
         }
     }
 
+    /// Вход для `worst_batch`: `(частота, давность, ключ, байты)`.
+    fn cand(freq: u32, tick: u64, key: Key, bytes: usize) -> (u32, u64, Key, usize) {
+        (freq, tick, key, bytes)
+    }
+
     #[test]
     fn eviction_frees_the_oldest_first() {
-        let order: VecDeque<Key> = [(0, 0, 0), (1, 0, 0), (2, 0, 0)].into_iter().collect();
-        let same: HashMap<Key, u32> = HashMap::new(); // частоты равны → порядок LRU
-        // бюджет 100, занято 80, нужно ещё 40 → мало вытеснить одну (80+40-20=100)
-        let plan = eviction_plan(&order, &same, 80, 100, 40, |_| 20);
-        assert_eq!(plan, vec![(0, 0, 0)]);
-        // 80 + 60 = 140 > 100: двух по 20 Б хватает (140 − 40 = 100)
-        let plan = eviction_plan(&order, &same, 80, 100, 60, |_| 20);
-        assert_eq!(plan, vec![(0, 0, 0), (1, 0, 0)]);
-        let plan = eviction_plan(&order, &same, 80, 100, 100, |_| 20);
-        assert_eq!(plan, vec![(0, 0, 0), (1, 0, 0), (2, 0, 0)]);
-        // то, что больше бюджета, кэшировать нельзя вообще — план пуст
-        assert!(eviction_plan(&order, &same, 0, 100, 200, |_| 20).is_empty());
+        // частоты равны → порядок решает давность (меньше `tick` — раньше уйдёт)
+        let cache = [
+            cand(1, 0, (0, 0, 0), 20),
+            cand(1, 1, (1, 0, 0), 20),
+            cand(1, 2, (2, 0, 0), 20),
+        ];
+        let one = worst_batch(cache.iter().copied(), 1);
+        assert_eq!(one, vec![((0, 0, 0), 20)], "освобождаем одну — самую давнюю");
+        let two = worst_batch(cache.iter().copied(), 2);
+        assert_eq!(two, vec![((0, 0, 0), 20), ((1, 0, 0), 20)]);
+        let all = worst_batch(cache.iter().copied(), 8);
+        assert_eq!(all.len(), 3, "жертв больше, чем матриц, не бывает");
+        assert!(worst_batch(std::iter::empty(), 8).is_empty());
     }
 
     /// Бюджет меньше рабочего набора — и чистое LRU прокручивает весь набор:
@@ -1708,19 +1763,74 @@ mod tests {
     /// экспертов неравномерно, поэтому вытеснять надо самых редких.
     #[test]
     fn eviction_keeps_the_hot_matrix_even_if_it_is_oldest() {
-        let order: VecDeque<Key> = [(7, 1, 0), (8, 1, 0), (9, 1, 0)].into_iter().collect();
-        let mut freq: HashMap<Key, u32> = HashMap::new();
-        freq.insert((7, 1, 0), 500); // «горячий» эксперт, но по LRU он самый давний
-        freq.insert((8, 1, 0), 3);
-        freq.insert((9, 1, 0), 1);
+        let cache = [
+            cand(500, 0, (7, 1, 0), 20), // «горячий» эксперт, но по LRU самый давний
+            cand(3, 1, (8, 1, 0), 20),
+            cand(1, 2, (9, 1, 0), 20),
+        ];
+        let one = worst_batch(cache.iter().copied(), 1);
+        assert_eq!(one, vec![((9, 1, 0), 20)], "вытесняется самый редкий");
+        let two = worst_batch(cache.iter().copied(), 2);
+        assert_eq!(two, vec![((9, 1, 0), 20), ((8, 1, 0), 20)]);
+        assert!(!two.iter().any(|(k, _)| *k == (7, 1, 0)), "горячий должен остаться");
+    }
 
-        // занято 80 из 100, нужно ещё 40 → хватает одной вытесненной (80+40−20=100)
-        let plan = eviction_plan(&order, &freq, 80, 100, 40, |_| 20);
-        assert_eq!(plan, vec![(9, 1, 0)], "вытесняется самый редкий");
-        // а если освобождать надо две — уходят два редких, горячий остаётся
-        let plan = eviction_plan(&order, &freq, 80, 100, 60, |_| 20);
-        assert_eq!(plan, vec![(9, 1, 0), (8, 1, 0)]);
-        assert!(!plan.contains(&(7, 1, 0)), "горячий должен остаться");
+    /// Выбор жертв не должен стоить как сортировка всего кэша: на 35B-модели в
+    /// бюджет 12.8 ГиБ влезает ~16 тысяч матриц, и вытеснение случается сотни
+    /// раз за токен. Старая версия собирала всех кандидатов и сортировала их —
+    /// 1–2 мс на каждое вытеснение, то есть сотни миллисекунд на токен.
+    #[test]
+    fn victim_pick_is_cheaper_than_sorting_the_whole_cache() {
+        use std::time::Instant;
+        let n = 16_000usize;
+        let entries: Vec<(u32, u64, Key, usize)> = (0..n)
+            .map(|i| ((i % 7) as u32, i as u64, (i, 4096, 14), 8192))
+            .collect();
+
+        let rounds = 30;
+        let t_new = Instant::now();
+        for _ in 0..rounds {
+            let v = worst_batch(entries.iter().copied(), BATCH);
+            assert_eq!(v.len(), BATCH);
+        }
+        let new = t_new.elapsed();
+
+        // эталон «как было»: собрать всех кандидатов и отсортировать
+        let t_old = Instant::now();
+        for _ in 0..rounds {
+            let mut cands = entries.clone();
+            cands.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            cands.truncate(BATCH);
+        }
+        let old = t_old.elapsed();
+
+        assert!(
+            new * 3 < old,
+            "выбор жертв {new:?} против сортировки {old:?} — разница меньше трёх раз"
+        );
+    }
+
+    /// Попадание в кэш — это `cache.get`, а не «легло в кэш после загрузки».
+    /// Старый счёт давал «171741 попаданий / 121 загрузку», то есть 99%
+    /// попаданий при f≈0.17 — по такому профилю лечили не то место.
+    #[test]
+    fn stats_line_counts_hits_and_loads_separately() {
+        let s = Stats {
+            gemv: 1000,
+            hits: 800,
+            loads: 195,
+            staging: 5, // подмножество loads: не отдельная категория
+            read_bytes: 1000,
+            upload_bytes: 170,
+            ms_upload: 170.0,
+            ms_h2d: 19.0,
+            ..Stats::default()
+        };
+        let line = s.line();
+        assert!(line.contains("800 попаданий / 195 загрузок"), "{line}");
+        assert!(line.contains("попаданий 80%"), "{line}");
+        assert!(line.contains("f=0.17"), "{line}");
+        assert!(line.contains("копии 19 мс"), "видно, сколько из «загрузки весов» — копии: {line}");
     }
 
     #[test]

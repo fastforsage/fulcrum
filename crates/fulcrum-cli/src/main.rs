@@ -129,6 +129,9 @@ fn usage() {
     out!("                            (замер квантованного ядра: мкс и ГБ/с по весам —");
     out!("                             это то, что определяет ток/с; FULCRUM_GEMV_LDS=0 —");
     out!("                             сравнить с чтением x из L2 вместо LDS)");
+    out!("       fulcrum bench --pcie [--size 64] [--iters 10]");
+    out!("                            (сколько ГБ/с реально идёт хост ↔ карта: H2D и D2H,");
+    out!("                             плюс мс на токен при f=0.8 и f=0.15; ядра не нужны)");
     out!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
     out!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
     out!("       fulcrum health [http://127.0.0.1:8090/health]   (exit 0 — жив)");
@@ -771,10 +774,12 @@ fn bench(args: Vec<String>) {
     let mut threads: Option<usize> = None;
     let mut quant: Option<String> = None;
     let mut pcie = false;
+    let mut device_given = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--device" | "--backend" => {
+                device_given = true;
                 device = match it.next().as_deref() {
                     Some("hip") | Some("gpu") => BackendKind::Hip,
                     Some("auto") => BackendKind::Auto,
@@ -796,6 +801,12 @@ fn bench(args: Vec<String>) {
     if size < 64 || size > 16384 {
         eprintln!("bench: размер должен быть 64…16384 (получено {size})");
         std::process::exit(2);
+    }
+    // `bench --quant` — это замер ядра: 2514 мкс на CPU против 107 мкс на
+    // gfx906. Без `--device` он молча мерил CPU, и в логе выходила «полоса
+    // в 20 раз хуже», хотя карту просто не спросили.
+    if quant.is_some() && !device_given {
+        device = BackendKind::Auto;
     }
 
     if pcie {
