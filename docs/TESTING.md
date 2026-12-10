@@ -117,6 +117,7 @@ cargo test -p fulcrum-server --test api               # HTTP-API генерац�
 ./scripts/gpu-acceptance.sh model.gguf                # весь чек-лист на настоящей карте
 ./scripts/tests/dockerfile-legacy.sh                  # Dockerfile без BuildKit-only инструкций
 ./scripts/tests/hip-kernel-syntax.sh                  # .hip компилируется g++ с заглушкой HIP
+./scripts/tests/hip-kernel-i8.sh                     # int8-раскладка Q4_K/Q5_K/Q6_K/IQ4_XS против float-пути
 ```
 
 GPU-тесты сами собирают поддельную `libamdhip64.so` (`gcc -shared -fPIC`, файл

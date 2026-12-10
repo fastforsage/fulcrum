@@ -42,10 +42,13 @@ pub const KERNEL_QUANT_LDS: &str = "gemv_quant_lds";
 pub const KERNEL_QUANT_SET: &str = "gemv_quant_set";
 /// Тот же пакет с `x` из глобальной памяти (широкие матрицы, `FULCRUM_GEMV_LDS=0`).
 pub const KERNEL_QUANT_SET_G: &str = "gemv_quant_set_g";
-/// Q4_K × q8_1 через `dp4a`: веса и активация целые.
-pub const KERNEL_Q4K_I8: &str = "gemv_q4k_i8";
+/// Квантованные веса × q8_1 через `dp4a`: веса и активация целые.
+///
+/// Одно ядро на все форматы (`dtype` приходит аргументом), потому что раскладка
+/// лейнов у Q4_K/Q5_K/Q6_K/IQ4_XS одна и та же — см. `quant_i8_row_dot`.
+pub const KERNEL_I8: &str = "gemv_quant_i8";
 /// То же, пачкой матриц.
-pub const KERNEL_Q4K_I8_SET: &str = "gemv_q4k_i8_set";
+pub const KERNEL_I8_SET: &str = "gemv_quant_i8_set";
 /// Внимание одного токена по KV-кэшу в VRAM.
 pub const KERNEL_ATTN: &str = "attn_decode";
 /// Сколько значений на лейн держит `attn_decode` (dh ≤ 4·волна = 256).
@@ -478,7 +481,8 @@ impl Stats {
         }
         if self.int8_gemv > 0 {
             out.push_str(&format!(
-                " · int8-ядро {} (Q4_K × q8_1, dp4a; FULCRUM_GEMV_INT8=0 — обратно на float)",
+                " · int8-ядро {} (веса × q8_1, dp4a: Q4_K/Q5_K/Q6_K/IQ4_XS; \
+                 FULCRUM_GEMV_INT8=0 — обратно на float)",
                 self.int8_gemv
             ));
         }
@@ -529,8 +533,8 @@ pub struct HipBackend {
     /// Пакет без LDS (когда `x` не влезает или LDS выключен).
     kernel_quant_set_g: Option<Kernel>,
     /// Целочисленное ядро Q4_K × q8_1 (`dp4a`), поштучно и пачкой.
-    kernel_q4k_i8: Option<Kernel>,
-    kernel_q4k_i8_set: Option<Kernel>,
+    kernel_i8: Option<Kernel>,
+    kernel_i8_set: Option<Kernel>,
     /// Включён ли int8-путь активаций (`FULCRUM_GEMV_INT8`, по умолчанию да).
     int8: bool,
     /// Ядро внимания одного токена.
@@ -575,21 +579,21 @@ impl HipBackend {
         let kernel_quant_lds = module.kernel(KERNEL_QUANT_LDS).ok();
         let kernel_quant_set = module.kernel(KERNEL_QUANT_SET).ok();
         let kernel_quant_set_g = module.kernel(KERNEL_QUANT_SET_G).ok();
-        let kernel_q4k_i8 = module.kernel(KERNEL_Q4K_I8).ok();
-        let kernel_q4k_i8_set = module.kernel(KERNEL_Q4K_I8_SET).ok();
+        let kernel_i8 = module.kernel(KERNEL_I8).ok();
+        let kernel_i8_set = module.kernel(KERNEL_I8_SET).ok();
         let kernel_attn = module.kernel(KERNEL_ATTN).ok();
         // Выключатель для A/B на железе: FULCRUM_GEMV_LDS=0 → вариант через
         // глобальную память. Остальные значения — авто (LDS, если влезает).
         let lds = std::env::var("FULCRUM_GEMV_LDS")
             .map(|v| v != "0" && v != "false" && v != "no")
             .unwrap_or(true);
-        // int8-активации (Q4_K × q8_1 через dp4a). Включены, если ядро есть:
-        // это и есть рабочий путь 35B-модели. `FULCRUM_GEMV_INT8=0` возвращает
-        // float-ядро — для A/B и для проверки, что числа сходятся.
+        // int8-активации (квантованные веса × q8_1 через dp4a). Включены, если
+        // ядро есть: это и есть рабочий путь 35B-модели. `FULCRUM_GEMV_INT8=0`
+        // возвращает float-ядро — для A/B и для проверки, что числа сходятся.
         let int8 = std::env::var("FULCRUM_GEMV_INT8")
             .map(|v| v != "0" && v != "false" && v != "no")
             .unwrap_or(true)
-            && kernel_q4k_i8.is_some();
+            && kernel_i8.is_some();
         let budget = match std::env::var("FULCRUM_VRAM_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -616,8 +620,8 @@ impl HipBackend {
             kernel_quant_lds,
             kernel_quant_set,
             kernel_quant_set_g,
-            kernel_q4k_i8,
-            kernel_q4k_i8_set,
+            kernel_i8,
+            kernel_i8_set,
             kernel_attn,
             kv: Mutex::new(None),
             int8,
@@ -640,7 +644,7 @@ impl HipBackend {
     /// здесь то же самое для тестов: сверка форматов идёт на float-пути, а
     /// int8 проверяется отдельно, со своим допуском).
     pub fn with_gemv_int8(mut self, on: bool) -> HipBackend {
-        self.int8 = on && self.kernel_q4k_i8.is_some();
+        self.int8 = on && self.kernel_i8.is_some();
         self
     }
 
@@ -799,11 +803,11 @@ impl HipBackend {
         let mut p_out = g.n_out as i32;
         let grid = (g.n_out as u32).div_ceil(ROWS_PER_BLOCK);
 
-        // У int8-ядра пять аргументов (формат и ширину строки оно знает из n_in),
-        // у `gemv_quant`/`gemv_quant_lds` — семь. Раскладка весов задаётся
-        // флагом `quant`, а он же решает, что делать с весами, поэтому
-        // количество аргументов считается отдельно.
-        if quant && !i8 {
+        // У ядер по байтам файла (`gemv_quant`, `gemv_quant_lds`, `gemv_quant_i8`)
+        // семь аргументов: формат и ширина строки. Пять — только у `gemv_f32`,
+        // который ждёт плотные f32. Флаг `quant` решает, что делать с весами, и
+        // он же задаёт число аргументов.
+        if quant {
             let mut p_dtype = g.dtype as u32 as i32;
             let mut p_row = g.row_bytes as i32;
             let mut params: [*mut std::ffi::c_void; 7] = [
@@ -1178,6 +1182,19 @@ pub fn pack_q8_1(x: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Форматы, у которых есть int8-раскладка (`quant_i8_row_dot` в `gemv_f32.hip`).
+///
+/// Критерий один: код значения помещается в int8, а шкала вынесена отдельно.
+/// Так устроены все четыре формата рабочих файлов (APEX/UD-кванты 35B). Q8_0
+/// сюда не входит: у него шкала на 32 значения и 8-битный код, то есть int8
+/// ничего не экономит — он уже int8.
+pub fn i8_supported(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::IQ4_XS
+    )
+}
+
 /// Сколько значений в блоке у форматов, которые разбирает `gemv_quant`.
 ///
 /// `None` — формат идёт старым путём (деквант на CPU → плотный f32). Q4_K,
@@ -1438,7 +1455,7 @@ impl Backend for HipBackend {
     }
 
     fn activation_format(&self) -> &'static str {
-        if self.int8 && self.kernel_q4k_i8.is_some() {
+        if self.int8 && self.kernel_i8.is_some() {
             "q8_1"
         } else {
             "f32"
@@ -1477,9 +1494,12 @@ impl Backend for HipBackend {
         if !uniform || !quantized {
             return self.gemv_many_one_by_one(jobs);
         }
-        // Q4_K целиком уходит в целочисленное ядро: пакет — тоже.
-        if self.int8 && first.dtype == DType::Q4_K && in_dim % 256 == 0 {
-            if let Some(kern) = &self.kernel_q4k_i8_set {
+        // Квантованные форматы с int8-раскладкой уходят в целочисленное ядро:
+        // пакет — тоже (ядро различает формат по `dtype`, поэтому один запуск
+        // может обслужить только матрицы одного формата — это уже проверено
+        // выше через `uniform`).
+        if self.int8 && i8_supported(first.dtype) && in_dim % 256 == 0 {
+            if let Some(kern) = &self.kernel_i8_set {
                 for chunk in jobs.chunks_mut(MAX_SET) {
                     self.run_set(kern, chunk, in_dim, false, true)?;
                 }
@@ -1516,11 +1536,12 @@ impl Backend for HipBackend {
             return Err(format!("{}: y короче, чем n_out", g.name));
         }
 
-        // Q4_K × q8_1: целочисленное ядро (`dp4a`). Веса уже 4-битные, поэтому
-        // самое дорогое в этом ядре — поток x; в int8 его вчетверо меньше, а
-        // умножение со сложением считает одна инструкция на четыре значения.
-        if self.int8 && g.dtype == DType::Q4_K && g.in_dim() % 256 == 0 {
-            if let Some(kern) = &self.kernel_q4k_i8 {
+        // Квантованные веса × q8_1: целочисленное ядро (`dp4a`). Веса уже
+        // 4–6-битные, поэтому самое дорогое в этом ядре — поток x; в int8 его
+        // вчетверо меньше, а умножение со сложением считает одна инструкция на
+        // четыре значения.
+        if self.int8 && i8_supported(g.dtype) && g.in_dim() % 256 == 0 {
+            if let Some(kern) = &self.kernel_i8 {
                 return self.run_gemv(kern, 0, g, y, true, true);
             }
         }

@@ -516,7 +516,7 @@ fn bench_quant(
     if backend.is_gpu() {
         out!("транспорт:  {}", backend.stats_line().unwrap_or_default());
         out!(
-            "активации:  {} (Q4_K; FULCRUM_GEMV_INT8=0 — float-ядро)",
+            "активации:  {} (Q4_K/Q5_K/Q6_K/IQ4_XS; FULCRUM_GEMV_INT8=0 — float-ядро)",
             backend.activation_format()
         );
     }
@@ -601,7 +601,7 @@ fn bench_quant(
         // Сверка с CPU-эталоном: ядро может быть быстрым и неправильным.
         // Допуск зависит от точности активаций: int8-ядро (q8_1) физически не
         // может дать 1e-3 на Q4_K — его шум порядка 1e-2, и это ожидаемо.
-        let int8 = backend.activation_format() == "q8_1" && dtype == DType::Q4_K;
+        let int8 = backend.activation_format() == "q8_1" && fulcrum_runtime::hip::i8_supported(dtype);
         let tol = if int8 { 2e-2 } else { 1e-3 };
         let cpu = CpuBackend::with_threads(resolve_threads(threads));
         let mut yc = vec![0f32; n_out];

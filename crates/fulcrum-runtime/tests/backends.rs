@@ -532,7 +532,7 @@ fn quant_parity(dtype: u32, name: &str) {
     let mut gpu =
         LlamaModel::load_with_backend(&path, Box::new(backend.with_gemv_int8(false))).unwrap();
 
-    for prompt in [&[3u32, 17, 42][..], &[7, 2][..]] {
+    for prompt in [&[7][..], &[2][..], &[7, 2, 3][..], &[3, 17, 42][..], &[7, 2][..]] {
         let a = cpu.eval_tokens(prompt);
         let b = gpu.eval_tokens(prompt);
         let diff = max_rel_diff(&a, &b);
@@ -803,6 +803,11 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 ///
 /// Сверка идёт с CPU (независимый деквант) и с float-путём того же бэкенда:
 /// первое ловит неверный `pack_q8_1`, второе — неверное чтение шкал в ядре.
+///
+/// Модель здесь одна — Q4_K: на синтетическом файле Q6_K логиты получаются
+/// мелкие на фоне больших внутренних величин, и относительная ошибка на логитах
+/// шумит сильнее самого допуска. Остальные форматы проверяются на уровне GEMV
+/// (`hip_int8_matches_float_for_every_format`), где шум виден без этой подмены.
 #[test]
 fn hip_int8_kernel_is_within_quantization_noise() {
     let Some(lib) = fulcrum_testkit::build_hip_stub() else {
@@ -848,6 +853,57 @@ fn hip_int8_kernel_is_within_quantization_noise() {
     assert!(line.contains("пакетов"), "пакет для int8 не сработал: {line}");
     assert_eq!(fast.activation_format(), "q8_1");
     assert_eq!(exact.activation_format(), "f32");
+}
+
+/// int8-ядро обязано считать то же, что float-ядро, **для каждого формата**:
+/// у Q4_K, Q5_K, Q6_K и IQ4_XS разные длины блоков, разные места шкал и разные
+/// сдвиги у кодов, то есть одна раскладка ничего не говорит про остальные три.
+///
+/// Сравниваются два пути одного бэкенда (float и int8) на одной и той же
+/// матрице: float-путь разбирает байты файла в лоб, int8 раскладывает их
+/// четвёрками по лейнам. Расхождение здесь — это раскладка, а не квантование:
+/// шум 8-битной активации на порядок меньше допуска.
+#[test]
+fn hip_int8_matches_float_for_every_format() {
+    use fulcrum_gguf::DType;
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let (n_out, in_dim) = (48usize, 512usize);
+    let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32 * 0.017).sin()) * 0.4).collect();
+
+    for (dtype, name) in [
+        (DType::Q4_K, "Q4_K"),
+        (DType::Q5_K, "Q5_K"),
+        (DType::Q6_K, "Q6_K"),
+        (DType::IQ4_XS, "IQ4_XS"),
+    ] {
+        let rows = fulcrum_testkit::quant_bytes(dtype as u32, n_out, in_dim, 0x5EED);
+        let row_bytes = rows.len() / n_out;
+        let g = fulcrum_runtime::backend::Gemv {
+            name: "i8.gemv",
+            dtype,
+            rows: &rows,
+            row_bytes,
+            n_out,
+            x: &x,
+        };
+        let run = |int8: bool| -> Vec<f32> {
+            let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+            let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
+                .unwrap()
+                .with_gemv_int8(int8);
+            let mut y = vec![0f32; n_out];
+            backend.gemv(&g, &mut y).unwrap();
+            y
+        };
+        let fast = run(true);
+        let exact = run(false);
+        let d = max_rel_diff(&exact, &fast);
+        assert!(d < 3e-2, "{name}: int8 ушёл от float на {d:e}");
+        assert!(cosine(&exact, &fast) > 0.9999, "{name}: int8 сменил направление");
+    }
 }
 
 /// Упаковка `x` в q8_1: шкала на каждые 32 значения, сумма — по настоящим `x`,

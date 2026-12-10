@@ -890,6 +890,78 @@ impl Synth {
     }
 }
 
+/// Байты матрицы `n_out × in_dim` в формате с int8-раскладкой.
+///
+/// Нужны, чтобы проверять квантованные ядра по форматам без настоящих моделей:
+/// шкалы ставятся осмысленные (d = 0.01, sc = 1, min = 0), коды — из LCG.
+/// Так значения получаются мелкими, но различимыми, и сумма по строке не
+/// вырождается в ноль — иначе относительная ошибка ничего не значит.
+///
+/// Поддержаны ровно те форматы, для которых есть int8-ядро:
+/// Q4_K (144 Б/256), Q5_K (176), Q6_K (210), IQ4_XS (136).
+///
+/// `dtype` — номер типа ggml (12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS): сам
+/// testkit не тянет за собой `fulcrum-gguf`, чтобы остаться без зависимостей.
+pub fn quant_bytes(dtype: u32, n_out: usize, in_dim: usize, seed: u64) -> Vec<u8> {
+    assert_eq!(in_dim % 256, 0, "форматы K-квантов: in_dim кратен 256");
+    let block_bytes = match dtype {
+        12 => 144usize,
+        13 => 176,
+        14 => 210,
+        23 => 136,
+        other => panic!("quant_bytes: тип {other} не поддержан"),
+    };
+    let per_row = in_dim / 256;
+    let mut out = Vec::with_capacity(n_out * per_row * block_bytes);
+    for r in 0..n_out {
+        for b in 0..per_row {
+            let mut blk = vec![0u8; block_bytes];
+            let mut s = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(((r as u64) << 40) ^ (b as u64));
+            for byte in blk.iter_mut() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *byte = (s >> 33) as u8;
+            }
+            match dtype {
+                12 => {
+                    // d = 0.01, dmin = 0, sc первых четырёх подблоков = 1
+                    blk[0..2].copy_from_slice(&f16_bits(0.01).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f16_bits(0.0).to_le_bytes());
+                    for v in blk[4..8].iter_mut() {
+                        *v = 1;
+                    }
+                }
+                13 => {
+                    blk[0..2].copy_from_slice(&f16_bits(0.01).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f16_bits(0.0).to_le_bytes());
+                    for v in blk[4..8].iter_mut() {
+                        *v = 1;
+                    }
+                }
+                14 => {
+                    // 16 шкал подблоков = 1, d = 0.01 (в конце блока)
+                    for v in blk[192..208].iter_mut() {
+                        *v = 1;
+                    }
+                    blk[208..210].copy_from_slice(&f16_bits(0.01).to_le_bytes());
+                }
+                23 => {
+                    // d = 0.01, шкала подблока = 33 → 6-битка 33, то есть d·1
+                    blk[0..2].copy_from_slice(&f16_bits(0.01).to_le_bytes());
+                    blk[2..4].copy_from_slice(&0xAAAAu16.to_le_bytes()); // старшие 2 бита = 2
+                    for v in blk[4..8].iter_mut() {
+                        *v = 0x11; // младшие 4 бита = 1
+                    }
+                }
+                _ => unreachable!(),
+            }
+            out.extend_from_slice(&blk);
+        }
+    }
+    out
+}
+
 /// Байты Q4_K-матрицы `n_out × n_in` с **ненулевыми** конечными значениями.
 ///
 /// Схема блока ggml (144 Б): `d: f16`, `dmin: f16`, `scales[12]`, `qs[128]`.
