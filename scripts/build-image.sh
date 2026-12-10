@@ -54,11 +54,31 @@ command -v docker >/dev/null || {
 # BuildKit даёт кэш и параллельные стадии; нет его (старый docker без buildx) —
 # спокойно собираем legacy-билдером: в Dockerfile ни одной BuildKit-фичи не
 # осталось (был `RUN --mount=type=cache`, из-за которого сборка падала).
+#
+# Но legacy-билдер исполняет стадии **по порядку до целевой** и не пропускает
+# ненужные: `--target gfx906` тянул за собой musl-бинарь (`tiny`) и runtime-слой,
+# которые стоят в файле раньше. Поэтому перед сборкой вырезаем стадии, не нужные
+# цели (`scripts/dockerfile-prune.py`). BuildKit это делает сам, ему не мешаем.
 BUILDKIT_NOTE="legacy-билдер"
+DF_ARGS=()
+PRUNED=""
 if docker buildx version >/dev/null 2>&1; then
     export DOCKER_BUILDKIT=1
     BUILDKIT_NOTE="BuildKit"
+elif command -v python3 >/dev/null 2>&1; then
+    PRUNED="$(mktemp -t fulcrum-Dockerfile-XXXXXX)"
+    if python3 scripts/dockerfile-prune.py Dockerfile "$TARGET" > "$PRUNED" 2>/tmp/fulcrum-prune.note; then
+        DF_ARGS=(-f "$PRUNED")
+        skipped="$(sed -n 's/^# пропущены стадии, не нужные для «[^»]*»: //p' /tmp/fulcrum-prune.note)"
+        BUILDKIT_NOTE="legacy-билдер, пропущены стадии: ${skipped:-нет}"
+    else
+        echo "предупреждение: не удалось вырезать ненужные стадии, собираю весь Dockerfile" >&2
+        rm -f "$PRUNED"; PRUNED=""
+    fi
+else
+    BUILDKIT_NOTE="legacy-билдер, все стадии (python3 нет)"
 fi
+trap '[ -n "$PRUNED" ] && rm -f "$PRUNED"' EXIT
 
 case "$TARGET" in
     runtime) BASE_NOTE="Debian 12, glibc, dlopen → GPU (--backend hip) возможен" ;;
@@ -69,10 +89,13 @@ case "$TARGET" in
 esac
 
 echo "→ сборка $TAG (цель $TARGET: $BASE_NOTE; $BUILDKIT_NOTE)"
+STARTED="$(date +%s)"
 docker build --target "$TARGET" --tag "$TAG" \
     --label "org.opencontainers.image.version=${TAG#*:}" \
+    ${DF_ARGS[@]+"${DF_ARGS[@]}"} \
     ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \
     .
+echo "→ собиралось $(( $(date +%s) - STARTED )) с"
 
 SIZE="$(docker image inspect "$TAG" --format '{{.Size}}')"
 echo "→ образ готов: $TAG, $(( SIZE / 1000000 )) МБ"
