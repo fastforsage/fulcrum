@@ -47,6 +47,7 @@ impl Stand {
     }
 
     /// POST с JSON-телом (для `/v1/chat/completions`).
+    #[allow(dead_code)] // держим рядом с `post`: пригодится в следующих тестах
     fn post_body(&self, path: &str, body: &str) -> String {
         self.raw(&format!(
             "POST {path} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",

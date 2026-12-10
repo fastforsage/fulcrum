@@ -454,14 +454,6 @@ impl HybridModel {
         Self::assemble(&g, Arc::new(data), backend)
     }
 
-    pub fn from_gguf_with_backend(
-        g: &fulcrum_gguf::GgufFile,
-        data: Arc<ModelData>,
-        backend: Box<dyn Backend>,
-    ) -> Result<Self, String> {
-        Self::assemble(g, data, backend)
-    }
-
     fn assemble(
         g: &fulcrum_gguf::GgufFile,
         data: Arc<ModelData>,
@@ -715,20 +707,6 @@ impl HybridModel {
         logits.truncate(cfg.vocab.max(1));
         Some(logits)
     }
-}
-
-/// Загрузить тензор под любым из имён-кандидатов.
-///
-/// В GGUF часть тензоров лежит без суффикса `.weight` (`blk.0.ssm_a`), часть —
-/// с ним (`blk.0.ssm_conv1d.weight`). Гадать по имени нельзя, поэтому пробуем
-/// оба варианта и в ошибке перечисляем, что искали.
-fn w_of(g: &fulcrum_gguf::GgufFile, cands: &[String]) -> Result<Weight, String> {
-    for c in cands {
-        if g.tensors.iter().any(|t| &t.name == c) {
-            return llama::load_weight(g, c);
-        }
-    }
-    Err(format!("нет тензора: {}", cands.join(" или ")))
 }
 
 fn f32_of(

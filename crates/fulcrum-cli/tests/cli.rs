@@ -685,7 +685,7 @@ fn doctor_reports_json_and_survives_a_machine_without_gpu() {
 fn doctor_does_not_panic_on_broken_pipe() {
     // `fulcrum doctor | head -1` — обычный сценарий; println! тут паниковал.
     let bin = env!("CARGO_BIN_EXE_fulcrum");
-    let mut child = std::process::Command::new("sh")
+    let child = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("'{bin}' doctor | head -1"))
         .stdout(std::process::Stdio::piped())

@@ -284,9 +284,8 @@ fn mtp_head_produces_logits_over_vocab() {
 #[test]
 fn context_longer_than_one_token_is_fine() {
     let mut m = load("hybrid-ctx");
-    let mut last = Vec::new();
     for pos in 0..8 {
-        last = m.forward((pos as u32) % VOCAB as u32, pos);
+        let last = m.forward((pos as u32) % VOCAB as u32, pos);
         assert!(last.iter().all(|v| v.is_finite()), "позиция {pos}: {last:?}");
     }
     assert_eq!(m.state.pos, 8);
