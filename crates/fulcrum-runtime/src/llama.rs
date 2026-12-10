@@ -27,6 +27,10 @@ pub struct LlamaConfig {
     pub eps: f32,
     pub rope_dim: usize,
     pub rope_base: f32,
+    /// Стиль RoPE: у Qwen (и большинства «новых» моделей) — NeoX, то есть
+    /// пары `(i, i + rope_dim/2)`, а не соседние `(2i, 2i+1)` как у llama.
+    /// Перепутать стиль = правильные числа в тестах и мусор на реальной модели.
+    pub rope_neox: bool,
     /// Длина головы внимания: у Qwen3 она **не** `d_model / n_heads`
     /// (2048/32 = 64, а `head_dim` = 128), поэтому берётся из
     /// `attention.key_length`.
@@ -212,6 +216,10 @@ impl LlamaConfig {
             .or_else(|| get("attention.key_length").map(|v| v as usize))
             .unwrap_or(d_model / n_heads);
         let rope_dim = get("rope.dimension_count").map(|v| v as usize).unwrap_or(head_dim);
+        // llama.cpp: llama_model_rope_type → NEOX у qwen/qwen2/qwen3 и компании,
+        // NORMAL остаётся у llama/llama3. Решает имя архитектуры, а не форма:
+        // у обоих стилей dims одинаковые.
+        let rope_neox = arch.to_ascii_lowercase().starts_with("qwen");
         let expert_scale = getf("expert_weights_scale").unwrap_or(1.0);
         let expert_norm = match g.metadata.get(&format!("{arch}.expert_weights_norm")) {
             Some(Value::Bool(v)) => *v,
@@ -234,6 +242,7 @@ impl LlamaConfig {
             eps,
             rope_dim,
             rope_base,
+            rope_neox,
             head_dim,
             n_expert,
             n_expert_used,
@@ -942,8 +951,13 @@ impl LlamaModel {
                 head_rms_norm(&mut k, w, n_kv, dh, cfg.eps);
             }
 
-            rope(&mut q, cfg.n_heads, dh, cfg.rope_dim, pos, cfg.rope_base);
-            rope(&mut k, n_kv, dh, cfg.rope_dim, pos, cfg.rope_base);
+            if cfg.rope_neox {
+                rope_neox(&mut q, cfg.n_heads, dh, cfg.rope_dim, pos, cfg.rope_base);
+                rope_neox(&mut k, n_kv, dh, cfg.rope_dim, pos, cfg.rope_base);
+            } else {
+                rope(&mut q, cfg.n_heads, dh, cfg.rope_dim, pos, cfg.rope_base);
+                rope(&mut k, n_kv, dh, cfg.rope_dim, pos, cfg.rope_base);
+            }
 
             // KV-cache: [n_layers][ctx][n_kv_heads*d_head]
             let base = li * cfg.ctx * n_kv * dh + pos * n_kv * dh;
@@ -1123,6 +1137,65 @@ fn rope(x: &mut [f32], n_heads: usize, dh: usize, rope_dim: usize, pos: usize, b
             theta *= theta_scale;
             i += 2;
         }
+    }
+}
+
+/// NeoX-RoPE (`GGML_ROPE_TYPE_NEOX`) — пары `(i, i + rope_dim/2)`.
+///
+/// Именно его используют Qwen2/Qwen3/Qwen3.5 (llama.cpp:
+/// `llama_model_rope_type` → `LLAMA_ROPE_TYPE_NEOX` для qwen-семейства).
+/// Разница с `rope()` не косметическая: если повернуть не те пары, модель
+/// выдаёт связный, но неверный текст — это трудно заметить на глаз.
+fn rope_neox(x: &mut [f32], n_heads: usize, dh: usize, rope_dim: usize, pos: usize, base: f32) {
+    let half = rope_dim / 2;
+    for h in 0..n_heads {
+        let off = h * dh;
+        let mut theta = pos as f32;
+        let theta_scale = base.powf(-2.0 / rope_dim as f32);
+        for i in 0..half {
+            let (s, c) = theta.sin_cos();
+            let a = x[off + i];
+            let b = x[off + i + half];
+            x[off + i] = a * c - b * s;
+            x[off + i + half] = a * s + b * c;
+            theta *= theta_scale;
+        }
+    }
+}
+
+#[cfg(test)]
+mod rope_style_tests {
+    use super::*;
+
+    /// NeoX поворачивает пары (i, i+n/2), NORMAL — соседние (2i, 2i+1).
+    /// Проверяем на векторе с одной ненулевой компонентой: NeoX размазывает
+    /// её по второй половине, NORMAL — по соседу.
+    #[test]
+    fn neox_and_normal_rotate_different_pairs() {
+        let mut neox = vec![0f32; 8];
+        neox[0] = 1.0;
+        rope_neox(&mut neox, 1, 8, 8, 1, 10000.0);
+        assert!(neox[0].abs() < 1.0 - 1e-6, "первая компонента должна повернуться");
+        assert!(neox[4].abs() > 0.1, "NeoX пишет во вторую половину: {:?}", neox);
+        assert!(neox[1].abs() < 1e-6 && neox[2].abs() < 1e-6);
+
+        let mut normal = vec![0f32; 8];
+        normal[0] = 1.0;
+        rope(&mut normal, 1, 8, 8, 1, 10000.0);
+        assert!(normal[1].abs() > 0.1, "NORMAL пишет в соседнюю: {:?}", normal);
+        assert!(normal[4].abs() < 1e-6);
+    }
+
+    /// Частичный RoPE (rope_dim < head_dim) не трогает хвост головы — у
+    /// Qwen3.5 это 64 из 256.
+    #[test]
+    fn partial_rope_leaves_the_tail_alone() {
+        let mut x = vec![0f32; 8];
+        x[0] = 1.0;
+        x[7] = 5.0;
+        rope_neox(&mut x, 1, 8, 4, 3, 10000.0);
+        assert_eq!(x[7], 5.0, "хвост за пределами rope_dim не трогаем");
+        assert_eq!(x[6], 0.0);
     }
 }
 

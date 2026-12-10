@@ -697,3 +697,28 @@ fn doctor_does_not_panic_on_broken_pipe() {
     assert!(!err.contains("Broken pipe"), "паника на пайпе: {err}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("Fulcrum doctor"));
 }
+
+/// `inspect <каталог>` — сводка по всем моделям разом: что лежит в /models и
+/// что из этого движок потянет. Одна строка вердикта на файл, без весов.
+#[test]
+fn inspect_scans_a_directory_of_models() {
+    let dir = std::env::temp_dir().join(format!("fulcrum-scan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = Synth::tiny().gguf().write("scan-llama");
+    let b = fulcrum_testkit::SynthMoe::tiny().gguf().write("scan-moe");
+    std::fs::copy(&a, dir.join("tiny-llama.gguf")).unwrap();
+    std::fs::copy(&b, dir.join("tiny-moe.gguf")).unwrap();
+    // не-gguf файл не должен попасть в список
+    std::fs::write(dir.join("readme.txt"), b"not a model").unwrap();
+
+    let o = run(&["inspect", dir.to_str().unwrap()]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+
+    assert!(out.contains("моделей 2"), "нет счёта моделей:\n{out}");
+    assert!(out.contains("tiny-llama.gguf") && out.contains("tiny-moe.gguf"), "{out}");
+    assert!(!out.contains("readme.txt"), "не-gguf не печатаем:\n{out}");
+    assert!(out.contains("вердикт: грузится"), "нет вердикта:\n{out}");
+    assert!(out.contains("итог: грузится 2"), "нет итога:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
