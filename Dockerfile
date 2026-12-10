@@ -225,7 +225,11 @@ RUN set -eu; \
     else echo "пакетного менеджера нет — curl не поставлен" >&2; fi; \
     command -v curl >/dev/null 2>&1 || echo "ВНИМАНИЕ: curl нет — скачивание моделей недоступно" >&2
 
+# GPU-only: ROCm внутри образа, CPU-путь здесь не нужен. Если HIP не поднялся,
+# сервер падает с причиной, а не «работает на CPU».
 ENV FULCRUM_BIND=0.0.0.0:8090 \
+    FULCRUM_BACKEND=hip \
+    FULCRUM_REQUIRE_GPU=1 \
     FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so \
     FULCRUM_HSACO=/usr/local/lib/fulcrum/gemv_f32.hsaco \
     HOME=/tmp \

@@ -50,6 +50,8 @@ services:
       FULCRUM_MODEL: ${MODEL_FILE:-}
       FULCRUM_MODELS_DIR: /models
       FULCRUM_BACKEND: hip
+      # GPU-only: без HIP сервер не поднимется совсем (а не «CPU работает»)
+      FULCRUM_REQUIRE_GPU: "1"
       FULCRUM_THREADS: ${THREADS:-8}
       FULCRUM_CTX: ${CTX:-4096}
       FULCRUM_VRAM_MB: ${VRAM_MB:-8192}

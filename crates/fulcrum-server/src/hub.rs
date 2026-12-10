@@ -110,10 +110,21 @@ impl LoadReq {
         LoadReq {
             file: get("file").unwrap_or_default(),
             ctx: num("ctx"),
-            backend: get("backend").unwrap_or_else(|| "cpu".to_string()),
+            backend: get("backend").unwrap_or_else(default_load_backend),
             threads: num("threads"),
             vram_mb: num("vram_mb"),
         }
+    }
+}
+
+/// Чем грузить модель, если в запросе не сказано: на GPU-only стенде — hip,
+/// иначе cpu (странице удобнее не знать про FULCRUM_REQUIRE_GPU).
+fn default_load_backend() -> String {
+    match std::env::var("FULCRUM_REQUIRE_GPU") {
+        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") => {
+            "hip".to_string()
+        }
+        _ => "cpu".to_string(),
     }
 }
 

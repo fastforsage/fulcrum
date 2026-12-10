@@ -59,8 +59,11 @@ impl fmt::Display for Error {
                 };
                 write!(
                     f,
-                    "libamdhip64.so не найдена (искали: {}). GPU-путь выключен, CPU работает. \
-                     Укажите путь явно: FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so.{hint}",
+                    "libamdhip64.so не найдена (искали: {}). ROCm не виден из процесса: \
+                     /opt/rocm не смонтирован, или в базе нет ROCm. Для gfx906 есть готовый \
+                     образ с ROCm внутри (`docker build --target gfx906`), для своего ROCm — \
+                     `-v /opt/rocm:/opt/rocm:ro` и LD_LIBRARY_PATH=/opt/rocm/lib, либо путь \
+                     напрямую: FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so.{hint}",
                     candidates.join(", ")
                 )
             }
@@ -105,7 +108,7 @@ impl fmt::Display for Error {
             }
             Error::NoDevices => write!(
                 f,
-                "HIP-устройств нет (нет /dev/kfd или драйвера amdgpu). CPU работает"
+                "HIP-устройств нет (нет /dev/kfd или драйвера amdgpu)"
             ),
             Error::Module(msg) => write!(f, "{msg}"),
         }
@@ -231,15 +234,97 @@ fn candidates() -> Vec<String> {
             return vec![p];
         }
     }
-    vec![
+    // Сначала имя без пути: если библиотека в ldconfig/LD_LIBRARY_PATH, dlopen
+    // по soname — самый правильный способ (зависимости подтянутся как обычно).
+    let mut out: Vec<String> = vec![
         "libamdhip64.so".to_string(),
         "libamdhip64.so.7".to_string(),
         "libamdhip64.so.6".to_string(),
         "libamdhip64.so.5".to_string(),
-        "/opt/rocm/lib/libamdhip64.so".to_string(),
-        // часть сборок ROCm кладёт библиотеки в lib64
-        "/opt/rocm/lib64/libamdhip64.so".to_string(),
-    ]
+    ];
+    for path in scan_roots() {
+        for cand in scan_dir(&path) {
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+/// Где вообще может лежать ROCm. Порядок — от «там, где обычно» к «на всякий случай».
+fn scan_roots() -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |d: PathBuf| {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+    for var in ["ROCM_PATH", "HIP_PATH", "ROCM_HOME"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.is_empty() {
+                push(PathBuf::from(&v).join("lib"));
+                push(PathBuf::from(&v).join("lib64"));
+            }
+        }
+    }
+    if let Ok(v) = std::env::var("LD_LIBRARY_PATH") {
+        for d in std::env::split_paths(&v) {
+            push(d);
+        }
+    }
+    push(PathBuf::from("/opt/rocm/lib"));
+    push(PathBuf::from("/opt/rocm/lib64"));
+    // рядышком бывают версионные каталоги: /opt/rocm-6.2.4/lib
+    if let Ok(rd) = std::fs::read_dir("/opt") {
+        let mut versions: Vec<PathBuf> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("rocm-"))
+            .map(|e| e.path())
+            .collect();
+        versions.sort();
+        versions.reverse();
+        for v in versions {
+            push(v.join("lib"));
+            // часть сборок ROCm кладёт библиотеки в lib64
+            push(v.join("lib64"));
+        }
+    }
+    push(PathBuf::from("/usr/local/lib"));
+    push(PathBuf::from("/usr/lib64"));
+    push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
+    dirs
+}
+
+/// `libamdhip64.so*` в каталоге: сначала неверсионированный (soname), потом
+/// версии по убыванию. Бывает и так, что симлинка `libamdhip64.so` нет вовсе —
+/// тогда `dlopen("/opt/rocm/lib/libamdhip64.so")` не работает, а версия есть.
+fn scan_dir(dir: &std::path::Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut plain: Option<String> = None;
+    let mut versioned: Vec<(Vec<u32>, String)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(suffix) = name.strip_prefix("libamdhip64.so") else { continue };
+        let Ok(meta) = e.metadata() else { continue };
+        if meta.is_dir() {
+            continue;
+        }
+        let full = dir.join(&name).to_string_lossy().to_string();
+        if suffix.is_empty() {
+            plain = Some(full);
+        } else if let Some(rest) = suffix.strip_prefix('.') {
+            let ver: Vec<u32> = rest.split('.').filter_map(|n| n.parse().ok()).collect();
+            versioned.push((ver, full));
+        }
+    }
+    versioned.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out: Vec<String> = plain.into_iter().collect();
+    out.extend(versioned.into_iter().map(|(_, p)| p));
+    out
 }
 
 /// `dlerror` про «нет самого файла» (а не про сломанную зависимость).
@@ -1009,6 +1094,26 @@ mod diag_tests {
         assert!(msg.contains("libfmt.so.12"), "{msg}");
         assert!(msg.contains("хост-дистрибутива"), "{msg}");
         assert!(msg.contains("gfx906"), "ожидали рецепт: {msg}");
+    }
+
+    #[test]
+    fn versioned_library_is_found_without_symlink() {
+        // Частая картина на «своём» ROCm: файл есть, а симлинка
+        // libamdhip64.so нет — dlopen по неверсионированному имени не сработает.
+        let d = std::env::temp_dir().join(format!("fulcrum-hip-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("libamdhip64.so.7.2.4"), b"x").unwrap();
+        std::fs::write(d.join("libamdhip64.so.6.0.0"), b"x").unwrap();
+        std::fs::write(d.join("libhsa-runtime64.so.1"), b"x").unwrap();
+        let got = scan_dir(&d);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got[0].ends_with("libamdhip64.so.7.2.4"),
+            "свежая версия идёт первой: {got:?}"
+        );
+        assert!(got[1].ends_with("libamdhip64.so.6.0.0"), "{got:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
