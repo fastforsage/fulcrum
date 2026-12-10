@@ -80,6 +80,12 @@ pub trait Backend: Send + Sync {
     fn threads(&self) -> usize {
         0
     }
+
+    /// Диагностика горячего пути: где время и сколько данных уехало по PCIe.
+    /// `None` — бэкенду нечего сказать (CPU).
+    fn stats_line(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Сколько потоков брать по умолчанию: все ядра, но не больше 32 (дальше
