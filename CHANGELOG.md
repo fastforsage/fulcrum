@@ -7,6 +7,15 @@
 
 ## [Unreleased]
 
+### Исправлено
+
+- **Сборка больше не сыплет предупреждениями**: `HybridModel::from_gguf_with_backend`
+  торчал `pub` при `pub(crate) ModelData` (после перехода CLI на `AnyModel` он
+  вообще перестал быть нужен — удалён), мёртвый `w_of` (его заменил `f32_of`),
+  лишний `mut` в тесте `doctor`, неиспользуемый `last`, `post_body` в
+  `model_api`. `cargo build --workspace --all-targets` и `--release --locked`
+  идут без единого `warning:`.
+
 ### Добавлено
 
 - **`generate` говорит, где время, ещё до конца прогона**: после префилла
