@@ -179,6 +179,14 @@ hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t module, const cha
         *fn = (hipFunction_t)2;
         return HIP_SUCCESS;
     }
+    if (strcmp(name, "gemv_quant_set") == 0) {
+        *fn = (hipFunction_t)4;
+        return HIP_SUCCESS;
+    }
+    if (strcmp(name, "gemv_quant_set_g") == 0) {
+        *fn = (hipFunction_t)5;
+        return HIP_SUCCESS;
+    }
     if (strcmp(name, "gemv_quant_lds") == 0) {
         /* LDS-вариант считает то же самое: копию x в LDS делает само ядро,
          * заглушка получает уже готовый указатель на x. */
@@ -345,6 +353,49 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
     (void)fn; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
     (void)shared; (void)stream; (void)extra;
     if (!params) return 1;
+
+    if ((long)fn == 4 || (long)fn == 5) {
+        /* gemv_quant_set(QuantSet s, n_mat, n_in, dtype, row_bytes):
+         * пакет матриц одним запуском. LDS заглушка не эмулирует (копию в
+         * разделяемую память делает само ядро), поэтому считает по тем же
+         * указателям напрямую — арифметика ровно та, что у одиночного ядра. */
+        const void *set = *(const void *const *)params[0];
+        const int n_mat = *(const int *)params[1];
+        const int n_in = *(const int *)params[2];
+        const int dtype = *(const int *)params[3];
+        const int row_bytes = *(const int *)params[4];
+        if (!set || n_mat <= 0 || n_mat > 16) return 6;
+        /* раскладка struct QuantSet: w[16], x[16], y[16], n_out[16], first_block[17] */
+        const char *base = (const char *)set;
+        const unsigned char *const *w = (const unsigned char *const *)base;
+        const float *const *x = (const float *const *)(base + 16 * sizeof(void *));
+        float *const *y = (float *const *)(base + 32 * sizeof(void *));
+        const int *n_out = (const int *)(base + 48 * sizeof(void *));
+        fulcrum_stub_launch_count++;
+        fulcrum_stub_last_grid = (int)gx;
+        float *row = (float *)malloc(sizeof(float) * (size_t)n_in);
+        if (!row) return 4;
+        for (int m = 0; m < n_mat; m++) {
+            for (int r = 0; r < n_out[m]; r++) {
+                const unsigned char *src = w[m] + (size_t)r * row_bytes;
+                switch (dtype) {
+                    case 8: dq_q8_0(src, row, n_in); break;
+                    case 12: dq_q4_k(src, row, n_in); break;
+                    case 13: dq_q5_k(src, row, n_in); break;
+                    case 14: dq_q6_k(src, row, n_in); break;
+                    case 23: dq_iq4_xs(src, row, n_in); break;
+                    default:
+                        free(row);
+                        return 5;
+                }
+                float acc = 0.0f;
+                for (int i = 0; i < n_in; i++) acc += row[i] * x[m][i];
+                y[m][r] = acc;
+            }
+        }
+        free(row);
+        return HIP_SUCCESS;
+    }
 
     if ((long)fn == 2 || (long)fn == 3) {
         /* gemv_quant / gemv_quant_lds: (w, x, y, n_in, n_out, dtype, row_bytes) */

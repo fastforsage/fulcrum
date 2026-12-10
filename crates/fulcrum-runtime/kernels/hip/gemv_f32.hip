@@ -109,6 +109,73 @@ extern "C" __global__ void gemv_quant(const unsigned char *__restrict__ w,
     row_epilogue(quant_row_dot(r, x, lane, n_in, dtype), lane, y, row);
 }
 
+// --- Пакет матриц за один запуск -------------------------------------------
+//
+// Зачем: на MoE-модели за токен 1321 GEMV (`QKV`, `gate`/`up` каждого из 8
+// экспертов, `down`, роутер, `wo`…), и каждый — отдельный запуск с отдельной
+// точкой синхронизации. Здесь независимые GEMV одного слоя идут одним ядром:
+// блок знает, к какой матрице относится (по `first_block`), кладёт её `x` в
+// LDS и считает свои 4 строки.
+//
+// Матрицы в пакете: одинаковые `n_in`, `row_bytes` и формат; разное `n_out`.
+// Так устроены QKV (n_heads*dh против n_kv*dh), gate/up экспертов и down.
+//
+// Числа не меняются: та же `quant_row_dot`, тот же порядок суммирования —
+// пакет влияет только на то, сколько ядер запущено, а не на арифметику.
+#define MAX_SET 16
+
+struct QuantSet {
+    const unsigned char *w[MAX_SET];
+    const float *x[MAX_SET];
+    float *y[MAX_SET];
+    int n_out[MAX_SET];
+    int first_block[MAX_SET + 1];
+};
+
+extern "C" __global__ void gemv_quant_set(QuantSet s, int n_mat, int n_in, int dtype,
+                                          int row_bytes) {
+    extern __shared__ float xs[];
+    // К какой матрице относится этот блок: `first_block` — накопительные
+    // номера блоков, поэтому поиск линейный, но по ≤16 элементам.
+    int m = 0;
+    while (m + 1 < n_mat && int(blockIdx.x) >= s.first_block[m + 1]) {
+        ++m;
+    }
+    const float *xm = s.x[m];
+    for (int i = threadIdx.x; i < n_in; i += blockDim.x) {
+        xs[i] = xm[i];
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wave = threadIdx.x / WAVE;
+    const int row = (int(blockIdx.x) - s.first_block[m]) * (int(blockDim.x) / WAVE) + wave;
+    if (row >= s.n_out[m]) {
+        return;
+    }
+    const unsigned char *r = s.w[m] + (long long)row * row_bytes;
+    row_epilogue(quant_row_dot(r, xs, lane, n_in, dtype), lane, s.y[m], row);
+}
+
+// Тот же пакет, но `x` читается из глобальной памяти: нужен, когда `x` не
+// влезает в LDS (широкие матрицы) или когда LDS выключен в `FULCRUM_GEMV_LDS=0`
+// для честного A/B. Пакетирование при этом сохраняется.
+extern "C" __global__ void gemv_quant_set_g(QuantSet s, int n_mat, int n_in, int dtype,
+                                            int row_bytes) {
+    int m = 0;
+    while (m + 1 < n_mat && int(blockIdx.x) >= s.first_block[m + 1]) {
+        ++m;
+    }
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wave = threadIdx.x / WAVE;
+    const int row = (int(blockIdx.x) - s.first_block[m]) * (int(blockDim.x) / WAVE) + wave;
+    if (row >= s.n_out[m]) {
+        return;
+    }
+    const unsigned char *r = s.w[m] + (long long)row * row_bytes;
+    row_epilogue(quant_row_dot(r, s.x[m], lane, n_in, dtype), lane, s.y[m], row);
+}
+
 // --- Квантованные веса: вариант 2, `x` сначала в LDS -------------------------
 //
 // Зачем: на каждую строку матрицы приходится n_in чтений `x`, а сама строка

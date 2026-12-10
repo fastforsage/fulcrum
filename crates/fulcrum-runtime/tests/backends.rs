@@ -640,6 +640,137 @@ fn hip_lds_kernel_is_bitwise_same_as_global_x() {
 
     let line = with_lds.backend_stats().unwrap();
     assert!(line.contains("LDS-ядро"), "LDS-вариант не включился: {line}");
+    assert!(line.contains("пакетов"), "пакетный запуск не включился: {line}");
     let off = without.backend_stats().unwrap();
     assert!(!off.contains("LDS-ядро"), "выключенный LDS всё равно считал: {off}");
+    // пакет при этом остаётся: выключается источник `x`, а не батчирование
+    assert!(off.contains("пакетов"), "без LDS пакет должен сохраниться: {off}");
+}
+
+/// Пакет GEMV обязан давать те же числа, что и по одному запуску на матрицу:
+/// сливаются запуски, а не арифметика. Заодно проверяются нарезка по `MAX_SET`
+/// (40 матриц → несколько запусков), разная высота матриц и отказ от пакета,
+/// когда у матриц не совпадает ширина строки.
+#[test]
+fn hip_gemv_many_matches_one_by_one_bitwise() {
+    use fulcrum_runtime::backend::GemvJob;
+
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
+
+    let in_dim = 256usize;
+    let x: Vec<f32> = (0..in_dim)
+        .map(|i| ((i as f32 + 1.0) * 0.37).sin().abs() * 1.5)
+        .collect();
+
+    // 40 матриц Q4_K разной высоты: пакет режется по MAX_SET.
+    let mats: Vec<Vec<u8>> = (0..40usize)
+        .map(|m| {
+            let mut buf = Vec::new();
+            for r in 0..1 + m % 7 {
+                let vals: Vec<f32> = (0..in_dim)
+                    .map(|i| (((i + r * 3 + m * 5) as f32) * 0.11).sin().abs() * 15.0)
+                    .collect();
+                buf.extend_from_slice(&q4_k_row(&vals));
+            }
+            buf
+        })
+        .collect();
+    let heights: Vec<usize> = (0..40usize).map(|m| 1 + m % 7).collect();
+
+    let mut one: Vec<Vec<f32>> = heights.iter().map(|&n| vec![0f32; n]).collect();
+    for (i, y) in one.iter_mut().enumerate() {
+        let g = Gemv {
+            name: "w",
+            dtype: DType::Q4_K,
+            rows: &mats[i],
+            row_bytes: 144,
+            n_out: heights[i],
+            x: &x,
+        };
+        backend.gemv(&g, y).unwrap();
+    }
+
+    let mut batched: Vec<Vec<f32>> = heights.iter().map(|&n| vec![0f32; n]).collect();
+    let before = backend.stats_line().unwrap();
+    assert!(!before.contains("пакетов"), "поштучные запуски не должны попадать в пакетную статистику");
+    {
+        let mut jobs: Vec<GemvJob<'_>> = Vec::with_capacity(40);
+        for (i, y) in batched.iter_mut().enumerate() {
+            let g = Gemv {
+                name: "w",
+                dtype: DType::Q4_K,
+                rows: &mats[i],
+                row_bytes: 144,
+                n_out: heights[i],
+                x: &x,
+            };
+            jobs.push(GemvJob::new(g, y));
+        }
+        backend.gemv_many(&mut jobs).unwrap();
+    }
+    assert_eq!(one, batched, "пакет GEMV разошёлся с поштучным запуском");
+    let after = backend.stats_line().unwrap();
+    assert!(after.contains("пакетов"), "пакет не склеил ни одного запуска: {after}");
+
+    // Разные форматы (а значит и `row_bytes`) — пакет невозможен, но числа те
+    // же: бэкенд обязан откатиться на путь «по очереди».
+    // два блока по 34 Б — высота 2
+    let q8 = q8_0_row(&x)[..68].to_vec();
+    let mut ref_a = vec![0f32; 4];
+    let mut ref_b = vec![0f32; 2];
+    let g_a = Gemv {
+        name: "q4k",
+        dtype: DType::Q4_K,
+        rows: &mats[3],
+        row_bytes: 144,
+        n_out: 4,
+        x: &x,
+    };
+    let g_b = Gemv {
+        name: "q8",
+        dtype: DType::Q8_0,
+        rows: &q8,
+        row_bytes: 34,
+        n_out: 2,
+        x: &x,
+    };
+    backend.gemv(&g_a, &mut ref_a).unwrap();
+    backend.gemv(&g_b, &mut ref_b).unwrap();
+
+    let mut y_a = vec![0f32; 4];
+    let mut y_b = vec![0f32; 2];
+    {
+        let mut jobs = vec![
+            GemvJob::new(
+                Gemv {
+                    name: "q4k",
+                    dtype: DType::Q4_K,
+                    rows: &mats[3],
+                    row_bytes: 144,
+                    n_out: 4,
+                    x: &x,
+                },
+                &mut y_a,
+            ),
+            GemvJob::new(
+                Gemv {
+                    name: "q8",
+                    dtype: DType::Q8_0,
+                    rows: &q8,
+                    row_bytes: 34,
+                    n_out: 2,
+                    x: &x,
+                },
+                &mut y_b,
+            ),
+        ];
+        backend.gemv_many(&mut jobs).unwrap();
+    }
+    assert_eq!(ref_a, y_a, "неоднородный пакет посчитан иначе");
+    assert_eq!(ref_b, y_b, "неоднородный пакет посчитан иначе");
 }
