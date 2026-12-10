@@ -37,7 +37,7 @@ GitHub Actions на каждый пуш в `main`). Альтернатива б�
 | `fulcrum:<версия>` (`--target runtime`, по умолчанию) | Debian 12, glibc | ≈ 90 МБ (файл из `mkimage.py` — 3 МБ) | ✅ | ✅ | ✅ | ✅ `dlopen` работает |
 | `fulcrum:tiny` (`--target tiny`) | alpine, musl static | ≈ 9 МБ | ✅ | ✅ | ✅ | ❌ нет `dlopen` в статическом бинаре |
 | `fulcrum:gpu` (`--target ext`) | **ваш** базовый образ (`RUNTIME_BASE`), например `rocm/dev-ubuntu-22.04` | зависит от базы | ✅ | ✅ | ✅ | ✅ ROCm внутри образа |
-| `fulcrum:gfx906` (`--target gfx906`) | `mixa3607/rocm-gfx906:10.1-complete` (меняется `ROCM_BASE`) | ≈ база + 6 МБ | ✅ | ✅ | ✅ | ✅ ROCm внутри + `.hsaco` собран под gfx906 |
+| `fulcrum:gfx906` (`--target gfx906`) | `mixa3607/rocm-gfx906:10.1-complete` (меняется `ROCM_BASE`) или свой ROCm из исходников | ≈ база + 6 МБ | ✅ | ✅ | ✅ | ✅ ROCm внутри + `.hsaco` собран под gfx906 |
 
 Причина в третьей колонке: GPU-путь грузит `libamdhip64.so` **через `dlopen`**, а
 статически слинкованный бинарь (musl/scratch) этого не умеет вообще — библиотека

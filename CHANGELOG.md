@@ -9,6 +9,22 @@
 
 ### Добавлено
 
+- **Свой ROCm/HIP из исходников — больше не нужен чужой 15-гигабайтный образ.**
+  Цель `gfx906` качала `mixa3607/rocm-gfx906:10.1-complete`, где рядом с тремя
+  нужными библиотеками лежат rocBLAS/Tensile, hipBLAS, MIOpen, rocFFT и
+  профайлер. Теперь есть `docker/rocm-hip-src.Dockerfile` +
+  `scripts/build-rocm-src.sh`: из исходников (один тег `rocm-7.2.4`) собираются
+  `amd-llvm` (clang+lld, `AMDGPU;X86`), `amd/device-libs`, `amd/comgr`,
+  `ROCR-Runtime`, заголовки HIP и `clr/hipamd` (`CLR_BUILD_HIP=ON`,
+  `CLR_BUILD_OCL=OFF`) → `libamdhip64` + `libhsa-runtime64` + `libamd_comgr` +
+  `amdclang++`, итого ~1.5–2 ГБ. Образ сам проверяет себя на сборке: компилирует
+  `kernels/hip/gemv_f32.hip` через `--genco --offload-arch=gfx906` и падает,
+  если gfx906 из дерева LLVM пропал. Запуск — `scripts/build-rocm-src.sh`
+  (`--check` сверяет теги до многочасовой сборки), затем
+  `scripts/gfx906-up.sh --rocm-from-source`. Быстрый путь через готовую базу
+  остался по умолчанию. Подробности, стоимость по ядрам и риски —
+  [docs/ROCM-STACK.md §10](docs/ROCM-STACK.md).
+
 - **BPE-токенизатор — модели Qwen, Llama-3 и им подобные наконец грузятся.**
   Раньше `fulcrum` понимал только SentencePiece, поэтому любой GGUF с
   `tokenizer.ggml.model=gpt2` падал при загрузке словаря («тип gpt2 (BPE) —
