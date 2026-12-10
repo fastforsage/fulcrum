@@ -38,8 +38,12 @@
 #     -v $PWD/models:/models:ro -e FULCRUM_MODEL=/models/model.gguf fulcrum:dev
 
 ARG RUNTIME_BASE=rocm/dev-ubuntu-22.04
-# База для цели gfx906: ROCm, пересобранный под gfx906 (MI50/MI60). Если у вас
-# уже есть другой такой образ — подставьте его.
+# База для цели gfx906: ROCm под gfx906 (MI50/MI60). По умолчанию — готовая
+# чужая сборка: быстрый путь, «поднять карту сейчас».
+# Хотите свою, без чужих образов и без 15 ГБ лишних библиотек?
+#   ./scripts/build-rocm-src.sh                  # HIP/ROCM из исходников
+#   ./scripts/gfx906-up.sh --rocm-from-source    # соберёт gfx906 поверх неё
+# Тогда здесь будет ROCM_BASE=fulcrum/rocm-hip-src:rocm-7.2.4 (~1.5–2 ГБ).
 ARG ROCM_BASE=mixa3607/rocm-gfx906:10.1-complete
 
 # ---------- сборка (Debian, glibc: годится и для runtime, и для ext) ----------
@@ -143,6 +147,8 @@ CMD ["serve"]
 #
 #   docker build --target gfx906 -t fulcrum:gfx906 .
 #   docker build --target gfx906 --build-arg ROCM_BASE=rocm/dev-ubuntu-22.04 ...
+#   docker build --target gfx906 --build-arg ROCM_BASE=fulcrum/rocm-hip-src:rocm-7.2.4 .
+#       ↑ свой ROCm из исходников, см. docker/rocm-hip-src.Dockerfile
 #
 # Внутри: бинарь + .hsaco, собранный hipcc'ом этой же ROCm под gfx906, поэтому
 # пользователю не нужен ни hipcc, ни ./scripts/build-hip.sh на хосте.

@@ -149,3 +149,74 @@ TheRock — CMake-суперпроект, который собирает ROCm �
 - Не избавит от необходимости писать быстрые ядра и склеивать запуски.
 - Не нужна для BLAS: мы его не используем, а Tensile под gfx906 в обычных
   дистрибутивах отсутствует — то есть у нас нет и зависимости от него.
+
+## 10. Своя сборка из исходников (сделано): `docker/rocm-hip-src.Dockerfile`
+
+Чужой образ `mixa3607/rocm-gfx906:10.1-complete` — это ~15 ГБ, из которых нам
+нужны три библиотеки и один компилятор. Поэтому теперь есть своя сборка:
+`docker/rocm-hip-src.Dockerfile` + `scripts/build-rocm-src.sh`.
+
+**Что собирается** (все компоненты — один тег `rocm-7.2.4`, иначе comgr не
+соберётся против LLVM: его C++ API меняется от релиза к релизу):
+
+| Шаг | Репозиторий | Что даёт | Зачем нужно нам |
+|---|---|---|---|
+| 1 | `ROCm/llvm-project` (`clang;lld`, цели `AMDGPU;X86`) | `amdclang++`, `lld` | `--genco --offload-arch=gfx906` — единственный способ получить `.hsaco` |
+| 2 | `…/amd/device-libs` | биткод `ocml/ockl/oclc/hip` | без него clang не слинкует device-side вызовы |
+| 3 | `…/amd/comgr` | `libamd_comgr.so.3` | HIP-рантайм разбирает через него code object'ы |
+| 4 | `ROCm/ROCR-Runtime` | `libhsa-runtime64.so.1` (+libhsakmt) | нижний слой: KFD, очереди, память |
+| 5 | `ROCm/HIP` | заголовки `hip/*.h` | собирать клиентов и наши ядра |
+| 6 | `ROCm/clr` (`CLR_BUILD_HIP=ON`, `CLR_BUILD_OCL=OFF`) | `libamdhip64.so` | то, что грузит `crates/fulcrum-hip` через `dlopen` |
+
+**Чего в образе нет:** rocBLAS/Tensile, hipBLAS/hipBLASLt, MIOpen, rocFFT,
+RCCL, composable_kernel, rocprofiler, rocm-smi, OpenCL. Движок их не вызывает —
+он грузит собственное ядро через HIP API (§1). Итог: ~1.5–2 ГБ вместо 15.
+
+**gfx906 в ROCm 7.2.4 жив** — это проверено по исходникам, а не по слухам:
+`llvm/lib/Target/AMDGPU/GCNProcessors.td` содержит `gfx906` (цель `: ProcessorModel<"gfx906", SIQuarterSpeedModel, …>`),
+`clang/lib/Basic/OffloadArch.cpp` — `GFX(906)`, то есть `--offload-arch=gfx906`
+принимается компилятором этого тега. Образ **сам проверяет это на сборке**:
+стадия `src` компилирует `crates/fulcrum-runtime/kernels/hip/gemv_f32.hip`
+через `--genco --offload-arch=gfx906` и падает, если `.hsaco` не получился или
+подозрительно мал. Если когда-нибудь gfx906 из дерева уберут, сборка об этом
+скажет сразу, а не на первом запуске модели.
+
+**Сколько стоит** (LLVM — основной кусок):
+
+| Ядер | Время | Место |
+|---|---|---|
+| 16 | ~40–60 мин | ~25 ГБ кэша + ~2 ГБ образ |
+| 8 | ~1.5 ч | то же |
+| 4 | 2–3 ч | то же |
+| 2 | ночь | то же |
+
+**Как пользоваться:**
+
+```bash
+./scripts/build-rocm-src.sh --check        # теги на месте? план? (без сборки)
+./scripts/build-rocm-src.sh               # собрать фундамент
+./scripts/gfx906-up.sh --rocm-from-source # собрать fulcrum поверх своего ROCm
+```
+
+Или вручную, если нужен свой тег/имя образа:
+
+```bash
+docker build -f docker/rocm-hip-src.Dockerfile \
+    --build-arg ROCM_VERSION=rocm-7.2.4 --build-arg JOBS=8 \
+    -t fulcrum/rocm-hip-src:rocm-7.2.4 .
+./scripts/gfx906-up.sh --rocm-from-source --rocm-version rocm-7.2.4
+```
+
+**Что не изменилось:** контракт цели `gfx906` в основном `Dockerfile` тот же
+(`/opt/rocm/lib/libamdhip64.so`, `FULCRUM_HSACO`, `--genco --offload-arch=gfx906`,
+non-root `10001:10001`). Быстрый путь через готовую базу остался по умолчанию:
+`ROCM_BASE=mixa3607/...` — чтобы поднять карту «сейчас», сборка из исходников —
+флагом `--rocm-from-source`.
+
+**Риски своей сборки:**
+
+| Риск | Что делать |
+|---|---|
+| Обновление тега ломает сборку (API LLVM↔comgr) | тег пиннится в `Dockerfile` и в `scripts/build-rocm-src.sh`; `--check` ловит опечатку до сборки |
+| Не хватило RAM на линковку clang | `--build-arg JOBS=n` (LLVM_PARALLEL_LINK_JOBS=1 уже стоит), своп на хосте |
+| Нужен OpenCL-путь (не нужен) | `CLR_BUILD_OCL=OFF`; при необходимости — ON и `-DAMD_OPENCL_PATH=<clr>/opencl` |

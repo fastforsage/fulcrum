@@ -421,7 +421,7 @@ cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатат
 | `runtime` (по умолчанию) | Debian 12, glibc, **динамическая** линковка | ≈ 90 МБ | ✅ `dlopen(libamdhip64.so)` работает |
 | `tiny` | `alpine:3.21`, статический musl | ≈ 9 МБ | ❌ статический бинарь не умеет `dlopen` |
 | `ext` | **ваш** образ (`--build-arg RUNTIME_BASE=…`), например с ROCm внутри | зависит от базы | ✅ если база glibc |
-| `gfx906` | `ROCM_BASE` (по умолчанию `mixa3607/rocm-gfx906:10.1-complete`), `.hsaco` собирается внутри | ≈ база + 6 МБ | ✅ ROCm и ядро внутри |
+| `gfx906` | `ROCM_BASE` (по умолчанию `mixa3607/rocm-gfx906:10.1-complete`) или **свой ROCm из исходников** (`--rocm-from-source`), `.hsaco` собирается внутри | ≈ база + 6 МБ | ✅ ROCm и ядро внутри |
 
 Раньше образ собирался только статическим — и тогда GPU-путь молча выключался
 (библиотеку ROCm статический бинарь не загружает в принципе). Теперь по
@@ -439,6 +439,19 @@ cat /sys/class/drm/card0/device/gpu_busy_percent   # должен печатат
 хостовый `/opt/rocm` может не инициализировать карту. Нашему движку, впрочем,
 rocBLAS/Tensile не нужны — только `hipInit` и собственное ядро, собранное
 `--offload-arch=gfx906` (движок грузит его через HIP runtime).
+
+**Свой ROCm из исходников, без чужого образа.** Готовая база `mixa3607/…` — это
+~15 ГБ чужой сборки ROCm, из которой нам нужны три библиотеки и компилятор.
+Есть своя сборка ровно того, что потребляет движок (`libamdhip64`,
+`libhsa-runtime64`, `libamd_comgr`, `amdclang++` с gfx906) — ~1.5–2 ГБ:
+
+```bash
+./scripts/build-rocm-src.sh --check         # теги и план, без сборки
+./scripts/build-rocm-src.sh                # собрать фундамент (LLVM — часы)
+./scripts/gfx906-up.sh --rocm-from-source  # fulcrum поверх своего ROCm
+```
+
+Подробности и стоимость — [docs/ROCM-STACK.md §10](docs/ROCM-STACK.md#10-своя-сборка-из-исходников-сделано-dockerrocm-hip-srcdockerfile).
 
 Модель в образ не входит — её монтируют: без `FULCRUM_MODEL` контейнер остаётся
 монитором, с ним поднимается и HTTP-API.

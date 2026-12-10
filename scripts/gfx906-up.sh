@@ -8,6 +8,9 @@
 #   ./scripts/gfx906-up.sh --no-build            # образ уже собран
 #   ./scripts/gfx906-up.sh --vram-mb 12288       # бюджет VRAM (иначе 8192)
 #   ./scripts/gfx906-up.sh --port 9000           # порт на хосте (иначе 8090)
+#   ./scripts/gfx906-up.sh --rocm-from-source    # свой ROCm/HIP из исходников
+#                                                # (вместо чужого образа; долго,
+#                                                #  см. docs/ROCM-STACK.md §10)
 #
 # Что делает по порядку:
 #   1. проверяет docker, /dev/kfd, /dev/dri и ядро amdgpu;
@@ -24,6 +27,11 @@ cd "$(dirname "$0")/.."
 MODEL=""
 BUILD=1
 REBUILD=0
+ROCM_FROM_SOURCE=0
+ROCM_VERSION="${ROCM_VERSION:-rocm-7.2.4}"
+ROCM_IMAGE="${ROCM_IMAGE:-fulcrum/rocm-hip-src}"
+# База по умолчанию — готовая сборка ROCm под gfx906 (чужая, но быстрая).
+ROCM_BASE_DEFAULT="mixa3607/rocm-gfx906:10.1-complete"
 PORT="${PORT:-8090}"
 VRAM_MB="${VRAM_MB:-8192}"
 CTX="${CTX:-4096}"
@@ -40,12 +48,31 @@ while [ "$#" -gt 0 ]; do
         --threads) THREADS="${2:?--threads требует число}"; shift 2 ;;
         --rebuild)  REBUILD=1; shift ;;
         --no-build) BUILD=0; shift ;;
-        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --rocm-from-source) ROCM_FROM_SOURCE=1; shift ;;
+        --rocm-version) ROCM_VERSION="${2:?--rocm-version требует тег}"; shift 2 ;;
+        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "неизвестный аргумент: $1 (см. --help)" >&2; exit 2 ;;
     esac
 done
 
 die() { echo "ошибка: $*" >&2; exit 1; }
+
+# База для образа gfx906: либо чужой готовый ROCm (быстро), либо свой,
+# собранный из исходников (--rocm-from-source; первый раз это часы).
+rocm_base() {
+    if [ "$ROCM_FROM_SOURCE" -eq 0 ]; then
+        printf '%s' "${ROCM_BASE:-$ROCM_BASE_DEFAULT}"
+        return 0
+    fi
+    local tag="${ROCM_IMAGE}:${ROCM_VERSION}"
+    if ! docker image inspect "$tag" >/dev/null 2>&1; then
+        echo "→ своего $tag нет — собираю ROCm/HIP из исходников" >&2
+        echo "  (долго: LLVM ~1–3 ч; прервать можно, кэш сборки сохранится)" >&2
+        ./scripts/build-rocm-src.sh --rocm-version "$ROCM_VERSION" --image "$ROCM_IMAGE" >&2 \
+            || die "свой ROCm не собрался (см. вывод выше)"
+    fi
+    printf '%s' "$tag"
+}
 
 # ---------- 1. preflight ----------
 command -v docker >/dev/null || die "docker не найден (нужен Docker 20.10+ с compose v2)"
@@ -123,19 +150,20 @@ echo "→ $ENVFILE: модели из $MODELS_DIR${MODEL_FILE:+, модель $M
 if [ "$BUILD" -eq 1 ]; then
     if [ "$REBUILD" -eq 1 ]; then
         echo "→ пересборка fulcrum:gfx906 (--rebuild)"
-        ROCM_BASE="${ROCM_BASE:-mixa3607/rocm-gfx906:10.1-complete}"
+        ROCM_BASE="$(rocm_base)"
         ./scripts/build-image.sh --target gfx906 --tag fulcrum:gfx906 --build-arg "ROCM_BASE=$ROCM_BASE"
     elif docker image inspect fulcrum:gfx906 >/dev/null 2>&1; then
         echo "→ образ fulcrum:gfx906 уже есть (пересобрать: --build принудительно)"
     else
-        ROCM_BASE="${ROCM_BASE:-mixa3607/rocm-gfx906:10.1-complete}"
-        echo "→ база $ROCM_BASE (тянется один раз, ~15 ГБ)"
-        if ! docker pull "$ROCM_BASE" >/dev/null 2>&1; then
+        ROCM_BASE="$(rocm_base)"
+        echo "→ база $ROCM_BASE"
+        if ! docker image inspect "$ROCM_BASE" >/dev/null 2>&1 && ! docker pull "$ROCM_BASE" >/dev/null 2>&1; then
             cat >&2 <<TXT
 предупреждение: не удалось скачать $ROCM_BASE.
   · нет сети до Docker Hub — скачайте базу отдельно (docker pull) и повторите;
   · тег переехал — варианты (TheRock, rocm/dev-ubuntu) разобраны в docs/ROCM-STACK.md;
   · своя база: ROCM_BASE=... ./scripts/gfx906-up.sh
+  · свой ROCm из исходников (без чужого образа): --rocm-from-source
 TXT
         fi
         echo "→ сборка fulcrum:gfx906 (10–20 мин; кэш первый раз не поможет)"
