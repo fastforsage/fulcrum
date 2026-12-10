@@ -50,6 +50,9 @@ jobs:
         run: |
           for f in scripts/*.sh scripts/tests/*.sh; do bash -n "$f"; done
           ./scripts/tests/dockerfile-legacy.sh
+          # ядра проверяются обычным g++ с заглушкой HIP: hipcc в CI нет, а
+          # непроверенная правка ядра — это непроверенный образ
+          ./scripts/tests/hip-kernel-syntax.sh
 
       # doctor обязан досказать до конца даже там, где нет ни карты, ни ROCm:
       # код возврата может быть 1, а вывод — валидный JSON

@@ -116,6 +116,7 @@ cargo test -p fulcrum-runtime --test backends         # паритет CPU↔CPU
 cargo test -p fulcrum-server --test api               # HTTP-API генерации (E5)
 ./scripts/gpu-acceptance.sh model.gguf                # весь чек-лист на настоящей карте
 ./scripts/tests/dockerfile-legacy.sh                  # Dockerfile без BuildKit-only инструкций
+./scripts/tests/hip-kernel-syntax.sh                  # .hip компилируется g++ с заглушкой HIP
 ```
 
 GPU-тесты сами собирают поддельную `libamdhip64.so` (`gcc -shared -fPIC`, файл

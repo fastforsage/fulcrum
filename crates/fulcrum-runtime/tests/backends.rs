@@ -554,3 +554,92 @@ fn hip_quant_kernel_matches_cpu_on_q6_k_weights() {
 fn hip_quant_kernel_matches_cpu_on_iq4_xs_weights() {
     quant_parity(23, "IQ4_XS");
 }
+
+/// Транспорт на горячем пути: под заглушкой HIP умеет `hipHostMalloc` и
+/// `hipMemcpyAsync`, значит должен включиться быстрый путь (pinned + поток).
+///
+/// Это не косметика в логе: именно сюда уходила треть времени на реальной
+/// карте (обмен x/y — 6.4 с из 27.7 с, загрузка весов — 8.8 с). Если быстрый
+/// путь не включается, строка профиля обязана сказать это прямо, а не молчать.
+#[test]
+fn hip_fast_transport_is_reported_and_computes_same_numbers() {
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
+
+    let path = synth_quantized("hip-fast-transport", 12);
+    let mut cpu = LlamaModel::load(&path).unwrap();
+    let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
+    let a = cpu.eval_tokens(&[3, 17, 42]);
+    let b = gpu.eval_tokens(&[3, 17, 42]);
+    assert!(max_rel_diff(&a, &b) < 1e-6);
+
+    let line = gpu.backend_stats().expect("HIP обязан отдать строку профиля");
+    assert!(
+        line.contains("pinned+stream"),
+        "заглушка умеет закреплённую память — быстрый путь должен быть включён: {line}"
+    );
+    assert!(!line.contains("постраничный"), "{line}");
+}
+
+/// Пул буферов: при тесном бюджете матрицы вытесняются и грузятся снова, но
+/// считаться должно то же самое. Раньше на каждом вытеснении был
+/// `hipMalloc`+`hipFree`, теперь — возврат в пул.
+#[test]
+fn hip_small_budget_still_parity_and_uses_pool() {
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
+        .unwrap()
+        .with_vram_budget(1);
+    let path = synth_quantized("hip-tight-budget", 12);
+    let mut cpu = LlamaModel::load(&path).unwrap();
+    let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
+    let a = cpu.eval_tokens(&[5, 9]);
+    let b = gpu.eval_tokens(&[5, 9]);
+    assert!(max_rel_diff(&a, &b) < 1e-6, "тесный бюджет не должен менять числа");
+    let line = gpu.backend_stats().unwrap();
+    // каждый токен снова платит PCIe — это видно в профиле, а не только в скорости
+    assert!(line.contains("не влезли") || line.contains("загрузок"), "{line}");
+}
+
+/// LDS-ядро против варианта через глобальную память: числа обязаны совпасть
+/// **бит-в-бит** (меняется только источник `x`, не порядок суммирования).
+///
+/// Заодно проверяется проводка: LDS-вариант выбирается, размер разделяемой
+/// памяти передаётся, а `FULCRUM_GEMV_LDS=0` возвращает старый путь.
+#[test]
+fn hip_lds_kernel_is_bitwise_same_as_global_x() {
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let path = synth_quantized("hip-lds-parity", 12);
+    let mut cpu = LlamaModel::load(&path).unwrap();
+
+    let load = |lds: bool| -> LlamaModel {
+        let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+        let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
+            .unwrap()
+            .with_gemv_lds(lds);
+        LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap()
+    };
+
+    let mut with_lds = load(true);
+    let mut without = load(false);
+    let a = with_lds.eval_tokens(&[3, 17, 42]);
+    let b = without.eval_tokens(&[3, 17, 42]);
+    assert_eq!(a, b, "LDS и глобальный вариант разошлись — это не оптимизация");
+    assert!(max_rel_diff(&a, &cpu.eval_tokens(&[3, 17, 42])) < 1e-6);
+
+    let line = with_lds.backend_stats().unwrap();
+    assert!(line.contains("LDS-ядро"), "LDS-вариант не включился: {line}");
+    let off = without.backend_stats().unwrap();
+    assert!(!off.contains("LDS-ядро"), "выключенный LDS всё равно считал: {off}");
+}

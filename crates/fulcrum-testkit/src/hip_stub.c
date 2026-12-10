@@ -107,6 +107,56 @@ hipError_t hipMemcpy(void *dst, const void *src, size_t bytes, int kind) {
 
 hipError_t hipDeviceSynchronize(void) { return HIP_SUCCESS; }
 
+/* ---- быстрый транспорт: закреплённая память, асинхронные копии, поток ----
+ * Заглушка обязана их отдавать: иначе быстрый путь в HipBackend никогда не
+ * включится в тестах, и он окажется непроверенным ровно там, где ломается —
+ * на железе. «Закреплённая» память здесь = malloc, копия = memcpy, поток =
+ * счётчик, который видно из теста. */
+int fulcrum_stub_pinned_allocs = 0;
+int fulcrum_stub_async_copies = 0;
+int fulcrum_stub_stream_syncs = 0;
+
+hipError_t hipHostMalloc(void **ptr, size_t size, unsigned int flags) {
+    if (!ptr) return 1;
+    (void)flags;
+    *ptr = malloc(size ? size : 1);
+    fulcrum_stub_pinned_allocs++;
+    return *ptr ? HIP_SUCCESS : 2;
+}
+
+hipError_t hipHostFree(void *ptr) {
+    free(ptr);
+    return HIP_SUCCESS;
+}
+
+hipError_t hipMemcpyAsync(void *dst, const void *src, size_t bytes, int kind,
+                          hipStream_t stream) {
+    (void)kind; (void)stream;
+    if (!dst || !src) return 1;
+    /* Настоящий HIP отдаёт управление сразу, но у нас копия мгновенная —
+     * проверяется проводка, а не тайминги. */
+    memcpy(dst, src, bytes);
+    fulcrum_stub_async_copies++;
+    return HIP_SUCCESS;
+}
+
+hipError_t hipStreamCreate(hipStream_t *stream) {
+    if (!stream) return 1;
+    *stream = malloc(8);
+    return *stream ? HIP_SUCCESS : 2;
+}
+
+hipError_t hipStreamSynchronize(hipStream_t stream) {
+    if (!stream) return 1;
+    fulcrum_stub_stream_syncs++;
+    return HIP_SUCCESS;
+}
+
+hipError_t hipStreamDestroy(hipStream_t stream) {
+    free(stream);
+    return HIP_SUCCESS;
+}
+
 hipError_t hipModuleLoadData(hipModule_t *module, const void *image) {
     if (!module || !image) return 1;
     *module = malloc(8);
@@ -127,6 +177,12 @@ hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t module, const cha
     }
     if (strcmp(name, "gemv_quant") == 0) {
         *fn = (hipFunction_t)2;
+        return HIP_SUCCESS;
+    }
+    if (strcmp(name, "gemv_quant_lds") == 0) {
+        /* LDS-вариант считает то же самое: копию x в LDS делает само ядро,
+         * заглушка получает уже готовый указатель на x. */
+        *fn = (hipFunction_t)3;
         return HIP_SUCCESS;
     }
     last_error = HIP_ERROR_NOT_FOUND;
@@ -290,8 +346,8 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
     (void)shared; (void)stream; (void)extra;
     if (!params) return 1;
 
-    if ((long)fn == 2) {
-        /* gemv_quant: (w, x, y, n_in, n_out, dtype, row_bytes) */
+    if ((long)fn == 2 || (long)fn == 3) {
+        /* gemv_quant / gemv_quant_lds: (w, x, y, n_in, n_out, dtype, row_bytes) */
         const unsigned char *w = *(const unsigned char **)params[0];
         const float *x = *(const float **)params[1];
         float *y = *(float **)params[2];

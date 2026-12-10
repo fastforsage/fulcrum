@@ -30,6 +30,28 @@
 
 #define WAVE 64
 
+// Редукция суммы по волне: у каждой строки — своя волна, пишет лейн 0.
+__device__ __forceinline__ void row_epilogue(float acc, int lane, float *__restrict__ y,
+                                             int row);
+
+// Скалярное произведение одной строки квантованной матрицы на `x`.
+// Объявлено заранее: ядра идут выше математики (она общая для всех форматов).
+__device__ __forceinline__ float quant_row_dot(const unsigned char *__restrict__ r,
+                                               const float *__restrict__ x,
+                                               int lane,
+                                               int n_in,
+                                               int dtype);
+
+__device__ __forceinline__ void row_epilogue(float acc, int lane, float *__restrict__ y,
+                                             int row) {
+    #pragma unroll
+    for (int off = WAVE / 2; off > 0; off >>= 1) {
+        acc += __shfl_down(acc, off, WAVE);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
 
 extern "C" __global__ void gemv_f32(const float* __restrict__ w,
                                    const float* __restrict__ x,
@@ -66,13 +88,63 @@ extern "C" __global__ void gemv_f32(const float* __restrict__ w,
         }
     }
 
-    #pragma unroll
-    for (int off = WAVE / 2; off > 0; off >>= 1) {
-        acc += __shfl_down(acc, off, WAVE);
+    row_epilogue(acc, lane, y, row);
+}
+
+// --- Квантованные веса: вариант 1, `x` в глобальной памяти (как было) --------
+extern "C" __global__ void gemv_quant(const unsigned char *__restrict__ w,
+                                      const float *__restrict__ x,
+                                      float *__restrict__ y,
+                                      int n_in,
+                                      int n_out,
+                                      int dtype,
+                                      int row_bytes) {
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wave = threadIdx.x / WAVE;
+    const int row = blockIdx.x * (blockDim.x / WAVE) + wave;
+    if (row >= n_out) {
+        return;
     }
-    if (lane == 0) {
-        y[row] = acc;
+    const unsigned char *r = w + (long long)row * row_bytes;
+    row_epilogue(quant_row_dot(r, x, lane, n_in, dtype), lane, y, row);
+}
+
+// --- Квантованные веса: вариант 2, `x` сначала в LDS -------------------------
+//
+// Зачем: на каждую строку матрицы приходится n_in чтений `x`, а сама строка
+// Q4_K весит n_in/2 байт — то есть глобального трафика по `x` в 7 раз больше,
+// чем по весам. `x` при этом не влезает в 16 КБ кэша L1V на CU и весь идёт в
+// L2: для матрицы 5120×2048 это ~40 МБ чтений L2 на один GEMV против 5 МБ
+// полезных весов. Отсюда и «26 ГБ/с» при ~800 ГБ/с у HBM.
+//
+// Здесь `x` один раз кладётся в LDS всем блоком, и все 4 строки блока читают
+// его оттуда (LDS gfx906 — 64 КБ на CU, ~128 Б/такт). Арифметика и порядок
+// суммирования не меняются, поэтому результат совпадает с вариантом 1
+// бит-в-бит — этот вариант не может «посчитать другое», только быстрее.
+//
+// Ограничение: n_in·4 байт должны влезть в LDS блока; хост зовёт это ядро,
+// только когда влезает (см. `lds_bytes` в hip.rs), иначе — вариант 1.
+extern "C" __global__ void gemv_quant_lds(const unsigned char *__restrict__ w,
+                                          const float *__restrict__ x,
+                                          float *__restrict__ y,
+                                          int n_in,
+                                          int n_out,
+                                          int dtype,
+                                          int row_bytes) {
+    extern __shared__ float xs[];
+    for (int i = threadIdx.x; i < n_in; i += blockDim.x) {
+        xs[i] = x[i];
     }
+    __syncthreads();
+
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wave = threadIdx.x / WAVE;
+    const int row = blockIdx.x * (blockDim.x / WAVE) + wave;
+    if (row >= n_out) {
+        return;
+    }
+    const unsigned char *r = w + (long long)row * row_bytes;
+    row_epilogue(quant_row_dot(r, xs, lane, n_in, dtype), lane, y, row);
 }
 
 
@@ -224,21 +296,13 @@ __device__ __forceinline__ float iq4_xs_block_dot(const unsigned char *blk,
     return acc;
 }
 
-extern "C" __global__ void gemv_quant(const unsigned char *__restrict__ w,
-                                      const float *__restrict__ x,
-                                      float *__restrict__ y,
-                                      int n_in,
-                                      int n_out,
-                                      int dtype,
-                                      int row_bytes) {
-    const int lane = threadIdx.x & (WAVE - 1);
-    const int wave = threadIdx.x / WAVE;
-    const int row = blockIdx.x * (blockDim.x / WAVE) + wave;
-    if (row >= n_out) {
-        return;
-    }
-
-    const unsigned char *r = w + (long long)row * row_bytes;
+// Одна строка матрицы: `x` — тот же вектор для всех строк (глобальный или
+// заранее положенный в LDS — см. gemv_quant_lds ниже).
+__device__ __forceinline__ float quant_row_dot(const unsigned char *__restrict__ r,
+                                               const float *__restrict__ x,
+                                               int lane,
+                                               int n_in,
+                                               int dtype) {
     float acc = 0.0f;
 
     if (dtype == 8) { // Q8_0: 32 значения на блок, две полуволны = два блока
@@ -265,11 +329,5 @@ extern "C" __global__ void gemv_quant(const unsigned char *__restrict__ w,
         }
     }
 
-    #pragma unroll
-    for (int off = WAVE / 2; off > 0; off >>= 1) {
-        acc += __shfl_down(acc, off, WAVE);
-    }
-    if (lane == 0) {
-        y[row] = acc;
-    }
+    return acc;
 }

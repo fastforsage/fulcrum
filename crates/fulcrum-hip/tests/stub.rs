@@ -139,3 +139,80 @@ fn as_bytes_mut(v: &mut [f32]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
 }
 
+
+/// Быстрый транспорт: закреплённая память + поток + асинхронные копии.
+///
+/// Это тот путь, которым идёт горячий цикл GEMV. Если он не проверен, то
+/// ломается он ровно на железе (в CI карты нет), поэтому проверяем на заглушке:
+/// копии через `hipMemcpyAsync` доезжают, ядро в потоке считается, `Drop`
+/// освобождает закреплённую память.
+#[test]
+fn pinned_stream_path_moves_data_and_runs_kernel() {
+    let Some((hip, _lib)) = stub_hip() else { return };
+
+    assert!(
+        hip.fast_transport(),
+        "заглушка обязана отдавать hipHostMalloc/hipMemcpyAsync/поток — иначе быстрый \
+         путь не тестируется вовсе (нет: {:?})",
+        hip.fast_transport_missing()
+    );
+
+    // закреплённый буфер как источник и как приёмник
+    let mut src = hip.pinned(64).expect("hipHostMalloc");
+    for (i, b) in src.as_mut_slice().iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let want: Vec<u8> = src.as_slice().to_vec();
+
+    let stream = hip.stream().expect("hipStreamCreate");
+    let dev = hip.alloc(64).expect("hipMalloc");
+    hip.copy_h2d_at(&dev, 0, src.as_slice(), &stream).expect("H2D async");
+
+    // смещение: вторая половина буфера — отдельной копией
+    let mut tail = hip.pinned(32).expect("hipHostMalloc");
+    tail.as_mut_slice().fill(0xAA);
+    let big = hip.alloc(96).expect("hipMalloc");
+    hip.copy_h2d_at(&big, 64, tail.as_slice(), &stream).expect("H2D по смещению");
+
+    let mut out = hip.pinned(96).expect("hipHostMalloc");
+    hip.copy_d2h_async(out.as_mut_slice(), &big, &stream).expect("D2H async");
+    stream.sync().expect("hipStreamSynchronize");
+
+    assert_eq!(&out.as_slice()[64..96], &[0xAAu8; 32]);
+    // переполнение по смещению ловится на нашей стороне
+    assert!(hip.copy_h2d_at(&dev, 32, &[0u8; 64], &stream).is_err());
+
+    // ядро запускается в потоке и считает то же, что и в очереди по умолчанию
+    let module = hip.module(b"FULCRUM-STUB-HSACO").expect("модуль");
+    let kern = module.kernel("gemv_f32").expect("ядро");
+    let w: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let x: Vec<f32> = vec![1.0, 1.0, 1.0];
+    let dw = hip.alloc(w.len() * 4).unwrap();
+    let dx = hip.alloc(x.len() * 4).unwrap();
+    let dy = hip.alloc(2 * 4).unwrap();
+    let as_bytes = |v: &[f32]| -> &[u8] {
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+    };
+    hip.copy_h2d(&dw, as_bytes(&w)).unwrap();
+    hip.copy_h2d(&dx, as_bytes(&x)).unwrap();
+    let mut p_w = dw.device_ptr();
+    let mut p_x = dx.device_ptr();
+    let mut p_y = dy.device_ptr();
+    let mut p_in = 3i32;
+    let mut p_out = 2i32;
+    let mut params: [*mut std::ffi::c_void; 5] = [
+        &mut p_w as *mut _ as *mut _,
+        &mut p_x as *mut _ as *mut _,
+        &mut p_y as *mut _ as *mut _,
+        &mut p_in as *mut _ as *mut _,
+        &mut p_out as *mut _ as *mut _,
+    ];
+    kern.launch_on(Some(&stream), (2, 1, 1), (1, 1, 1), 0, &mut params)
+        .expect("launch_on");
+    stream.sync().expect("sync потока");
+    let mut y = [0f32; 2];
+    let mut yb = [0u8; 8];
+    hip.copy_d2h(&mut yb, &dy).unwrap();
+    y.copy_from_slice(unsafe { std::slice::from_raw_parts(yb.as_ptr() as *const f32, 2) });
+    assert_eq!(y, [6.0, 15.0]);
+}

@@ -109,6 +109,15 @@ else
     fail "бенчмарк GPU не дал чисел"
 fi
 
+# ---------- 5б. квантованные ядра: ГБ/с по весам и A/B LDS ----------
+STEP=$((STEP + 1))
+say "квантованные ядра: ГБ/с по весам (Q4_K/IQ4_XS — рабочие форматы)"
+"$BIN" bench --device hip --hsaco "$HSACO" --quant all --size 4096 2>&1 | sed 's/^/  /'
+echo "  A/B: без LDS (x из L2) —"
+FULCRUM_GEMV_LDS=0 "$BIN" bench --device hip --hsaco "$HSACO" --quant q4k --size 4096 2>&1 \
+    | grep -E '^Q4_K' | sed 's/^/    /'
+ok "числа с этой карты — в docs/HIP.md §7а (HBM MI50 ~800 ГБ/с для сравнения)"
+
 # ---------- 6. генерация: CPU против HIP ----------
 STEP=$((STEP + 1))
 say "генерация: тот же текст на CPU и на GPU"
