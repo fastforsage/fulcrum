@@ -36,7 +36,10 @@
 services:
   fulcrum:
     image: fulcrum:gfx906
-    container_name: fulcrum
+    # имя можно переопределить: CONTAINER_NAME=fulcrum-gpu docker compose …
+    # (иначе compose ругается «name "/fulcrum" is already in use», если рядом
+    #  живёт контейнер, запущенный вручную через docker run)
+    container_name: ${CONTAINER_NAME:-fulcrum}
     command:
       - "serve"
       - "0.0.0.0:8090"
@@ -59,6 +62,10 @@ services:
       FULCRUM_API_KEY: ${FULCRUM_API_KEY:-}
       # libamdhip64 и .hsaco уже прописаны в образе (ENV), HOME=/tmp тоже —
       # ROCm пишет кэш ядер в домашний каталог, а rootfs только для чтения
+      # Скачивание моделей со страницы: токен HF (`hf auth login` на хосте).
+      # Раскомментируйте, когда токен есть — файл монтируется в путь, который
+      # сервер ищет сам (до логина docker создал бы на его месте каталог).
+      #   - ${HF_TOKEN_FILE:-${HOME}/.cache/huggingface/token}:/models/.hf-token:ro
       ROCR_VISIBLE_DEVICES: "0"
       HOME: /tmp
     ports:

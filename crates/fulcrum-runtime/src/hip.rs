@@ -258,12 +258,20 @@ impl HipBackend {
 
     /// Строка для stderr: «AMD Instinct MI50, 60 CU, 32 ГиБ».
     pub fn describe(&self) -> String {
+        let specs = if self.device.multiprocessors > 0 && self.device.clock_khz > 0 {
+            format!(
+                "{} CU, ~{:.1} Тфлоп/с FP32",
+                self.device.multiprocessors,
+                self.device.fp32_gflops() / 1000.0
+            )
+        } else {
+            "CU не сообщаются".to_string()
+        };
         format!(
-            "{} ({} CU, {:.0} ГиБ VRAM, ~{:.1} Тфлоп/с FP32), HIP {}",
+            "{} ({}, {:.0} ГиБ VRAM), HIP {}",
             self.device.name,
-            self.device.multiprocessors,
+            specs,
             self.device.vram_total as f64 / (1u64 << 30) as f64,
-            self.device.fp32_gflops() / 1000.0,
             self.hip.version_string().unwrap_or_else(|| "?".into()),
         )
     }
