@@ -158,7 +158,7 @@ pub fn step(
     // --- 1. свёртка по времени и silu ---
     let hist = cfg.d_conv.saturating_sub(1);
     let mut conv_out = vec![0f32; conv_dim];
-    for (k, row) in (0..cfg.d_conv).enumerate() {
+    for k in 0..cfg.d_conv {
         // окно: сначала история (самые старые), последний тап — текущий токен
         let src: &[f32] = match k.cmp(&hist) {
             std::cmp::Ordering::Less => &state.conv[k * conv_dim..(k + 1) * conv_dim],

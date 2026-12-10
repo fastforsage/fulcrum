@@ -202,11 +202,12 @@ pub fn run(path: &str, args: Vec<String>) {
     let mut o = match parse_args(args) {
         Ok(o) => o,
         Err(e) if e == "help" => {
-            out!("usage: fulcrum inspect <file.gguf> [--vram-mb N] [--ram-mb N] [--ctx N]");
+            out!("usage: fulcrum inspect <file.gguf | каталог> [--vram-mb N] [--ram-mb N] [--ctx N]");
             out!("                       [--kv f32|q8_0] [--reserve-mb N] [--eff 0.25]");
             out!("                       [--bandwidth GB/s] [--json] [--tensors] [--metadata] [--check] [--layout]");
     out!("  --check  — загрузится ли файл: раскладка, форматы, лишние/MTP-тензоры");
     out!("  --layout — как устроен файл: метаданные и уникальные имена тензоров");
+            out!("  каталог вместо файла — сводка по всем .gguf: архитектура, раскладка, вердикт");
             out!("");
             out!("  без --vram-mb берёт объём карты из HIP, RAM — из /proc/meminfo");
             return;
@@ -216,6 +217,14 @@ pub fn run(path: &str, args: Vec<String>) {
             std::process::exit(2);
         }
     };
+
+    // Каталог — это «покажи все модели разом»: по одной строке на файл, без
+    // весов, только по шапке. Удобно, когда надо понять, что вообще лежит в
+    // /models и что из этого движок потянет.
+    if std::path::Path::new(path).is_dir() {
+        scan_models(path, &o);
+        return;
+    }
 
     let g = match GgufFile::open(path) {
         Ok(g) => g,
@@ -495,6 +504,153 @@ fn pattern(name: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(".")
+}
+
+/// Все `.gguf` в каталоге: одна сводка на файл, только по шапке.
+///
+/// Печатаем ровно то, что решает судьбу модели: архитектура, размеры, раскладка
+/// (сколько слоёв линейных, сколько с полным вниманием, сколько экспертов),
+/// набор форматов и вердикт — загрузится или нет и почему.
+fn scan_models(dir: &str, o: &InspectOpts) {
+    let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("gguf")).unwrap_or(false))
+            .collect(),
+        Err(e) => {
+            eprintln!("ошибка: каталог {dir}: {e}");
+            std::process::exit(1);
+        }
+    };
+    files.sort();
+    if files.is_empty() {
+        out!("каталог: {dir} · .gguf не найдено");
+        return;
+    }
+    let total: u64 = files
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum();
+    out!(
+        "каталог: {dir} · моделей {} · {} всего",
+        files.len(),
+        size_text(total)
+    );
+
+    let mut ok = 0usize;
+    let mut need_graph = 0usize;
+    let mut bad = 0usize;
+    for path in &files {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let g = match GgufFile::open(path) {
+            Ok(g) => g,
+            Err(e) => {
+                bad += 1;
+                out!("");
+                out!("  {}", trunc(&name, 70));
+                out!("      {} · не открывается: {e}", size_text(size));
+                continue;
+            }
+        };
+        let rep = check_layout(&g);
+        let facts = ModelFacts::from_gguf(&g).ok();
+
+        // набор форматов — по уникальным dtype, короткими именами
+        let mut dts: Vec<String> = g
+            .tensors
+            .iter()
+            .filter_map(|t| t.dtype_enum().map(|d| d.name().to_string()))
+            .collect();
+        dts.sort();
+        dts.dedup();
+
+        let mut details = format!(
+            "{} · {} · {} бл.",
+            size_text(size),
+            rep.arch,
+            facts.as_ref().map(|f| f.n_layers).unwrap_or(rep.n_layers)
+        );
+        if let Some(f) = &facts {
+            if f.n_linear_layers > 0 {
+                details.push_str(&format!(
+                    " ({}+{}: линейных+полных)",
+                    f.n_linear_layers, f.n_kv_layers
+                ));
+            }
+            if f.n_expert > 0 {
+                // общий эксперт — три матрицы (gate/up/down) ширины shexp
+                let shexp_mib = ["ffn_up_shexp.weight", "ffn_gate_shexp.weight", "ffn_down_shexp.weight"]
+                    .iter()
+                    .filter_map(|n| {
+                        g.tensors
+                            .iter()
+                            .find(|t| t.name.ends_with(n))
+                            .and_then(|t| t.nbytes())
+                    })
+                    .sum::<u64>() as f64
+                    / (1024.0 * 1024.0);
+                details.push_str(&format!(" · {}×{} экспертов", f.n_expert, f.n_expert_used));
+                if shexp_mib > 0.0 {
+                    details.push_str(&format!(", общий {shexp_mib:.0} МиБ"));
+                }
+            } else {
+                details.push_str(" · плотная FFN");
+            }
+        }
+        details.push_str(&format!(" · {}", dts.join("/")));
+
+        out!("");
+        out!("  {}", trunc(&name, 70));
+        out!("      {details}");
+        let verdict = if !rep.bad_quants.is_empty() {
+            bad += 1;
+            format!("форматы не читаем: {}", rep.bad_quants.join(", "))
+        } else if !rep.missing.is_empty() {
+            need_graph += 1;
+            format!(
+                "нужен другой граф: нет {} (архитектура «{}»)",
+                rep.missing.iter().take(2).cloned().collect::<Vec<_>>().join(", "),
+                rep.arch
+            )
+        } else if !rep.verdict.loads() {
+            bad += 1;
+            rep.verdict.reason().unwrap_or("не грузится").to_string()
+        } else {
+            ok += 1;
+            match rep.verdict.reason() {
+                Some(note) => format!("грузится, с замечанием: {note}"),
+                None => "грузится".to_string(),
+            }
+        };
+        out!("      вердикт: {verdict}");
+        if o.json {
+            out!(
+                "      json: {{\"name\":\"{}\",\"arch\":\"{}\",\"loads\":{},\"bytes\":{}}}",
+                name.replace('"', ""),
+                rep.arch,
+                rep.verdict.loads(),
+                size
+            );
+        }
+    }
+    out!("");
+    out!("итог: грузится {ok}, нужен другой граф {need_graph}, не читается {bad}");
+}
+
+/// Размер для человека: мелочь в мегабайтах, остальное в гигабайтах.
+fn size_text(bytes: u64) -> String {
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    if mib < 1024.0 {
+        format!("{mib:.0} МиБ")
+    } else {
+        format!("{:.1} ГиБ", mib / 1024.0)
+    }
 }
 
 /// «Как устроен файл»: всё, что нужно, чтобы понять чужую раскладку.
