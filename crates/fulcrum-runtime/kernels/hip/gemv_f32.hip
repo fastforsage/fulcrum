@@ -81,7 +81,6 @@ extern "C" __global__ void gemv_f32(const float* __restrict__ w,
 // Раскладки блоков сверены с dequant_q8_0/dequant_q6_k в
 // crates/fulcrum-kernels/src/quant.rs и лежат байт-в-байт как в файле GGUF.
 // ----------------------------------------------------------------------------
-#define WAVE 64
 #define QK8_0 32
 #define QK_K 256
 
@@ -101,13 +100,15 @@ __device__ __forceinline__ float h2f(const unsigned short h) {
     return __int_as_float((int)bits);
 }
 
-// --- Q8_0: строка разбита на блоки по 32 значения ---
-__device__ __forceinline__ float q8_0_block_dot(const unsigned char *blk,
-                                                const float *__restrict__ x,
-                                                int lane) {
+// --- Q8_0: строка разбита на блоки по 32 значения; в блоке 34 байта ---
+// Половина волны (32 лейна) ведёт один блок: blk[2+l] — подряд идущие int8,
+// x[l] — подряд идущие float. Лейны 32..63 берут следующий блок (см. цикл).
+__device__ __forceinline__ float q8_0_half_dot(const unsigned char *blk,
+                                               const float *__restrict__ x,
+                                               int l) {
     const float d = h2f(*(const unsigned short *)blk);
-    const signed char q = (signed char)blk[2 + lane];
-    return d * (float)q * x[lane];
+    const signed char q = (signed char)blk[2 + l];
+    return d * (float)q * x[l];
 }
 
 // --- Q6_K: блок 256 значений, лейн забирает четыре: l, l+32, l+64, l+96 ---
@@ -156,11 +157,15 @@ extern "C" __global__ void gemv_quant(const unsigned char *__restrict__ w,
     const unsigned char *r = w + (long long)row * row_bytes;
     float acc = 0.0f;
 
-    if (dtype == 8) { // Q8_0: 32 значения на блок
-        for (int b = 0; b < n_in / QK8_0; ++b) {
-            acc += q8_0_block_dot(r + b * 34, x + b * QK8_0, lane);
+    if (dtype == 8) { // Q8_0: 32 значения на блок, две полуволны = два блока
+        const int half = lane >> 5;
+        const int l = lane & 31;
+        const int nb = n_in / QK8_0;
+        for (int b = half; b < nb; b += 2) {
+            acc += q8_0_half_dot(r + b * 34, x + b * QK8_0, l);
         }
-    } else if (dtype == 14) { // Q6_K: 256 значений на блок
+    } else if (dtype == 14) { // Q6_K: 256 значений на блок, волна = блок
+        // (half внутри q6_k_block_dot: 64 лейна × 4 значения = 256)
         for (int b = 0; b < n_in / QK_K; ++b) {
             acc += q6_k_block_dot(r + b * 210, x + b * QK_K, lane);
         }

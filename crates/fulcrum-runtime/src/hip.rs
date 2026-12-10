@@ -524,7 +524,14 @@ impl Backend for HipBackend {
         // Квантованные веса (Q8_0/Q6_K) не раздуваем в f32: гоняем ядро прямо
         // по байтам файла. 22 ГБ модели в f32 стали бы 88 ГБ — это и был стоп.
         if let Some(kq) = &self.kernel_quant {
-            if matches!(g.dtype, fulcrum_gguf::DType::Q8_0 | fulcrum_gguf::DType::Q6_K) {
+            let block = match g.dtype {
+                fulcrum_gguf::DType::Q8_0 => 32,
+                fulcrum_gguf::DType::Q6_K => 256,
+                _ => 0,
+            };
+            // Ядро читает строку блоками целиком: если ширина на блок не
+            // делится, честнее деквантовать на CPU, чем вернуть половину суммы.
+            if block > 0 && g.in_dim() % block == 0 {
                 return self.gemv_quant_kernel(kq, g, y);
             }
         }
