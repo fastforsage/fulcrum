@@ -100,9 +100,11 @@ fn model_load_unload_and_bench_from_http() {
     assert!(!j.contains("\"tokens_per_sec\":0,"), "скорость не может быть нулевой: {j}");
     assert!(j.contains("\"ttft_ms\":"), "{j}");
 
-    // журнал: загрузка, готовность и замер
+    // журнал: загрузка, готовность и замер. Контракт модели пишется до
+    // загрузки весов, чтобы в журнале было видно, чего файлу не хватает.
     let log = s.get("/api/log?since=0");
     assert!(log.contains("загрузка:") && log.contains("готово за"), "{log}");
+    assert!(log.contains("контракт модели: архитектура"), "{log}");
     assert!(log.contains("замер:"), "{log}");
     let next: u64 = body(&log)
         .split("\"next\":")
@@ -144,6 +146,32 @@ fn load_reports_what_went_wrong_instead_of_dying() {
     let b = s.get("/api/bench?n=4");
     assert!(b.starts_with("HTTP/1.1 503"), "{b}");
     assert!(body(&b).contains("не загружена"), "{b}");
+}
+
+#[test]
+fn load_names_every_missing_parameter_in_log_and_response() {
+    // Файл без двух обязательных ключей: и в ответе, и в журнале должен быть
+    // полный список, а не первое препятствие.
+    let d = tmpdir("contract");
+    let src = fulcrum_testkit::Synth::tiny()
+        .gguf()
+        .without_meta("llama.attention.head_count")
+        .without_meta("llama.feed_forward_length")
+        .write("api-contract-missing");
+    std::fs::copy(&src, d.join("broken.gguf")).unwrap();
+    let s = Stand::new(d);
+
+    let r = s.post("/api/model/load?file=broken.gguf&backend=cpu");
+    assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+    let b = body(&r);
+    assert!(b.contains("llama.attention.head_count"), "{b}");
+    assert!(b.contains("llama.feed_forward_length"), "{b}");
+
+    let log = s.get("/api/log?since=0");
+    assert!(log.contains("контракт модели: не подходит"), "{log}");
+    assert!(log.contains("attention.head_count"), "{log}");
+    // и модель действительно не загрузилась
+    assert!(s.get("/api/info").contains("\"loaded\":false"));
 }
 
 #[test]

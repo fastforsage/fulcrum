@@ -9,6 +9,24 @@
 
 ### Добавлено
 
+- **Загрузка модели говорит, чего не хватает, — сразу и полностью.**
+  Раньше `LlamaModel::load` падал на первом же отсутствующем ключе («нет
+  embedding_length»), а остальные всплывали по одному за перезапуск. Теперь
+  есть контракт модели (`crates/fulcrum-runtime/src/contract.rs`): обязательные
+  параметры GGUF (`block_count`, `embedding_length`, `attention.head_count`,
+  `feed_forward_length`, у MoE — `expert_count`/`expert_used_count`/
+  `expert_feed_forward_length`), параметры с умолчанием (`head_count_kv`,
+  `context_length`, `layer_norm_rms_epsilon`, `rope.freq_base`,
+  `rope.dimension_count`, `expert_weights_scale` — подставляются, но с записью
+  в лог, какое значение взято), словарь (`tokenizer.ggml.model`/`.tokens` —
+  нужен для генерации, но не для загрузки весов) и обязательные тензоры.
+  Диагностика одна на всех: `fulcrum inspect FILE --check` (плюс `--json` с
+  `missing_params`/`params[].state`), строка «контракт» в `fulcrum doctor`,
+  полный список в журнале сервера **до** чтения весов и в тексте ошибки
+  загрузки. MoE распознаётся и по тензорам `_exps`, и по `expert_count`, а не
+  только по тензорам: файл с потерянными экспертами больше не выглядит
+  «плотной моделью без ffn_gate/up/down». Требования и список моделей для
+  проверки — [docs/MODELS.md](docs/MODELS.md).
 - **Свой ROCm/HIP из исходников — больше не нужен чужой 15-гигабайтный образ.**
   Цель `gfx906` качала `mixa3607/rocm-gfx906:10.1-complete`, где рядом с тремя
   нужными библиотеками лежат rocBLAS/Tensile, hipBLAS, MIOpen, rocFFT и

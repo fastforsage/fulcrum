@@ -13,6 +13,7 @@
 //! определение железа и печать (человеческая и `--json`).
 
 use fulcrum_gguf::GgufFile;
+use fulcrum_runtime::contract::{self, Contract, State};
 use fulcrum_runtime::llama::{check_layout, LayoutReport, Verdict};
 use fulcrum_runtime::plan::{json_escape, KvDtype, ModelFacts, Placement, Plan, PlanHeader, PlanOpts};
 
@@ -230,9 +231,11 @@ pub fn run(path: &str, args: Vec<String>) {
     }
     if o.check {
         let rep = check_layout(&g);
+        let c = contract::check(&g);
         if o.json {
-            out!("{}", layout_json(&rep));
+            out!("{}", layout_json(&rep, &c));
         } else {
+            print_contract(&c);
             print_layout(&rep);
         }
         return;
@@ -536,6 +539,39 @@ fn dtype_name(id: u32) -> String {
     }
 }
 
+/// Параметры, которые нужны нашему графу: что есть, что подставим, чего нет.
+///
+/// Отдельным блоком от вердикта раскладки: тензоры в файле могут быть в
+/// порядке, а метадата — нет (и наоборот), и человеку полезно видеть оба.
+fn print_contract(c: &Contract) {
+    out!("архитектура: {}", c.arch_name());
+    let (miss, def, ok) = (
+        c.params_in(State::Missing).len(),
+        c.params_in(State::Default).len(),
+        c.params_in(State::Present).len(),
+    );
+    out!("параметры:    {ok} есть, {def} по умолчанию, {miss} нет");
+    for p in c.params_in(State::Missing) {
+        out!("  ✗ {} — {}", p.key, p.what);
+        out!("      {}", p.why);
+    }
+    for p in c.params_in(State::Default) {
+        out!(
+            "  ~ {} — {}; берём {}",
+            p.key,
+            p.what,
+            p.used.as_deref().unwrap_or("?")
+        );
+    }
+    for p in c.params_in(State::Present) {
+        out!("  ✓ {} — {}", p.key, p.what);
+    }
+    for n in &c.notes {
+        out!("  ! {n}");
+    }
+    out!("");
+}
+
 fn print_layout(r: &LayoutReport) {
     let verdict = match &r.verdict {
         Verdict::Load => "ЗАГРУЗИТСЯ".to_string(),
@@ -576,7 +612,7 @@ fn print_layout(r: &LayoutReport) {
     }
 }
 
-fn layout_json(r: &LayoutReport) -> String {
+fn layout_json(r: &LayoutReport, c: &Contract) -> String {
     let list = |v: &[String]| {
         v.iter()
             .map(|s| format!("\"{}\"", json_escape(s)))
@@ -599,6 +635,35 @@ fn layout_json(r: &LayoutReport) -> String {
         list(&r.bad_quants),
         list(&r.extra)
     )
+    .trim_end_matches('}')
+    .to_string()
+        + &format!(
+            ",\"arch_known\":{},\"params\":{},\"missing_params\":[{}],\"defaulted_params\":[{}],\"contract\":\"{}\"}}",
+            c.arch.is_some(),
+            params_json(c),
+            list(&c.missing().iter().map(|p| p.key.clone()).collect::<Vec<_>>()),
+            list(&c.defaulted().iter().map(|p| p.key.clone()).collect::<Vec<_>>()),
+            json_escape(&c.summary())
+        )
+}
+
+fn params_json(c: &Contract) -> String {
+    let items: Vec<String> = c
+        .params
+        .iter()
+        .map(|p| {
+            format!(
+                "{{\"key\":\"{}\",\"state\":\"{}\",\"used\":{}}}",
+                json_escape(&p.key),
+                p.state.code(),
+                match &p.used {
+                    Some(u) => format!("\"{}\"", json_escape(u)),
+                    None => "null".to_string(),
+                }
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
 }
 
 fn print_json(path: &str, g: &GgufFile, p: &Plan, hw: &[String]) {

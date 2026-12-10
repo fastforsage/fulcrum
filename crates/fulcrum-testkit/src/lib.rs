@@ -207,6 +207,12 @@ impl GgufBuilder {
             .meta(&k("vocab_size"), MetaVal::U32(n_vocab as u32))
     }
 
+    /// Убрать ключ метаданных (проверка контракта: «чего не хватает»).
+    pub fn without_meta(mut self, key: &str) -> Self {
+        self.meta.retain(|(k, _)| k != key);
+        self
+    }
+
     /// Убрать тензор (проверка отказов: «в метадате есть, в файле нет»).
     pub fn without_tensor(mut self, name: &str) -> Self {
         self.tensors.retain(|(n, _, _, _)| n != name);

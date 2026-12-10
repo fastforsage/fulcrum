@@ -7,6 +7,7 @@
 //! кэшного прогона с прогоном «с нуля» и детерминированный greedy.
 
 pub mod backend;
+pub mod contract;
 pub mod mlock;
 pub mod sysinfo;
 pub mod plan;

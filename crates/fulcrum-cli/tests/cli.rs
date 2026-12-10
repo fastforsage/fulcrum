@@ -165,12 +165,17 @@ fn inspect_check_says_whether_the_file_loads() {
     let out = stdout(&o);
     assert!(out.contains("вердикт: ЗАГРУЗИТСЯ"), "{out}");
     assert!(out.contains("arch:"), "{out}");
+    // параметры контракта видны отдельным блоком: что есть, что по умолчанию
+    assert!(out.contains("параметры:"), "{out}");
+    assert!(out.contains("llama.attention.head_count"), "{out}");
 
     // --check вместе с --json — машинный вердикт
     let o = run(&["inspect", path.to_str().unwrap(), "--check", "--json"]);
     let out = stdout(&o);
     assert!(out.contains("\"verdict\":\"load\""), "{out}");
     assert!(out.contains("\"missing\":[]"), "{out}");
+    assert!(out.contains("\"missing_params\":[]"), "{out}");
+    assert!(out.contains("\"params\":[{\"key\":\"llama.block_count\""), "{out}");
 
     // чужая архитектура — отказ и причина, без падения
     let path = fulcrum_testkit::GgufBuilder::new()
@@ -182,6 +187,27 @@ fn inspect_check_says_whether_the_file_loads() {
     let out = stdout(&o);
     assert!(out.contains("НЕ ЗАГРУЗИТСЯ"), "{out}");
     assert!(out.contains("причина:"), "{out}");
+}
+
+#[test]
+fn inspect_check_names_the_missing_parameters() {
+    // файл без ключа голов: раньше `load` говорил «нет attention.head_count»
+    // и молчал про остальное; теперь `--check` показывает и имя, и зачем оно
+    let path = fulcrum_testkit::Synth::tiny()
+        .gguf()
+        .without_meta("llama.attention.head_count")
+        .write("cli-check-missing-param");
+    let o = run(&["inspect", path.to_str().unwrap(), "--check"]);
+    let out = stdout(&o);
+    assert!(out.contains("llama.attention.head_count"), "{out}");
+    assert!(out.contains("✗"), "нет пометки об отсутствии: {out}");
+    assert!(out.contains("НЕ ЗАГРУЗИТСЯ"), "{out}");
+
+    let out = stdout(&run(&["inspect", path.to_str().unwrap(), "--check", "--json"]));
+    assert!(
+        out.contains("\"missing_params\":[\"llama.attention.head_count\"]"),
+        "{out}"
+    );
 }
 
 #[test]
