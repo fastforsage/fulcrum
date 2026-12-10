@@ -51,6 +51,34 @@ fn index_serves_page_with_length_and_close() {
     assert!(body.contains("<!doctype html>") && body.contains("/api/stats"));
 }
 
+/// `/api/bench/hw` — проверка машины: без карты это честный `ok:false` с
+/// причиной, а не 500 и не пустое тело. Страница обязана уметь её позвать.
+#[test]
+fn bench_hw_reports_machine_without_gpu() {
+    let (head, body) = request("GET /api/bench/hw HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert_eq!(status(&head), "HTTP/1.1 200 OK", "{head}");
+    assert!(head.contains("application/json"), "{head}");
+    assert!(body.starts_with('{') && body.ends_with('}'), "{body}");
+    // либо измеренная шина, либо причина, по которой её не измерить
+    assert!(
+        body.contains("\"pcie\"") || body.contains("\"pcie_error\""),
+        "нет ни шины, ни причины: {body}"
+    );
+    // на машине без ROCm библиотеки нет — это не ошибка сервера
+    if !body.contains("\"pcie\"") {
+        assert!(body.contains("\"ok\":false"), "{body}");
+    }
+    // профиля модели может не быть — поле обязано присутствовать как null
+    assert!(body.contains("\"f\":"), "{body}");
+}
+
+#[test]
+fn page_has_machine_check_button() {
+    let (_, body) = request("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(body.contains("/api/bench/hw"), "нет эндпоинта проверки на странице");
+    assert!(body.contains("id=\"hw-go\""), "нет кнопки проверки");
+}
+
 #[test]
 fn query_string_is_ignored() {
     let (head, body) = request("GET /health?ping=1&x=2 HTTP/1.1\r\n\r\n");

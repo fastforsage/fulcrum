@@ -348,6 +348,7 @@ JSON API — `GET /api/stats`, health — `GET /health`, адрес для кл�
 | `POST /api/model/unload` | выгрузить: `{"ok":true,"unloaded":true,"model":null}` |
 | `GET /api/model` | текущая модель и каталог: `{"model":{…},"dir":"/models"}` (`null`, если не загружена) |
 | `GET /api/bench?n=128&prompt=Hello` | замер: `{"tokens_per_sec","ttft_ms","prompt_tokens_per_sec","tokens","elapsed_ms",…}`; без модели — 503 |
+| `GET /api/bench/hw` | проверка машины: `{"ok","pcie":{"h2d_gbs","d2h_gbs","ms_f08","ms_f015"}}` или `pcie_error`, плюс `f`, `hits_pct` из профиля модели; HTTP 200 и без ROCm |
 | `GET /api/log?since=N` | `{"next":N,"lines":[…]}` — только новые строки журнала (кольцевой буфер на 500) |
 | `GET /api/selftest` | сервер сам дёргает свой `/v1/models` (с ключом из окружения): `{"ok":true,"status":200,"model":…,"key_ok":true}` |
 

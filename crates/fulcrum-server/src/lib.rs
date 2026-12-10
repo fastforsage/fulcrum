@@ -263,6 +263,17 @@ select{max-width:320px}
   <div class="err" id="b-err"></div>
  </section>
  <div id="b-res"></div>
+ <section class="card">
+  <h2>Проверка машины</h2>
+  <p class="sub">Шина хост ↔ карта и профиль текущей модели: какая доля весов <code>f</code> приезжает с хоста на каждый токен. Генерация не запускается, модель не трогается.</p>
+  <div class="acts">
+   <button class="ghost" id="hw-go">Проверить</button>
+   <span class="status" id="hw-out"></span>
+  </div>
+  <div class="err" id="hw-err"></div>
+  <div class="hint">По этой проверке видно, что чинить: большой <code>f</code> — попадания в VRAM (закрепление и предвыборка экспертов); маленький <code>f</code> — само ядро.</div>
+ </section>
+ <div id="hw-res"></div>
 </div>
 
 <div id="view-log" hidden>
@@ -598,6 +609,40 @@ $("b-go").onclick=async()=>{
  finally{btn.disabled=false}
 };
 
+// ---- проверка машины ----
+$("hw-go").onclick=async()=>{
+ const btn=$("hw-go"),o=$("hw-out"),err=$("hw-err"),res=$("hw-res");
+ btn.disabled=true;o.className="status";o.textContent="меряю шину…";err.textContent="";res.innerHTML="";
+ try{
+  const r=await fetch("/api/bench/hw");
+  const j=await r.json();
+  o.className=j.ok?"status ok":"status warn";
+  o.textContent=j.ok?"готово":"карты нет — измерено не всё";
+  err.textContent=j.pcie_error||"";
+  const p=j.pcie||{};
+  const num=v=>v==null?"—":v;
+  res.innerHTML=`<section class="card">
+   <h2>Результат проверки</h2>
+   <p class="sub">Только что на этой машине: шина и попадания, без оценки «по полосе».</p>
+   <div class="grid">
+    <div class="t"><div class="k">хост → карта</div><div class="v">${num(p.h2d_gbs)}</div><div class="u">ГБ/с (${p.mb||0} МБ × ${p.iters||0})</div></div>
+    <div class="t"><div class="k">карта → хост</div><div class="v">${num(p.d2h_gbs)}</div><div class="u">ГБ/с</div></div>
+    <div class="t"><div class="k">f — весов с хоста</div><div class="v">${j.f==null?"—":j.f.toFixed(2)}</div><div class="u">доля на токен</div></div>
+    <div class="t"><div class="k">попадания в VRAM</div><div class="v">${j.hits_pct==null?"—":Math.round(j.hits_pct)+"%"}</div><div class="u">GEMV из VRAM</div></div>
+   </div>
+   ${j.f!=null&&p.h2d_gbs?`<div style="margin-top:14px">
+    ${row("мс/токен при таком f", (11+j.f*1000/p.h2d_gbs).toFixed(0)+" мс")}
+    ${row("потолок скорости", (1000/(11+j.f*1000/p.h2d_gbs)).toFixed(1)+" ток/с")}
+    ${row("если f опустить до 0.15", (1000/(11+0.15*1000/p.h2d_gbs)).toFixed(1)+" ток/с")}
+   </div>`:""}
+   ${row("модель", esc(j.model||"—"))}
+   ${j.hint?`<p class="hint">${esc(j.hint)}</p>`:""}
+   ${j.profile?`<p class="hint mono">профиль: ${esc(j.profile)}</p>`:""}
+  </section>`;
+ }catch(e){o.className="status bad";o.textContent="нет ответа: "+e}
+ finally{btn.disabled=false}
+};
+
 // ---- журнал ----
 async function pollLog(){
  if(logPaused)return;
@@ -849,6 +894,84 @@ static LISTEN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16:
 /// `/api/selftest`: дёргаем собственный `/v1/models` по loopback с настоящим
 /// ключом и возвращаем то, что ответил сервер. Страница показывает ключ только
 /// маской, поэтому «проверить подключение» иначе проверяло бы маску.
+/// Вытащить число после подстроки (`f=0.79` → 0.79, `попаданий 62%` → 62).
+///
+/// Строку профиля собирает бэкенд, и дублировать его поля в JSON значило бы
+/// держать два источника правды. Здесь — только чтение того, что уже написано.
+fn number_after(s: &str, pat: &str) -> Option<f64> {
+    let rest = &s[s.find(pat)? + pat.len()..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// `/api/bench/hw` — проверка машины без генерации: шина хост ↔ карта и профиль
+/// текущей модели (`f` — доля весов, которая на токен приезжает с хоста).
+///
+/// Зачем отдельно от `/api/bench`: тот меряет модель (секунды, токены), а этот —
+/// то, от чего скорость зависит: шину и попадания в VRAM. Ядра для замера шины
+/// не нужны, поэтому проверка работает даже там, где `.hsaco` не собраны; нет
+/// карты — честный `ok:false` с причиной, а не 500.
+fn bench_hw(stream: &mut TcpStream, engine: Option<&Engine>) -> io::Result<()> {
+    const MB: usize = 64;
+    const ITERS: usize = 10;
+    let mut fields: Vec<String> = Vec::new();
+    let mut ok = false;
+    match fulcrum_hip::Hip::load() {
+        Ok(hip) => match fulcrum_runtime::hip::transfer_gbs(&hip, MB, ITERS) {
+            Ok((h2d, d2h)) => {
+                ok = true;
+                fields.push(format!(
+                    "\"pcie\":{{\"h2d_gbs\":{h2d:.2},\"d2h_gbs\":{d2h:.2},\"mb\":{MB},\"iters\":{ITERS},\
+                     \"ms_f08\":{:.0},\"ms_f015\":{:.0}}}",
+                    1000.0 * 0.8 / h2d,
+                    1000.0 * 0.15 / h2d
+                ));
+            }
+            Err(e) => fields.push(format!("\"pcie_error\":\"{}\"", engine::json_escape(&e))),
+        },
+        Err(e) => fields.push(format!(
+            "\"pcie_error\":\"{}\"",
+            engine::json_escape(&e.to_string())
+        )),
+    }
+
+    // Профиль текущей модели: там уже есть попадания и `f`.
+    let (mut f, mut hits) = (None, None);
+    let mut profile = None;
+    let mut model = None;
+    if let Some(e) = engine {
+        model = Some(e.id.clone());
+        if let Some(line) = e.backend_stats() {
+            f = number_after(&line, "f=");
+            hits = number_after(&line, "попаданий ");
+            profile = Some(line);
+        }
+    }
+    fields.push(format!("\"model\":{}", opt_json_str(model.as_deref())));
+    fields.push(format!("\"f\":{}", opt_num(f)));
+    fields.push(format!("\"hits_pct\":{}", opt_num(hits)));
+    fields.push(format!("\"profile\":{}", opt_json_str(profile.as_deref())));
+
+    // Что это значит для скорости: та же формула, что в docs/DECODE-PLAN.md.
+    if let Some(f) = f {
+        fields.push(format!(
+            "\"hint\":\"f={f:.2}: доля весов с хоста. Время токена ≈ 11 мс (веса из VRAM) + f·1 ГБ / шина. \
+             f велик → чинить попадания; f мал → чинить ядро.\""
+        ));
+    }
+    let body = format!("{{\"ok\":{ok},{}}}", fields.join(","));
+    respond(stream, "200 OK", "application/json; charset=utf-8", &body)
+}
+
+fn opt_json_str(v: Option<&str>) -> String {
+    match v {
+        Some(s) => format!("\"{}\"", engine::json_escape(s)),
+        None => "null".to_string(),
+    }
+}
+
 fn selftest(stream: &mut TcpStream, engine: Option<&Engine>, key: Option<&str>) -> io::Result<()> {
     use std::sync::atomic::Ordering;
     let port = LISTEN_PORT.load(Ordering::Relaxed);
@@ -1054,6 +1177,7 @@ pub fn handle_hub(stream: &mut TcpStream, hub: &Hub, key: Option<&str>) -> io::R
             respond(stream, "200 OK", "application/json; charset=utf-8", &body)
         }
         (_, "/api/bench") => bench(stream, hub, engine, &req),
+        (_, "/api/bench/hw") => bench_hw(stream, engine),
         (_, "/") | (_, "/index.html") => {
             respond(stream, "200 OK", "text/html; charset=utf-8", PAGE)
         }
