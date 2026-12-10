@@ -150,8 +150,15 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
 
     fulcrum_stub_launch_count++;
     fulcrum_stub_last_grid = (int)gx;
-    /* сетка должна покрывать все строки: grid.x * block.x >= n_out */
-    if ((unsigned long)gx * bx < (unsigned long)n_out) return 3;
+    /* Сетка считается по волнам: одна волна (64 потока) — одна строка.
+     * Раньше проверка была «gx*bx >= n_out» (строка на поток) и разошлась бы с
+     * ядром, где на блок 4 строки. */
+    {
+        /* bx<64 — вырожденный запуск (так проверяют саму заглушку): считаем,
+         * что блок тянет одну строку. Заглушка всё равно считает все строки. */
+        unsigned long rows_per_block = bx >= 64 ? bx / 64 : 1;
+        if ((unsigned long)gx * rows_per_block < (unsigned long)n_out) return 3;
+    }
 
     for (int r = 0; r < n_out; r++) {
         float acc = 0.0f;

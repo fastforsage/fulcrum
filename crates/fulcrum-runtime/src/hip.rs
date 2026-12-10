@@ -33,7 +33,13 @@ use crate::backend::{dequant_row, dequant_supported, Backend, Gemv};
 
 /// Ядро в HSACO и размер блока (кратен волне gfx906: 64).
 pub const KERNEL_NAME: &str = "gemv_f32";
-pub const BLOCK: u32 = 64;
+/// Потоков в блоке: 4 волны по 64. Одна волна ведёт одну строку матрицы,
+/// поэтому блок закрывает 4 строки за запуск.
+pub const BLOCK: u32 = 256;
+/// Размер волны gfx906 (CDNA1).
+pub const WAVE: u32 = 64;
+/// Сколько строк матрицы считает один блок.
+pub const ROWS_PER_BLOCK: u32 = BLOCK / WAVE;
 
 /// Устаревший фиксированный бюджет (МиБ). Оставлен для совместимости: по
 /// умолчанию бюджет считается от свободной VRAM ([`auto_budget_bytes`]), а
@@ -473,7 +479,7 @@ impl Backend for HipBackend {
             &mut p_in as *mut _ as *mut _,
             &mut p_out as *mut _ as *mut _,
         ];
-        let grid = (g.n_out as u32).div_ceil(BLOCK);
+        let grid = (g.n_out as u32).div_ceil(ROWS_PER_BLOCK);
         let t_kernel = Instant::now();
         self.kernel
             .launch((grid, 1, 1), (BLOCK, 1, 1), 0, &mut params)
@@ -523,16 +529,26 @@ mod tests {
 
     #[test]
     fn block_and_kernel_names_are_stable() {
-        // имена — часть ABI с .hsaco и с заглушкой в тестах
+        // имена и форма блока — часть ABI с .hsaco и с заглушкой в тестах
         assert_eq!(KERNEL_NAME, "gemv_f32");
-        assert_eq!(BLOCK, 64);
+        assert_eq!(BLOCK, 256);
+        assert_eq!(WAVE, 64);
+        assert_eq!(ROWS_PER_BLOCK, 4);
     }
 
+    /// Сетка считается по строкам на блок, а не по потокам: 4 строки на блок.
+    /// Раньше здесь было `div_ceil(BLOCK)` — под «строка на поток».
     #[test]
     fn grid_covers_all_rows() {
-        for n in [1usize, 63, 64, 65, 199, 32000] {
-            let grid = (n as u32).div_ceil(BLOCK);
-            assert!(grid as usize * BLOCK as usize >= n, "n={n}");
+        for n in [1usize, 3, 4, 5, 63, 64, 199, 32000, 128256] {
+            let grid = (n as u32).div_ceil(ROWS_PER_BLOCK);
+            assert!(
+                grid as usize * ROWS_PER_BLOCK as usize >= n,
+                "сетка {grid} не покрывает {n} строк"
+            );
+            // и не раздувается: лишних блоков не больше одного
+            let covered_less_one = (grid as usize - 1) * ROWS_PER_BLOCK as usize;
+            assert!(covered_less_one < n, "n={n}");
         }
     }
 
