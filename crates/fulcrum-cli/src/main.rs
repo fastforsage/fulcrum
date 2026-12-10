@@ -909,10 +909,20 @@ fn generate_loop(
     // префилл: промпт целиком, берём логиты последнего токена
     let mut pos = 0usize;
     let mut logits = Vec::new();
+    let t_prefill = std::time::Instant::now();
     for &t in ids.iter() {
         logits = model.forward(t, pos);
         pos += 1;
     }
+    // Первый прогон на 35B-файле идёт минутами: без этой строки «зависло» и
+    // «считает» не отличить. Заодно видно, осели веса в VRAM или стримятся.
+    let prefill_s = t_prefill.elapsed().as_secs_f32();
+    if let Some(st) = model.backend_stats() {
+        eprintln!("префилл: {} токенов за {prefill_s:.1} c · {st}", ids.len());
+    } else {
+        eprintln!("префилл: {} токенов за {prefill_s:.1} c", ids.len());
+    }
+    let mut slow = 0usize;
 
     for _ in 0..o.n {
         let next = fulcrum_runtime::llama::sample(&logits, o.temp, 40, &mut seed);
@@ -931,7 +941,17 @@ fn generate_loop(
             eprintln!("\n[упёрлись в ctx]");
             break;
         }
+        let t_tok = std::time::Instant::now();
         logits = model.forward(next, pos);
+        let ms = t_tok.elapsed().as_millis();
+        // Медленный токен — это стриминг весов по PCIe. Сказать об этом сразу,
+        // а не после сотого токена, когда уже ушли минуты.
+        if ms >= 2000 {
+            slow += 1;
+            if slow <= 3 {
+                eprintln!("  токен {produced}: {ms} мс — веса не в VRAM, идут по PCIe (поднимите --vram-mb)");
+            }
+        }
         pos += 1;
     }
 
@@ -944,6 +964,12 @@ fn generate_loop(
     }
     if model.vram_used() > 0 {
         eprintln!("в VRAM: {:.1} МиБ под веса", model.vram_used() as f64 / (1u64 << 20) as f64);
+    }
+    if slow > 3 {
+        eprintln!(
+            "медленных токенов (>2 c): {slow} — почти всё время уходит на PCIe, \
+             а не на счёт: поднимите --vram-mb или возьмите квант поменьше"
+        );
     }
     // Где именно ушло время: без этого «1.9 ток/с» — просто цифра.
     if let Some(st) = model.backend_stats() {
