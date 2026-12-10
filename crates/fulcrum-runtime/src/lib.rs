@@ -12,6 +12,7 @@ pub mod mlock;
 pub mod sysinfo;
 pub mod plan;
 pub mod hip;
+pub mod deltanet;
 pub mod llama;
 
 use fulcrum_kernels::{attention_f32, rms_norm};

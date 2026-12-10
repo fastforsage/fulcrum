@@ -159,6 +159,28 @@
 - **`gfx906-up.sh` сам находит каталог с моделями** (`./models`, затем
   `~/models`) и предупреждает, если `*.gguf` нет нигде; появился `--rebuild`.
 
+### Добавлено
+
+- **Ядро линейного внимания gated delta net** (`crates/fulcrum-runtime/src/deltanet.rs`)
+  — 30 из 40 слоёв у Qwen3.5 (`qwen35moe`). Свёртка по времени с историей
+  `d_conv−1` (тап 0 — самый старый), L2-нормы q/k по голове, delta-правило с
+  затуханием `exp(−exp(A)·softplus(α + dt))`, состояние
+  `S[v_head][head_v][head_k]` и gated RMSNorm `rms(y)·silu(z)`. Порядок
+  операций повторяет ggml (`ggml_ssm_conv`, `ggml_gated_delta_net`,
+  `build_gdn_l2_norm`), плиточная раскладка v-голов (`hv % n_k`) — как в
+  конвертере llama.cpp (`_LinearAttentionVReorderBase`). Пять тестов с
+  посчитанными руками числами.
+
+### Исправлено
+
+- **RoPE был не тем стилем для всего Qwen-семейства.** Наш `rope()` крутил
+  соседние пары `(2i, 2i+1)` (стиль llama), а qwen2/qwen3/qwen3.5 в llama.cpp
+  используют NeoX — пары `(i, i+rope_dim/2)`. Ошибка не падает и не даёт NaN:
+  модель выдаёт связный, но неверный текст. Теперь стиль выбирается по
+  архитектуре (`rope_neox` для `qwen*`), частичный RoPE (64 из 256 у Qwen3.5)
+  не трогает хвост головы. Тесты: `neox_and_normal_rotate_different_pairs`,
+  `partial_rope_leaves_the_tail_alone`.
+
 ### Изменено
 
 - **CI больше не собирает шесть образов на каждый пуш в main.** Это стоило
