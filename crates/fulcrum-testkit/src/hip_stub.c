@@ -188,6 +188,100 @@ static void dq_q6_k(const unsigned char *src, float *dst, int n) {
     }
 }
 
+static void dq_q4_k(const unsigned char *src, float *dst, int n) {
+    for (int b = 0; b < n / 256; b++) {
+        const unsigned char *blk = src + b * 144;
+        float d = h2f_stub(*(const unsigned short *)blk);
+        float dmin = h2f_stub(*(const unsigned short *)(blk + 2));
+        const unsigned char *scales = blk + 4;
+        const unsigned char *qs = blk + 16;
+        float *y = dst + b * 256;
+        int is = 0, qo = 0, yo = 0;
+        for (int i = 0; i < 4; i++) {
+            int sc, m;
+            if (is < 4) { sc = scales[is] & 63; m = scales[is + 4] & 63; }
+            else { sc = (scales[is + 4] & 0xF) | ((scales[is - 4] >> 6) << 4);
+                   m = (scales[is + 4] >> 4) | ((scales[is] >> 6) << 4); }
+            float d1 = d * (float)sc, m1 = dmin * (float)m;
+            int is2 = is + 1;
+            if (is2 < 4) { sc = scales[is2] & 63; m = scales[is2 + 4] & 63; }
+            else { sc = (scales[is2 + 4] & 0xF) | ((scales[is2 - 4] >> 6) << 4);
+                   m = (scales[is2 + 4] >> 4) | ((scales[is2] >> 6) << 4); }
+            float d2 = d * (float)sc, m2 = dmin * (float)m;
+            for (int l = 0; l < 32; l++) y[yo + l] = d1 * (float)(qs[qo + l] & 0xF) - m1;
+            yo += 32;
+            for (int l = 0; l < 32; l++) y[yo + l] = d2 * (float)(qs[qo + l] >> 4) - m2;
+            yo += 32;
+            qo += 32;
+            is += 2;
+        }
+    }
+}
+
+static void dq_q5_k(const unsigned char *src, float *dst, int n) {
+    for (int b = 0; b < n / 256; b++) {
+        const unsigned char *blk = src + b * 176;
+        float d = h2f_stub(*(const unsigned short *)blk);
+        float dmin = h2f_stub(*(const unsigned short *)(blk + 2));
+        const unsigned char *scales = blk + 4;
+        const unsigned char *qh = blk + 16;
+        const unsigned char *ql = blk + 48;
+        float *y = dst + b * 256;
+        int is = 0, qo = 0, yo = 0;
+        unsigned char u1 = 1, u2 = 2;
+        for (int i = 0; i < 4; i++) {
+            int sc, m;
+            if (is < 4) { sc = scales[is] & 63; m = scales[is + 4] & 63; }
+            else { sc = (scales[is + 4] & 0xF) | ((scales[is - 4] >> 6) << 4);
+                   m = (scales[is + 4] >> 4) | ((scales[is] >> 6) << 4); }
+            float d1 = d * (float)sc, m1 = dmin * (float)m;
+            int is2 = is + 1;
+            if (is2 < 4) { sc = scales[is2] & 63; m = scales[is2 + 4] & 63; }
+            else { sc = (scales[is2 + 4] & 0xF) | ((scales[is2 - 4] >> 6) << 4);
+                   m = (scales[is2 + 4] >> 4) | ((scales[is2] >> 6) << 4); }
+            float d2 = d * (float)sc, m2 = dmin * (float)m;
+            for (int l = 0; l < 32; l++) {
+                int hi = (qh[l] & u1) ? 16 : 0;
+                y[yo + l] = d1 * (float)((ql[qo + l] & 0xF) + hi) - m1;
+            }
+            yo += 32;
+            for (int l = 0; l < 32; l++) {
+                int hi = (qh[l] & u2) ? 16 : 0;
+                y[yo + l] = d2 * (float)((ql[qo + l] >> 4) + hi) - m2;
+            }
+            yo += 32;
+            qo += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+static const float KV_IQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                   1,    13,   25,  38,  53,  69,  89,  113};
+
+static void dq_iq4_xs(const unsigned char *src, float *dst, int n) {
+    for (int b = 0; b < n / 256; b++) {
+        const unsigned char *blk = src + b * 136;
+        float d = h2f_stub(*(const unsigned short *)blk);
+        unsigned int sh = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8);
+        const unsigned char *sl = blk + 4;
+        const unsigned char *qs = blk + 8;
+        float *y = dst + b * 256;
+        for (int ib = 0; ib < 8; ib++) {
+            int lo = (sl[ib / 2] >> (4 * (ib % 2))) & 0xF;
+            int hi = (int)((sh >> (2 * ib)) & 3);
+            float dl = d * (float)((lo | (hi << 4)) - 32);
+            const unsigned char *q = qs + ib * 16;
+            for (int j = 0; j < 16; j++) {
+                y[ib * 32 + j] = dl * KV_IQ4NL[q[j] & 0xF];
+                y[ib * 32 + j + 16] = dl * KV_IQ4NL[q[j] >> 4];
+            }
+        }
+    }
+}
+
 hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int gy,
                                  unsigned int gz, unsigned int bx, unsigned int by,
                                  unsigned int bz, unsigned int shared, hipStream_t stream,
@@ -213,13 +307,16 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
         fulcrum_stub_last_grid = (int)gx;
         for (int r = 0; r < n_out; r++) {
             const unsigned char *src = w + (size_t)r * row_bytes;
-            if (dtype == 8) {
-                dq_q8_0(src, row, n_in);
-            } else if (dtype == 14) {
-                dq_q6_k(src, row, n_in);
-            } else {
-                free(row);
-                return 5; /* заглушка знает только Q8_0/Q6_K: тест не должен врать */
+            switch (dtype) {
+                case 8: dq_q8_0(src, row, n_in); break;
+                case 12: dq_q4_k(src, row, n_in); break;
+                case 13: dq_q5_k(src, row, n_in); break;
+                case 14: dq_q6_k(src, row, n_in); break;
+                case 23: dq_iq4_xs(src, row, n_in); break;
+                default:
+                    free(row);
+                    /* заглушка знает не все форматы: пусть тест упадёт явно */
+                    return 5;
             }
             float acc = 0.0f;
             for (int i = 0; i < n_in; i++) acc += row[i] * x[i];
