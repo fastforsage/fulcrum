@@ -498,6 +498,10 @@ docker run -d --name fulcrum -p 8090:8090 \
   -e FULCRUM_MODEL=/models/model.gguf \
   fulcrum:0.1.0-e5
 
+# имя контейнера по умолчанию — fulcrum-demo (FULCRUM_NAME=fulcrum вернёт короткое);
+# `docker exec <имя> …` — по имени контейнера, `docker compose exec fulcrum …` — по
+# имени сервиса (не зависит от имени контейнера, так надёжнее в скриптах)
+
 # или через compose (read_only rootfs, tmpfs /tmp, healthcheck);
 # MODELS_DIR — хостовый каталог с .gguf; по умолчанию ./models рядом с compose-файлом,
 # поэтому «в /models 2 файла, но ни одного .gguf» = смонтирован не тот каталог.
