@@ -28,6 +28,6 @@ services:
     volumes:
       - /sys/class/drm:/sys/class/drm:ro
       - ${ROCm_PATH:-/opt/rocm}:/opt/rocm:ro
-      - ./models:/models:rw   # rw: страница умеет скачивать модели с HF
+      - ${MODELS_DIR:-./models}:/models:rw   # rw: страница умеет скачивать модели с HF
     # ROCm кладёт кэш ядер в $HOME; при read_only rootfs это ломается на первом
     # запуске, поэтому HOME=/tmp (он tmpfs в основном compose-файле)

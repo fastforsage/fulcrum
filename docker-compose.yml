@@ -33,7 +33,9 @@ services:
       - /sys/class/drm:/sys/class/drm:ro
       # модели: сюда кладут .gguf и сюда же пишет страница («Скачать модель»),
       # поэтому rw. Нужен только чтение — верните :ro, скачивание откажет с подсказкой.
-      - ./models:/models:rw
+      # MODELS_DIR — АБСОЛЮТНЫЙ путь на хосте, если модели лежат не рядом с compose:
+      #   MODELS_DIR=/home/admin/models docker compose up -d
+      - ${MODELS_DIR:-./models}:/models:rw
     read_only: true
     tmpfs:
       - /tmp
