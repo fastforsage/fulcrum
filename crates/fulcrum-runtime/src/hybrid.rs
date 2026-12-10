@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use crate::backend::{Backend, Gemv};
+use crate::backend::{Backend, Gemv, GemvJob};
 use crate::deltanet::{self, DeltaCfg, DeltaState, DeltaWeights};
 use crate::llama::{self, ModelData, Weight};
 
@@ -232,6 +232,34 @@ impl Ctx<'_> {
             y.iter_mut().take(w.out_dim).for_each(|v| *v = f32::NAN);
         }
     }
+
+    /// Задание на один GEMV для пакета.
+    fn job<'a>(&'a self, w: &'a Weight, x: &'a [f32], y: &'a mut [f32]) -> GemvJob<'a> {
+        let start = w.abs_offset;
+        let rows = &self.data[start..start + w.nbytes()];
+        GemvJob::new(
+            Gemv {
+                name: &w.name,
+                dtype: w.dtype,
+                rows,
+                row_bytes: w.row_bytes,
+                n_out: w.out_dim,
+                x,
+            },
+            y,
+        )
+    }
+
+    /// Пакет GEMV одним запуском ядра (на GPU). Ошибка — NaN, как и у [`Self::gemv`].
+    fn gemv_batch(&self, mut jobs: Vec<GemvJob<'_>>) {
+        if let Err(e) = self.backend.gemv_many(&mut jobs) {
+            eprintln!("gemv (пакет): {e}");
+            for j in jobs.iter_mut() {
+                let n = j.g.n_out.min(j.y.len());
+                j.y[..n].iter_mut().for_each(|v| *v = f32::NAN);
+            }
+        }
+    }
 }
 
 fn rms(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
@@ -310,11 +338,14 @@ fn full_attn(
     let kv = cfg.kv_dim();
 
     let mut qg = vec![0f32; qdim * 2];
-    ctx.gemv(&f.wq, h, &mut qg);
     let mut k = vec![0f32; kv];
     let mut v = vec![0f32; kv];
-    ctx.gemv(&f.wk, h, &mut k);
-    ctx.gemv(&f.wv, h, &mut v);
+    // QKV читают один `h`: один запуск вместо трёх (n_out у них разный — это ок).
+    ctx.gemv_batch(vec![
+        ctx.job(&f.wq, h, &mut qg),
+        ctx.job(&f.wk, h, &mut k),
+        ctx.job(&f.wv, h, &mut v),
+    ]);
 
     // q и гейт идут парами по головам: [q_head0, gate_head0, q_head1, …]
     let mut q = vec![0f32; qdim];
@@ -376,13 +407,15 @@ fn linear_attn(
 ) -> Vec<f32> {
     let dc = &cfg.delta;
     let mut qkv = vec![0f32; dc.conv_dim()];
-    ctx.gemv(&l.wqkv, h, &mut qkv);
     let mut z = vec![0f32; dc.value_dim()];
-    ctx.gemv(&l.wgate, h, &mut z);
     let mut beta = vec![0f32; dc.n_v];
     let mut alpha = vec![0f32; dc.n_v];
-    ctx.gemv(&l.wbeta, h, &mut beta);
-    ctx.gemv(&l.walpha, h, &mut alpha);
+    ctx.gemv_batch(vec![
+        ctx.job(&l.wqkv, h, &mut qkv),
+        ctx.job(&l.wgate, h, &mut z),
+        ctx.job(&l.wbeta, h, &mut beta),
+        ctx.job(&l.walpha, h, &mut alpha),
+    ]);
 
     let out = deltanet::step(dc, &l.w, &qkv, &z, &beta, &alpha, cfg.eps, state);
     let mut y = vec![0f32; cfg.d];
@@ -400,19 +433,41 @@ fn moe_ffn(cfg: &HybridConfig, ctx: &Ctx<'_>, m: &MoeWeights, h: &[f32]) -> Vec<
         ctx.gemv(&m.gate_inp, h, &mut probs);
         softmax(&mut probs);
         let (idx, wts) = top_k(&probs, cfg.n_used);
-        let mut g = vec![0f32; cfg.d_ff_exp];
-        let mut u = vec![0f32; cfg.d_ff_exp];
-        let mut act = vec![0f32; cfg.d_ff_exp];
-        let mut de = vec![0f32; d];
-        for (&e, &wt) in idx.iter().zip(wts.iter()) {
-            ctx.gemv(&m.gate.expert(e, cfg.n_expert), h, &mut g);
-            ctx.gemv(&m.up.expert(e, cfg.n_expert), h, &mut u);
-            for i in 0..cfg.d_ff_exp {
-                act[i] = silu(g[i]) * u[i];
+        let dfe = cfg.d_ff_exp;
+        let k = idx.len();
+        // Свой буфер на эксперта: gate/up и down всех экспертов — по одному
+        // запуску ядра вместо 3·k.
+        let mut gate_e = vec![0f32; k * dfe];
+        let mut up_e = vec![0f32; k * dfe];
+        let mut act_e = vec![0f32; k * dfe];
+        let mut down_e = vec![0f32; k * d];
+        let wg: Vec<Weight> = idx.iter().map(|&e| m.gate.expert(e, cfg.n_expert)).collect();
+        let wu: Vec<Weight> = idx.iter().map(|&e| m.up.expert(e, cfg.n_expert)).collect();
+        let wd: Vec<Weight> = idx.iter().map(|&e| m.down.expert(e, cfg.n_expert)).collect();
+        {
+            let mut jobs = Vec::with_capacity(2 * k);
+            for ((i, gy), uy) in gate_e.chunks_mut(dfe).enumerate().zip(up_e.chunks_mut(dfe)) {
+                jobs.push(ctx.job(&wg[i], h, gy));
+                jobs.push(ctx.job(&wu[i], h, uy));
             }
-            ctx.gemv(&m.down.expert(e, cfg.n_expert), &act, &mut de);
-            for i in 0..d {
-                out[i] += wt * de[i];
+            ctx.gemv_batch(jobs);
+        }
+        for i in 0..k {
+            for j in 0..dfe {
+                act_e[i * dfe + j] = silu(gate_e[i * dfe + j]) * up_e[i * dfe + j];
+            }
+        }
+        {
+            let act: &[f32] = &act_e;
+            let mut jobs = Vec::with_capacity(k);
+            for (i, dy) in down_e.chunks_mut(d).enumerate() {
+                jobs.push(ctx.job(&wd[i], &act[i * dfe..(i + 1) * dfe], dy));
+            }
+            ctx.gemv_batch(jobs);
+        }
+        for (i, &wt) in wts.iter().enumerate() {
+            for j in 0..d {
+                out[j] += wt * down_e[i * d + j];
             }
         }
     }
@@ -425,8 +480,7 @@ fn moe_ffn(cfg: &HybridConfig, ctx: &Ctx<'_>, m: &MoeWeights, h: &[f32]) -> Vec<
     ) {
         let mut gs = vec![0f32; cfg.d_ff_shexp];
         let mut us = vec![0f32; cfg.d_ff_shexp];
-        ctx.gemv(wg, h, &mut gs);
-        ctx.gemv(wu, h, &mut us);
+        ctx.gemv_batch(vec![ctx.job(wg, h, &mut gs), ctx.job(wu, h, &mut us)]);
         let mut act = vec![0f32; cfg.d_ff_shexp];
         for i in 0..cfg.d_ff_shexp {
             act[i] = silu(gs[i]) * us[i];

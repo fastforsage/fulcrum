@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use fulcrum_gguf::{DType, GgufFile, Value};
 use fulcrum_kernels::quant::{copy_f32, dequant_bf16, dequant_f16};
 
-use crate::backend::{dequant_row, Backend, CpuBackend, Gemv};
+use crate::backend::{dequant_row, Backend, CpuBackend, Gemv, GemvJob};
 
 #[derive(Debug, Clone)]
 pub struct LlamaConfig {
@@ -1098,6 +1098,37 @@ impl LlamaModel {
         }
     }
 
+    /// Задание на один GEMV для пакета (матрица + куда положить результат).
+    fn job<'a>(&'a self, w: &'a Weight, x: &'a [f32], y: &'a mut [f32]) -> GemvJob<'a> {
+        let start = w.abs_offset;
+        let rows = &self.data[start..start + w.nbytes()];
+        GemvJob::new(
+            Gemv {
+                name: &w.name,
+                dtype: w.dtype,
+                rows,
+                row_bytes: w.row_bytes,
+                n_out: w.out_dim,
+                x,
+            },
+            y,
+        )
+    }
+
+    /// Пакет GEMV: бэкенд вправе слить его в один запуск ядра (GPU так и делает).
+    ///
+    /// Ошибка не должна ронять токен: как и в [`Self::gemv`], в `y` уходит NaN —
+    /// тогда это видно в логитах, а не превращается в тихо неверный текст.
+    fn gemv_batch(&self, mut jobs: Vec<GemvJob<'_>>) {
+        if let Err(e) = self.backend.gemv_many(&mut jobs) {
+            eprintln!("gemv (пакет): {e}");
+            for j in jobs.iter_mut() {
+                let n = j.g.n_out.min(j.y.len());
+                j.y[..n].iter_mut().for_each(|v| *v = f32::NAN);
+            }
+        }
+    }
+
     /// Строка эмбеддингов токена.
     fn embed_row(&mut self, token: u32, out: &mut [f32]) {
         let start = self.tok_embd.abs_offset + token as usize * self.tok_embd.row_bytes;
@@ -1137,10 +1168,13 @@ impl LlamaModel {
         let mut act = vec![0f32; cfg.d_ff];
         // эксперты
         let mut e_probs = vec![0f32; cfg.n_expert];
-        let mut g_e = vec![0f32; cfg.d_ff_exp];
-        let mut u_e = vec![0f32; cfg.d_ff_exp];
-        let mut a_e = vec![0f32; cfg.d_ff_exp];
-        let mut d_e = vec![0f32; d];
+        // Буферы пакета экспертов: свой на каждого выбранного эксперта, чтобы
+        // gate/up и down всех экспертов уходили одним запуском ядра.
+        let k_used = cfg.n_expert_used.max(1);
+        let mut gate_e = vec![0f32; k_used * cfg.d_ff_exp];
+        let mut up_e = vec![0f32; k_used * cfg.d_ff_exp];
+        let mut act_e = vec![0f32; k_used * cfg.d_ff_exp];
+        let mut down_e = vec![0f32; k_used * d];
         let mut moe_out = vec![0f32; d];
         let mut down = vec![0f32; d];
 
@@ -1148,9 +1182,13 @@ impl LlamaModel {
             let layer = &self.layers[li];
 
             rms_norm(&x, &layer.attn_norm, cfg.eps, &mut h);
-            self.gemv(&layer.wq, &h, &mut q);
-            self.gemv(&layer.wk, &h, &mut k);
-            self.gemv(&layer.wv, &h, &mut v);
+            // QKV читают один и тот же `h`: одним запуском вместо трёх.
+            let hs: &[f32] = &h;
+            self.gemv_batch(vec![
+                self.job(&layer.wq, hs, &mut q),
+                self.job(&layer.wk, hs, &mut k),
+                self.job(&layer.wv, hs, &mut v),
+            ]);
 
             // Qwen3: RMS-норма по каждой голове до RoPE (веса длиной head_dim)
             if let Some(w) = &layer.attn_q_norm {
@@ -1215,19 +1253,46 @@ impl LlamaModel {
                     cfg.expert_scale,
                 );
                 moe_out.iter_mut().for_each(|z| *z = 0.0);
-                for (&e, &wt) in idx.iter().zip(wts.iter()) {
-                    let wg = m.gate.expert(e, cfg.n_expert);
-                    let wu = m.up.expert(e, cfg.n_expert);
-                    let wd = m.down.expert(e, cfg.n_expert);
-                    self.gemv(&wg, &h, &mut g_e);
-                    self.gemv(&wu, &h, &mut u_e);
-                    for i in 0..cfg.d_ff_exp {
-                        let g = g_e[i];
-                        a_e[i] = (g / (1.0 + (-g).exp())) * u_e[i];
+                let dfe = cfg.d_ff_exp;
+                let k = idx.len();
+                for v in gate_e.iter_mut().chain(up_e.iter_mut()).chain(act_e.iter_mut()) {
+                    v.clone_from(&0.0);
+                }
+                // Виды матриц экспертов на этот слой: `expert()` отдаёт
+                // `Weight` по значению, а пакету нужны живущие ссылки.
+                let wg: Vec<Weight> = idx.iter().map(|&e| m.gate.expert(e, cfg.n_expert)).collect();
+                let wu: Vec<Weight> = idx.iter().map(|&e| m.up.expert(e, cfg.n_expert)).collect();
+                let wd: Vec<Weight> = idx.iter().map(|&e| m.down.expert(e, cfg.n_expert)).collect();
+
+                // gate/up всех выбранных экспертов: один запуск, `x` у всех — `h`.
+                {
+                    let hs: &[f32] = &h;
+                    let mut jobs = Vec::with_capacity(2 * k);
+                    for ((i, gy), uy) in gate_e.chunks_mut(dfe).enumerate().zip(up_e.chunks_mut(dfe)) {
+                        jobs.push(self.job(&wg[i], hs, gy));
+                        jobs.push(self.job(&wu[i], hs, uy));
                     }
-                    self.gemv(&wd, &a_e, &mut d_e);
-                    for i in 0..d {
-                        moe_out[i] += wt * d_e[i];
+                    self.gemv_batch(jobs);
+                }
+                // SwiGLU по каждому эксперту (на хосте, как и раньше).
+                for i in 0..k {
+                    for j in 0..dfe {
+                        let g = gate_e[i * dfe + j];
+                        act_e[i * dfe + j] = (g / (1.0 + (-g).exp())) * up_e[i * dfe + j];
+                    }
+                }
+                // down: у каждого эксперта свой `x` (его активация) — один запуск.
+                {
+                    let act: &[f32] = &act_e;
+                    let mut jobs = Vec::with_capacity(k);
+                    for (i, dy) in down_e.chunks_mut(d).enumerate() {
+                        jobs.push(self.job(&wd[i], &act[i * dfe..(i + 1) * dfe], dy));
+                    }
+                    self.gemv_batch(jobs);
+                }
+                for (i, (_, &wt)) in idx.iter().zip(wts.iter()).enumerate() {
+                    for j in 0..d {
+                        moe_out[j] += wt * down_e[i * d + j];
                     }
                 }
                 for i in 0..d {
@@ -1236,8 +1301,10 @@ impl LlamaModel {
             } else if let (Some(wg), Some(wu), Some(wd)) =
                 (&layer.w_gate, &layer.w_up, &layer.w_down)
             {
-                self.gemv(wg, &h, &mut gate);
-                self.gemv(wu, &h, &mut up);
+                {
+                    let hs: &[f32] = &h;
+                    self.gemv_batch(vec![self.job(wg, hs, &mut gate), self.job(wu, hs, &mut up)]);
+                }
                 for i in 0..cfg.d_ff {
                     let g = gate[i];
                     act[i] = (g / (1.0 + (-g).exp())) * up[i];

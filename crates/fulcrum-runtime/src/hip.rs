@@ -29,7 +29,7 @@ use std::time::Instant;
 use fulcrum_gguf::DType;
 use fulcrum_hip::{Buffer, DeviceInfo, Hip, HipStream, Kernel, Module, PinnedHost};
 
-use crate::backend::{dequant_row, dequant_supported, Backend, Gemv};
+use crate::backend::{dequant_row, dequant_supported, Backend, Gemv, GemvJob};
 
 /// Ядро в HSACO и размер блока (кратен волне gfx906: 64).
 pub const KERNEL_NAME: &str = "gemv_f32";
@@ -38,6 +38,25 @@ pub const KERNEL_QUANT: &str = "gemv_quant";
 /// То же ядро, но `x` сначала кладётся в LDS: глобальных чтений `x` в 7 раз
 /// больше, чем весов, и все они шли в L2 (см. комментарий в `gemv_f32.hip`).
 pub const KERNEL_QUANT_LDS: &str = "gemv_quant_lds";
+/// Пакет матриц одним запуском: QKV, gate/up всех экспертов, down.
+pub const KERNEL_QUANT_SET: &str = "gemv_quant_set";
+/// Тот же пакет с `x` из глобальной памяти (широкие матрицы, `FULCRUM_GEMV_LDS=0`).
+pub const KERNEL_QUANT_SET_G: &str = "gemv_quant_set_g";
+/// Сколько матриц влезает в один запуск (совпадает с `MAX_SET` в ядре).
+pub const MAX_SET: usize = 16;
+
+/// Аргументы `gemv_quant_set` — раскладка обязана совпадать с `struct QuantSet`
+/// из `gemv_f32.hip` байт-в-байт: три массива указателей, `n_out` и накопительные
+/// номера блоков.
+#[repr(C)]
+#[derive(Default)]
+struct SetArgs {
+    w: [*mut std::ffi::c_void; MAX_SET],
+    x: [*mut std::ffi::c_void; MAX_SET],
+    y: [*mut std::ffi::c_void; MAX_SET],
+    n_out: [i32; MAX_SET],
+    first_block: [i32; MAX_SET + 1],
+}
 /// Сколько байт LDS разрешено занять под `x` (у gfx906 64 КБ на CU, и на блок
 /// их жалко целиком: при 32 КБ на CU остаётся два блока, то есть 8 волн).
 pub const LDS_CAP: usize = 32 << 10;
@@ -143,6 +162,9 @@ struct Cache {
     /// Слоты `x` и `y` (размеры меняются только при смене слоя).
     x: Slot,
     y: Slot,
+    /// Слоты под пакет GEMV: своя пара на каждую матрицу пакета.
+    xs: Vec<Slot>,
+    ys: Vec<Slot>,
     /// Свободные буферы устройства по размеру: на MoE-модели матрицы одного
     /// тензора одинаковы, поэтому `hipMalloc`/`hipFree` на каждом вытеснении
     /// (а это десятки раз за токен) — чистая потеря времени.
@@ -192,6 +214,8 @@ impl Cache {
             staging: None,
             x: Slot::default(),
             y: Slot::default(),
+            xs: Vec::new(),
+            ys: Vec::new(),
             pool: HashMap::new(),
             pooled: 0,
             tp: None,
@@ -352,6 +376,9 @@ pub struct Stats {
     pub fast: bool,
     /// Сколько GEMV посчитано LDS-ядром (x из LDS, а не из L2).
     pub lds_gemv: u64,
+    /// Сколько раз матрицы сливались в один запуск и на сколько запусков меньше.
+    pub set_calls: u64,
+    pub launches_saved: u64,
 }
 
 impl Stats {
@@ -376,6 +403,12 @@ impl Stats {
         }
         if self.lds_gemv > 0 {
             out.push_str(&format!(" · LDS-ядро {}", self.lds_gemv));
+        }
+        if self.set_calls > 0 {
+            out.push_str(&format!(
+                " · пакетов {} (−{} запусков)",
+                self.set_calls, self.launches_saved
+            ));
         }
         out.push_str(if self.fast {
             " · транспорт: pinned+stream (одна синхронизация на GEMV)"
@@ -419,6 +452,10 @@ pub struct HipBackend {
     kernel_quant: Option<Kernel>,
     /// Вариант с LDS. `None` — в .hsaco его нет (старая сборка ядра).
     kernel_quant_lds: Option<Kernel>,
+    /// Пакетный вариант. `None` — ядро старое, пакет считается по очереди.
+    kernel_quant_set: Option<Kernel>,
+    /// Пакет без LDS (когда `x` не влезает или LDS выключен).
+    kernel_quant_set_g: Option<Kernel>,
     /// Брать ли LDS-вариант, когда он есть и `x` влезает в LDS.
     lds: bool,
     cache: Mutex<Cache>,
@@ -455,6 +492,8 @@ impl HipBackend {
         // новое ядро не обязательно: старый hsaco (и заглушка) живут без него
         let kernel_quant = module.kernel(KERNEL_QUANT).ok();
         let kernel_quant_lds = module.kernel(KERNEL_QUANT_LDS).ok();
+        let kernel_quant_set = module.kernel(KERNEL_QUANT_SET).ok();
+        let kernel_quant_set_g = module.kernel(KERNEL_QUANT_SET_G).ok();
         // Выключатель для A/B на железе: FULCRUM_GEMV_LDS=0 → вариант через
         // глобальную память. Остальные значения — авто (LDS, если влезает).
         let lds = std::env::var("FULCRUM_GEMV_LDS")
@@ -484,6 +523,8 @@ impl HipBackend {
             kernel,
             kernel_quant,
             kernel_quant_lds,
+            kernel_quant_set,
+            kernel_quant_set_g,
             lds,
             cache: Mutex::new(cache),
             stats: Mutex::new(Stats { fast, ..Stats::default() }),
@@ -752,6 +793,227 @@ impl HipBackend {
     }
 }
 
+impl HipBackend {
+    /// Пакет по очереди: то, что было до появления пакетного ядра.
+    fn gemv_many_one_by_one(&self, jobs: &mut [GemvJob<'_>]) -> Result<(), String> {
+        for j in jobs.iter_mut() {
+            self.gemv(&j.g, j.y)?;
+        }
+        Ok(())
+    }
+
+    /// Пакет GEMV одним запуском: `gemv_quant_set`.
+    ///
+    /// Что даёт: на MoE-слое было `2·k + 1` запусков (gate/up каждого эксперта
+    /// плюс down каждого), стало два — один на все gate/up (у них общий `x`) и
+    /// один на все down (у каждого свой `x`). Синхронизация одна на пакет.
+    fn run_set(
+        &self,
+        kern: &Kernel,
+        jobs: &mut [GemvJob<'_>],
+        in_dim: usize,
+        lds: bool,
+    ) -> Result<(), String> {
+        let n = jobs.len();
+        let dtype = jobs[0].g.dtype;
+        let row_bytes = jobs[0].g.row_bytes;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "кэш буферов отравлен".to_string())?;
+
+        // ---- 1. веса всех матриц пакета в VRAM
+        let t_load = Instant::now();
+        let mut wbufs: Vec<Arc<Buffer>> = Vec::with_capacity(n);
+        let mut fresh = 0usize;
+        let mut hits = 0usize;
+        let mut upload_bytes = 0usize;
+        for j in jobs.iter() {
+            let g = &j.g;
+            let key: Key = (g.rows.as_ptr() as usize, g.rows.len(), g.dtype as u32);
+            match cache.get(&key) {
+                Some(buf) => {
+                    hits += 1;
+                    wbufs.push(buf);
+                }
+                None => {
+                    let (buf, cached) = cache.place(key, g.rows.len(), &self.hip, g.rows)?;
+                    if cached {
+                        hits += 1;
+                    } else {
+                        fresh += 1;
+                    }
+                    upload_bytes += buf.len();
+                    wbufs.push(buf);
+                }
+            }
+        }
+        let ms_load = t_load.elapsed().as_secs_f64() * 1000.0;
+
+        // ---- 2. `x` каждой матрицы на устройство (одинаковые x — один раз)
+        let t_copy = Instant::now();
+        let mut args = SetArgs::default();
+        // Адрес `x` → указатель на устройстве: у QKV и у gate/up всех экспертов
+        // `x` один и тот же, поэтому копия одна на пакет, а не по штуке.
+        let mut sent: Vec<(*const f32, *mut std::ffi::c_void)> = Vec::new();
+        let mut xkeep: Vec<(usize, Buffer)> = Vec::new();
+        for (i, j) in jobs.iter().enumerate() {
+            let g = &j.g;
+            if let Some((_, ptr)) = sent.iter().find(|(p, _)| *p == g.x.as_ptr()) {
+                args.x[i] = *ptr;
+                continue;
+            }
+            // Слоты `x` переиспользуются по номеру внутри пакета: иначе они
+            // копились бы по одному за запуск (а в слоте живёт видеопамять).
+            let slot = xkeep.len();
+            if cache.xs.len() <= slot {
+                cache.xs.push(Slot::default());
+            }
+            let x_bytes = std::mem::size_of_val(g.x);
+            let xbuf = cache.xs[slot].take(x_bytes, &self.hip)?;
+            match cache.tp.as_mut() {
+                Some(tp) => {
+                    let Transport { stream, x: px, .. } = tp;
+                    Transport::ensure(px, x_bytes, &self.hip)?;
+                    px.as_mut_slice()[..x_bytes].copy_from_slice(as_bytes(g.x));
+                    self.hip
+                        .copy_h2d_at(&xbuf, 0, &px.as_slice()[..x_bytes], stream)
+                        .map_err(|e| e.to_string())?;
+                }
+                None => self
+                    .hip
+                    .copy_h2d(&xbuf, as_bytes(g.x))
+                    .map_err(|e| e.to_string())?,
+            }
+            args.x[i] = xbuf.device_ptr();
+            sent.push((g.x.as_ptr(), xbuf.device_ptr()));
+            xkeep.push((slot, xbuf));
+        }
+
+        // ---- 3. слоты `y`
+        let mut ybufs: Vec<Buffer> = Vec::with_capacity(n);
+        let mut y_bytes_total = 0usize;
+        for (i, j) in jobs.iter().enumerate() {
+            let y_bytes = j.g.n_out * 4;
+            if cache.ys.len() <= i {
+                cache.ys.push(Slot::default());
+            }
+            let ybuf = cache.ys[i].take(y_bytes, &self.hip)?;
+            args.y[i] = ybuf.device_ptr();
+            y_bytes_total += y_bytes;
+            ybufs.push(ybuf);
+        }
+        let ms_copy_in = t_copy.elapsed().as_secs_f64() * 1000.0;
+
+        // ---- 4. аргументы и один запуск
+        let mut blocks = 0i32;
+        for (i, j) in jobs.iter().enumerate() {
+            args.w[i] = wbufs[i].device_ptr();
+            args.n_out[i] = j.g.n_out as i32;
+            args.first_block[i] = blocks;
+            blocks += (j.g.n_out as u32).div_ceil(ROWS_PER_BLOCK) as i32;
+        }
+        args.first_block[n] = blocks;
+
+        let mut p_set = &mut args as *mut SetArgs as *mut std::ffi::c_void;
+        let mut p_nmat = n as i32;
+        let mut p_in = in_dim as i32;
+        let mut p_dtype = dtype as u32 as i32;
+        let mut p_row = row_bytes as i32;
+        let mut params: [*mut std::ffi::c_void; 5] = [
+            &mut p_set as *mut _ as *mut _,
+            &mut p_nmat as *mut _ as *mut _,
+            &mut p_in as *mut _ as *mut _,
+            &mut p_dtype as *mut _ as *mut _,
+            &mut p_row as *mut _ as *mut _,
+        ];
+        let shared = if lds { (in_dim * 4) as u32 } else { 0 };
+        let grid = (blocks.max(1) as u32, 1, 1);
+
+        let ms_kernel;
+        let ms_copy;
+        match cache.tp.as_mut() {
+            Some(tp) => {
+                let Transport { stream, y: py, .. } = tp;
+                kern.launch_on(Some(stream), grid, (BLOCK, 1, 1), shared, &mut params)
+                    .map_err(|e| format!("пакет GEMV: {e}"))?;
+                // Все `y` забираем одной пачкой: копии встают в очередь потока,
+                // синхронизация — одна на пакет.
+                Transport::ensure(py, y_bytes_total, &self.hip)?;
+                let t_wait = Instant::now();
+                let mut off = 0usize;
+                for (i, j) in jobs.iter().enumerate() {
+                    let y_bytes = j.g.n_out * 4;
+                    let dst = &mut py.as_mut_slice()[off..off + y_bytes];
+                    self.hip
+                        .copy_d2h_async(dst, &ybufs[i], stream)
+                        .map_err(|e| format!("{}: {e}", j.g.name))?;
+                    off += y_bytes;
+                }
+                stream.sync().map_err(|e| e.to_string())?;
+                ms_kernel = t_wait.elapsed().as_secs_f64() * 1000.0;
+                let t_pull = Instant::now();
+                let mut off = 0usize;
+                for j in jobs.iter_mut() {
+                    let n_out = j.g.n_out;
+                    let y_bytes = n_out * 4;
+                    // SAFETY: закреплённый буфер выровнен, `y_bytes` записала D2H выше.
+                    let got: &[f32] = unsafe {
+                        std::slice::from_raw_parts(
+                            py.as_slice()[off..].as_ptr() as *const f32,
+                            n_out,
+                        )
+                    };
+                    j.y[..n_out].copy_from_slice(got);
+                    off += y_bytes;
+                }
+                ms_copy = ms_copy_in + t_pull.elapsed().as_secs_f64() * 1000.0;
+            }
+            None => {
+                let t_k = Instant::now();
+                kern.launch(grid, (BLOCK, 1, 1), shared, &mut params)
+                    .map_err(|e| format!("пакет GEMV: {e}"))?;
+                self.hip.sync().map_err(|e| e.to_string())?;
+                ms_kernel = t_k.elapsed().as_secs_f64() * 1000.0;
+                let t_pull = Instant::now();
+                for (i, j) in jobs.iter_mut().enumerate() {
+                    let n_out = j.g.n_out;
+                    self.hip
+                        .copy_d2h(as_bytes_mut(&mut j.y[..n_out]), &ybufs[i])
+                        .map_err(|e| format!("{}: {e}", j.g.name))?;
+                }
+                ms_copy = ms_copy_in + t_pull.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+
+        // Буферы возвращаются в слоты: после синхронизации их адреса из `args`
+        // уже не нужны, а аллокаций на следующем пакете не будет.
+        for (slot, buf) in xkeep {
+            cache.xs[slot].put(buf);
+        }
+        for (i, buf) in ybufs.into_iter().enumerate() {
+            cache.ys[i].put(buf);
+        }
+
+        if let Ok(mut st) = self.stats.lock() {
+            st.gemv += n as u64;
+            st.hits += hits as u64;
+            st.loads += fresh as u64;
+            st.upload_bytes += upload_bytes as u64;
+            st.ms_upload += ms_load;
+            st.ms_kernel += ms_kernel;
+            st.ms_copy += ms_copy;
+            st.quant_gemv += n as u64;
+            if shared > 0 {
+                st.lds_gemv += n as u64;
+            }
+            st.set_calls += 1;
+            st.launches_saved += (n - 1) as u64;
+        }
+        Ok(())
+    }
+}
+
 /// Сколько значений в блоке у форматов, которые разбирает `gemv_quant`.
 ///
 /// `None` — формат идёт старым путём (деквант на CPU → плотный f32). Q4_K,
@@ -802,6 +1064,54 @@ impl Backend for HipBackend {
 
     fn stats_line(&self) -> Option<String> {
         Some(self.stats.lock().map(|s| s.line()).unwrap_or_default())
+    }
+
+    /// Пакет GEMV: если матрицы одного формата и ширины и ядро пакета есть в
+    /// `.hsaco` — один запуск на весь пакет, иначе по очереди (старое поведение).
+    fn gemv_many(&self, jobs: &mut [GemvJob<'_>]) -> Result<(), String> {
+        for j in jobs.iter() {
+            j.g.validate()?;
+            if j.y.len() < j.g.n_out {
+                return Err(format!("{}: y короче, чем n_out", j.g.name));
+            }
+            if !self.supports(j.g.dtype) {
+                return Err(format!(
+                    "{}: формат {} не поддержан — читаем: {}",
+                    j.g.name,
+                    j.g.dtype.name(),
+                    fulcrum_kernels::quant::supported_list()
+                ));
+            }
+        }
+        let first = &jobs[0].g;
+        let in_dim = first.in_dim();
+        // Пакет держится на двух условиях: формат с ядром и все матрицы одной
+        // ширины и раскладки (в одном запуске — один `row_bytes` и `dtype`).
+        let uniform = jobs.iter().all(|j| {
+            j.g.dtype == first.dtype
+                && j.g.row_bytes == first.row_bytes
+                && j.g.in_dim() == in_dim
+        });
+        let quantized = quant_block(first.dtype)
+            .map(|b| in_dim % b == 0)
+            .unwrap_or(false);
+        if !uniform || !quantized {
+            return self.gemv_many_one_by_one(jobs);
+        }
+        // LDS-вариант берём, когда `x` в него влезает и он не выключен; иначе —
+        // пакет без LDS (пакетирование важнее, чем источник `x`).
+        let lds = self.lds && in_dim * 4 <= LDS_CAP;
+        let kern = match (lds, &self.kernel_quant_set, &self.kernel_quant_set_g) {
+            (true, Some(k), _) => k,
+            (_, _, Some(k)) => k,
+            (_, Some(k), None) => k,
+            _ => return self.gemv_many_one_by_one(jobs),
+        };
+        // Больше MAX_SET матриц за раз билдер не отдаёт, но бэкенд не доверяет.
+        for chunk in jobs.chunks_mut(MAX_SET) {
+            self.run_set(kern, chunk, in_dim, lds)?;
+        }
+        Ok(())
     }
 
     fn gemv(&self, g: &Gemv<'_>, y: &mut [f32]) -> Result<(), String> {
