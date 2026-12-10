@@ -252,3 +252,118 @@ fn threads_more_than_rows_is_fine() {
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
     assert_eq!(bits(&one.eval_tokens(&[1, 2, 3])), bits(&many.eval_tokens(&[1, 2, 3])));
 }
+
+/// Квантованные веса уезжают в VRAM как есть: ядро `gemv_quant` разбирает
+/// Q8_0 сам, поэтому HIP и CPU должны сойтись и на модели, чьи веса q8_0.
+///
+/// Проверка важна именно для Q8_0: раньше такой файл раздувался в f32 (4×), и
+/// это был стоп-фактор для 22-гигабайтной модели.
+/// Упаковать строку в Q8_0: на каждые 32 значения — f16-шкала и 32 int8.
+fn q8_0_row(vals: &[f32]) -> Vec<u8> {
+    assert_eq!(vals.len() % 32, 0);
+    let mut out = Vec::with_capacity(vals.len() / 32 * 34);
+    for chunk in vals.chunks(32) {
+        let mx = chunk.iter().fold(0f32, |a, b| a.max(b.abs()));
+        let d = if mx > 0.0 { mx / 127.0 } else { 0.0 };
+        // f16-шкала: приводим через полуточность грубо, этого достаточно —
+        // важно, что CPU и HIP читают одни и те же байты
+        let half_bits = f32_to_f16_bits(d);
+        out.extend_from_slice(&half_bits.to_le_bytes());
+        for &v in chunk {
+            let q = if d > 0.0 { (v / d).round().clamp(-127.0, 127.0) } else { 0.0 };
+            out.push(q as i8 as u8);
+        }
+    }
+    out
+}
+
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = ((bits >> 13) & 0x3FF) as u16;
+    if exp <= 0 {
+        return sign;
+    }
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    sign | ((exp as u16) << 10) | mant
+}
+
+/// Модель с настоящими (не нулевыми) весами в Q8_0 — чтобы сравнение HIP и CPU
+/// было содержательным.
+fn synth_q8_0(tag: &str) -> std::path::PathBuf {
+    use fulcrum_testkit::{GgufBuilder, MetaVal};
+    let (d, ff, vocab, n_heads, n_kv, n_layers, ctx) = (64usize, 64usize, 32usize, 4usize, 2usize, 2usize, 32usize);
+    let dh = d / n_heads;
+    let val = |n: usize, seed: f32| -> Vec<f32> {
+        (0..n).map(|i| (((i as f32 + 1.0) * seed).sin()) * 0.5).collect()
+    };
+    let w = |n: usize, seed: f32| q8_0_row(&val(n, seed));
+
+    let mut b = GgufBuilder::new()
+        .meta("general.architecture", MetaVal::Str("llama".into()))
+        .meta("llama.block_count", MetaVal::U32(n_layers as u32))
+        .meta("llama.embedding_length", MetaVal::U32(d as u32))
+        .meta("llama.attention.head_count", MetaVal::U32(n_heads as u32))
+        .meta("llama.attention.head_count_kv", MetaVal::U32(n_kv as u32))
+        .meta("llama.feed_forward_length", MetaVal::U32(ff as u32))
+        .meta("llama.context_length", MetaVal::U32(ctx as u32))
+        .meta("llama.attention.layer_norm_rms_epsilon", MetaVal::F32(1e-5))
+        .meta("llama.rope.dimension_count", MetaVal::U32(dh as u32))
+        .meta("tokenizer.ggml.model", MetaVal::Str("llama".into()))
+        .meta(
+            "tokenizer.ggml.tokens",
+            MetaVal::StrArray((0..vocab).map(|i| format!("t{i}")).collect()),
+        )
+        .tensor_raw("token_embd.weight", &[d as u64, vocab as u64], 8, w(d * vocab, 0.1))
+        .tensor_f32("output_norm.weight", &[d as u64], &vec![1.0f32; d])
+        .tensor_raw("output.weight", &[d as u64, vocab as u64], 8, w(d * vocab, 0.2));
+
+    for il in 0..n_layers {
+        let p = |n: &str| format!("blk.{il}.{n}");
+        b = b
+            .tensor_f32(&p("attn_norm.weight"), &[d as u64], &vec![1.0f32; d])
+            .tensor_f32(&p("ffn_norm.weight"), &[d as u64], &vec![1.0f32; d])
+            .tensor_raw(&p("attn_q.weight"), &[d as u64, d as u64], 8, w(d * d, 0.3 + il as f32))
+            .tensor_raw(
+                &p("attn_k.weight"),
+                &[d as u64, (n_kv * dh) as u64],
+                8,
+                w(d * n_kv * dh, 0.4 + il as f32),
+            )
+            .tensor_raw(
+                &p("attn_v.weight"),
+                &[d as u64, (n_kv * dh) as u64],
+                8,
+                w(d * n_kv * dh, 0.5 + il as f32),
+            )
+            .tensor_raw(&p("attn_output.weight"), &[d as u64, d as u64], 8, w(d * d, 0.6 + il as f32))
+            .tensor_raw(&p("ffn_gate.weight"), &[d as u64, ff as u64], 8, w(d * ff, 0.7 + il as f32))
+            .tensor_raw(&p("ffn_up.weight"), &[d as u64, ff as u64], 8, w(d * ff, 0.8 + il as f32))
+            .tensor_raw(&p("ffn_down.weight"), &[ff as u64, d as u64], 8, w(d * ff, 0.9 + il as f32));
+    }
+    b.write(tag)
+}
+
+#[test]
+fn hip_quant_kernel_matches_cpu_on_q8_0_weights() {
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
+
+    let path = synth_q8_0("hip-q8-parity");
+    let mut cpu = LlamaModel::load(&path).unwrap();
+    let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
+
+    for prompt in [&[3u32, 17, 42][..], &[1, 1, 1][..]] {
+        let a = cpu.eval_tokens(prompt);
+        let b = gpu.eval_tokens(prompt);
+        let diff = max_rel_diff(&a, &b);
+        assert!(diff < 1e-6, "Q8_0: HIP и CPU разошлись на {prompt:?}: {diff:e}");
+    }
+}

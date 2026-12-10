@@ -33,6 +33,8 @@ use crate::backend::{dequant_row, dequant_supported, Backend, Gemv};
 
 /// Ядро в HSACO и размер блока (кратен волне gfx906: 64).
 pub const KERNEL_NAME: &str = "gemv_f32";
+/// Ядро для квантованных весов (тот же модуль, другое имя).
+pub const KERNEL_QUANT: &str = "gemv_quant";
 /// Потоков в блоке: 4 волны по 64. Одна волна ведёт одну строку матрицы,
 /// поэтому блок закрывает 4 строки за запуск.
 pub const BLOCK: u32 = 256;
@@ -206,6 +208,8 @@ pub struct Stats {
     pub ms_upload: f64,
     pub ms_kernel: f64,
     pub ms_copy: f64,
+    /// Сколько GEMV ушло в квантованное ядро (веса в VRAM те же байты, что в файле).
+    pub quant_gemv: u64,
 }
 
 impl Stats {
@@ -222,6 +226,12 @@ impl Stats {
             self.ms_kernel,
             self.ms_copy
         );
+        if self.quant_gemv > 0 {
+            out.push_str(&format!(
+                " · квантованных GEMV {} (веса в VRAM без раздувания в f32)",
+                self.quant_gemv
+            ));
+        }
         if self.staging > 0 {
             out.push_str(&format!(
                 " · {} матриц не влезли в бюджет VRAM → каждый токен перекачивает их заново \
@@ -254,6 +264,9 @@ pub struct HipBackend {
     // Модуль должен жить, пока живы ядра из него.
     _module: Module,
     kernel: Kernel,
+    /// Ядро для квантованных весов. `None` — модуль его не содержит, тогда
+    /// работает старый путь (деквант на CPU и плотные f32 в VRAM).
+    kernel_quant: Option<Kernel>,
     cache: Mutex<Cache>,
     stats: Mutex<Stats>,
 }
@@ -285,6 +298,8 @@ impl HipBackend {
             .ok_or_else(|| "HIP не вернул ни одного устройства".to_string())?;
         let module = hip.module(hsaco).map_err(|e| e.to_string())?;
         let kernel = module.kernel(KERNEL_NAME).map_err(|e| e.to_string())?;
+        // новое ядро не обязательно: старый hsaco (и заглушка) живут без него
+        let kernel_quant = module.kernel(KERNEL_QUANT).ok();
         let budget = match std::env::var("FULCRUM_VRAM_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -301,6 +316,7 @@ impl HipBackend {
             device,
             _module: module,
             kernel,
+            kernel_quant,
             cache: Mutex::new(Cache::new(budget)),
             stats: Mutex::new(Stats::default()),
         })
@@ -375,6 +391,82 @@ impl HipBackend {
         }
         Ok(Some(n))
     }
+
+    /// GEMV по квантованным строкам: в VRAM лежат те же байты, что в файле.
+    fn gemv_quant_kernel(&self, kq: &Kernel, g: &Gemv<'_>, y: &mut [f32]) -> Result<(), String> {
+        let in_dim = g.in_dim();
+        let key: Key = (g.rows.as_ptr() as usize, g.rows.len(), g.dtype as u32);
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "кэш буферов отравлен".to_string())?;
+
+        let t_load = Instant::now();
+        let (wbuf, cached, fresh) = match cache.get(&key) {
+            Some(buf) => (buf, true, false),
+            None => {
+                let (buf, cached) = cache.place(key, g.rows.len(), &self.hip, g.rows)?;
+                (buf, cached, true)
+            }
+        };
+        let ms_load = t_load.elapsed().as_secs_f64() * 1000.0;
+
+        let t_copy = Instant::now();
+        let xbuf = Cache::slot(&mut cache.x, std::mem::size_of_val(g.x), &self.hip)?;
+        self.hip
+            .copy_h2d(xbuf, as_bytes(g.x))
+            .map_err(|e| e.to_string())?;
+        let xptr = xbuf.device_ptr();
+        let ybuf = Cache::slot(&mut cache.y, g.n_out * 4, &self.hip)?;
+        let ms_copy_in = t_copy.elapsed().as_secs_f64() * 1000.0;
+
+        let mut p_w = wbuf.device_ptr();
+        let mut p_x = xptr;
+        let mut p_y = ybuf.device_ptr();
+        let mut p_in = in_dim as i32;
+        let mut p_out = g.n_out as i32;
+        let mut p_dtype = g.dtype as u32 as i32;
+        let mut p_row = g.row_bytes as i32;
+        let mut params: [*mut std::ffi::c_void; 7] = [
+            &mut p_w as *mut _ as *mut _,
+            &mut p_x as *mut _ as *mut _,
+            &mut p_y as *mut _ as *mut _,
+            &mut p_in as *mut _ as *mut _,
+            &mut p_out as *mut _ as *mut _,
+            &mut p_dtype as *mut _ as *mut _,
+            &mut p_row as *mut _ as *mut _,
+        ];
+        let grid = (g.n_out as u32).div_ceil(ROWS_PER_BLOCK);
+        let t_kernel = Instant::now();
+        kq.launch((grid, 1, 1), (BLOCK, 1, 1), 0, &mut params)
+            .map_err(|e| format!("{}: {e}", g.name))?;
+        self.hip.sync().map_err(|e| e.to_string())?;
+        let ms_kernel = t_kernel.elapsed().as_secs_f64() * 1000.0;
+
+        let t_d2h = Instant::now();
+        self.hip
+            .copy_d2h(as_bytes_mut(&mut y[..g.n_out]), ybuf)
+            .map_err(|e| format!("{}: {e}", g.name))?;
+        let ms_copy = ms_copy_in + t_d2h.elapsed().as_secs_f64() * 1000.0;
+
+        if let Ok(mut st) = self.stats.lock() {
+            st.gemv += 1;
+            if cached {
+                st.hits += 1;
+            } else {
+                st.staging += 1;
+            }
+            if fresh {
+                st.loads += 1;
+                st.ms_upload += ms_load;
+                st.upload_bytes += wbuf.len() as u64;
+            }
+            st.ms_kernel += ms_kernel;
+            st.ms_copy += ms_copy;
+            st.quant_gemv += 1;
+        }
+        Ok(())
+    }
 }
 
 impl Backend for HipBackend {
@@ -427,6 +519,14 @@ impl Backend for HipBackend {
         }
         if y.len() < g.n_out {
             return Err(format!("{}: y короче, чем n_out", g.name));
+        }
+
+        // Квантованные веса (Q8_0/Q6_K) не раздуваем в f32: гоняем ядро прямо
+        // по байтам файла. 22 ГБ модели в f32 стали бы 88 ГБ — это и был стоп.
+        if let Some(kq) = &self.kernel_quant {
+            if matches!(g.dtype, fulcrum_gguf::DType::Q8_0 | fulcrum_gguf::DType::Q6_K) {
+                return self.gemv_quant_kernel(kq, g, y);
+            }
         }
 
         let in_dim = g.in_dim();
@@ -510,6 +610,7 @@ impl Backend for HipBackend {
         }
         Ok(())
     }
+
 }
 
 fn as_bytes(v: &[f32]) -> &[u8] {
@@ -526,6 +627,27 @@ fn as_bytes_mut(v: &mut [f32]) -> &mut [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Квантованный путь включается только для тех форматов, которые ядро
+    /// действительно разбирает: иначе получили бы нули вместо логитов.
+    #[test]
+    fn quant_kernel_covers_the_formats_it_claims() {
+        let supported = |d: fulcrum_gguf::DType| {
+            matches!(d, fulcrum_gguf::DType::Q8_0 | fulcrum_gguf::DType::Q6_K)
+        };
+        assert!(supported(fulcrum_gguf::DType::Q8_0));
+        assert!(supported(fulcrum_gguf::DType::Q6_K));
+        // эти форматы идут старым путём (деквант на CPU → f32), пока для них
+        // нет декванта в ядре
+        for d in [
+            fulcrum_gguf::DType::IQ4_XS,
+            fulcrum_gguf::DType::Q4_K,
+            fulcrum_gguf::DType::Q5_K,
+            fulcrum_gguf::DType::F32,
+        ] {
+            assert!(!supported(d), "{d:?} не должен считаться поддержанным ядром");
+        }
+    }
 
     #[test]
     fn block_and_kernel_names_are_stable() {

@@ -121,12 +121,16 @@ hipError_t hipModuleUnload(hipModule_t module) {
 
 hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t module, const char *name) {
     if (!fn || !module || !name) return 1;
-    if (strcmp(name, "gemv_f32") != 0) {
-        last_error = HIP_ERROR_NOT_FOUND;
-        return HIP_ERROR_NOT_FOUND;
+    if (strcmp(name, "gemv_f32") == 0) {
+        *fn = (hipFunction_t)1;
+        return HIP_SUCCESS;
     }
-    *fn = (hipFunction_t)1; /* непустой маркер: наш Kernel не должен быть null */
-    return HIP_SUCCESS;
+    if (strcmp(name, "gemv_quant") == 0) {
+        *fn = (hipFunction_t)2;
+        return HIP_SUCCESS;
+    }
+    last_error = HIP_ERROR_NOT_FOUND;
+    return HIP_ERROR_NOT_FOUND;
 }
 
 /*
@@ -134,6 +138,56 @@ hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t module, const cha
  *   (const float *w, const float *x, float *y, int n_in, int n_out)
  * params[i] — указатель на аргумент, то есть адрес значения (float** или int*).
  */
+/* ---- квантованные строки: те же формулы, что в quant.rs (F32/Q8_0/Q6_K) ---- */
+static float h2f_stub(unsigned short h) {
+    unsigned int sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, mant = h & 0x3FFu;
+    if (exp == 0) {
+        float v = (float)mant * (1.0f / 16777216.0f);
+        return sign ? -v : v;
+    }
+    if (exp == 31) return sign ? -1e30f : 1e30f;
+    {
+        unsigned int bits = (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13);
+        float f;
+        memcpy(&f, &bits, 4);
+        return f;
+    }
+}
+
+static void dq_q8_0(const unsigned char *src, float *dst, int n) {
+    int nb = n / 32;
+    for (int b = 0; b < nb; b++) {
+        const unsigned char *blk = src + b * 34;
+        float d = h2f_stub(*(const unsigned short *)blk);
+        for (int i = 0; i < 32; i++) dst[b * 32 + i] = d * (float)(signed char)blk[2 + i];
+    }
+}
+
+static void dq_q6_k(const unsigned char *src, float *dst, int n) {
+    int nb = n / 256;
+    for (int b = 0; b < nb; b++) {
+        const unsigned char *blk = src + b * 210;
+        float d = h2f_stub(*(const unsigned short *)(blk + 208));
+        for (int half = 0; half < 2; half++) {
+            const unsigned char *ql = blk + half * 64;
+            const unsigned char *qh = blk + 128 + half * 32;
+            const signed char *sc = (const signed char *)(blk + 192 + half * 8);
+            int base = b * 256 + half * 128;
+            for (int l = 0; l < 32; l++) {
+                int is = l / 16;
+                int q1 = (ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4);
+                int q2 = (ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4);
+                int q3 = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+                int q4 = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+                dst[base + l] = d * (float)sc[is] * (float)(q1 - 32);
+                dst[base + l + 32] = d * (float)sc[is + 2] * (float)(q2 - 32);
+                dst[base + l + 64] = d * (float)sc[is + 4] * (float)(q3 - 32);
+                dst[base + l + 96] = d * (float)sc[is + 6] * (float)(q4 - 32);
+            }
+        }
+    }
+}
+
 hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int gy,
                                  unsigned int gz, unsigned int bx, unsigned int by,
                                  unsigned int bz, unsigned int shared, hipStream_t stream,
@@ -141,6 +195,39 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
     (void)fn; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
     (void)shared; (void)stream; (void)extra;
     if (!params) return 1;
+
+    if ((long)fn == 2) {
+        /* gemv_quant: (w, x, y, n_in, n_out, dtype, row_bytes) */
+        const unsigned char *w = *(const unsigned char **)params[0];
+        const float *x = *(const float **)params[1];
+        float *y = *(float **)params[2];
+        int n_in = *(const int *)params[3];
+        int n_out = *(const int *)params[4];
+        int dtype = *(const int *)params[5];
+        int row_bytes = *(const int *)params[6];
+        unsigned long rows_per_block = bx >= 64 ? bx / 64 : 1;
+        if ((unsigned long)gx * rows_per_block < (unsigned long)n_out) return 3;
+        float *row = (float *)malloc(sizeof(float) * (size_t)n_in);
+        if (!row) return 4;
+        fulcrum_stub_launch_count++;
+        fulcrum_stub_last_grid = (int)gx;
+        for (int r = 0; r < n_out; r++) {
+            const unsigned char *src = w + (size_t)r * row_bytes;
+            if (dtype == 8) {
+                dq_q8_0(src, row, n_in);
+            } else if (dtype == 14) {
+                dq_q6_k(src, row, n_in);
+            } else {
+                free(row);
+                return 5; /* заглушка знает только Q8_0/Q6_K: тест не должен врать */
+            }
+            float acc = 0.0f;
+            for (int i = 0; i < n_in; i++) acc += row[i] * x[i];
+            y[r] = acc;
+        }
+        free(row);
+        return HIP_SUCCESS;
+    }
 
     const float *w = *(const float **)params[0];
     const float *x = *(const float **)params[1];
