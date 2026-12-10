@@ -343,11 +343,20 @@ fn print_engine(p: &Plan) {
         out!("смесь:        нет — плотная FFN");
     }
     if f.n_linear_layers > 0 {
+        // Полных слоёв — за вычетом MTP: у него свой блок и свой KV, но в
+        // основном проходе он не считается. Иначе «30 линейных + 10 полных»
+        // читалось бы как «31 + 10».
+        let full = f.n_kv_layers.saturating_sub(f.n_mtp_layers);
         out!(
-            "гибрид:       KV на {} слоях, линейное внимание (DeltaNet) на {} — \
-             состояние {:.0} МиБ, KV на 32k токенов всего {:.2} ГиБ",
-            f.n_kv_layers,
+            "гибрид:       {} линейных (DeltaNet) + {} полных{} — состояние \
+             линейных {:.0} МиБ, KV на 32k токенов всего {:.2} ГиБ",
             f.n_linear_layers,
+            full,
+            if f.n_mtp_layers > 0 {
+                format!(" + MTP-блок ({})", f.n_mtp_layers)
+            } else {
+                String::new()
+            },
             f.linear_state_bytes as f64 / (1024.0 * 1024.0),
             gib(f.kv_bytes(32768, fulcrum_runtime::plan::KvDtype::F32))
         );
