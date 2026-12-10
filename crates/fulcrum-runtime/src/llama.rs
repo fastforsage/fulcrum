@@ -278,22 +278,9 @@ pub struct LayoutReport {
     pub verdict: Verdict,
 }
 
-/// Тензоры, которые нужны нашему графу (без префикса слоя).
-const LAYER_TENSORS: &[&str] = &[
-    "attn_norm.weight",
-    "ffn_norm.weight",
-    "attn_q.weight",
-    "attn_k.weight",
-    "attn_v.weight",
-    "attn_output.weight",
-];
-const DENSE_FFN: &[&str] = &["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"];
-const MOE_FFN: &[&str] = &[
-    "ffn_gate_inp.weight",
-    "ffn_gate_exps.weight",
-    "ffn_up_exps.weight",
-    "ffn_down_exps.weight",
-];
+/// Тензоры, которые нужны нашему графу, живут в `contract.rs`: там же они
+/// проверяются до загрузки, и второй список разошёлся бы с первым.
+use crate::contract::{DENSE_FFN, LAYER_TENSORS, MOE_FFN};
 
 /// Проверить раскладку файла, ничего не загружая.
 pub fn check_layout(g: &GgufFile) -> LayoutReport {
@@ -710,6 +697,11 @@ impl LlamaModel {
         data: ModelData,
         backend: Box<dyn Backend>,
     ) -> Result<LlamaModel, String> {
+        // Сначала контракт: он проверяет **все** требования разом, поэтому
+        // человек видит полный список проблем, а не по одной за перезапуск.
+        if let Some(err) = crate::contract::check_with_backend(g, backend.as_ref()).model_error() {
+            return Err(err);
+        }
         let cfg = LlamaConfig::from_gguf(g)?;
         let has = |name: &str| g.tensors.iter().any(|t| t.name == name);
         let mut layers = Vec::with_capacity(cfg.n_layers);

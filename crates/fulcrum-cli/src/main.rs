@@ -262,6 +262,9 @@ fn serve(args: Vec<String>) {
     }
 
     let engine = model.map(|path| {
+        if !report_contract(&path) {
+            std::process::exit(1);
+        }
         let backend = make_backend(kind, hsaco.as_deref(), vram_mb, threads);
         match fulcrum_server::Engine::open(std::path::Path::new(&path), backend, ctx) {
             Ok(e) => {
@@ -281,6 +284,27 @@ fn serve(args: Vec<String>) {
     if let Err(e) = fulcrum_server::serve(&bind, engine) {
         eprintln!("serve {bind}: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Сказать в stderr, что файлу нужно для нашего графа — до чтения весов.
+///
+/// Одна строка при удаче («архитектура, 12/12 параметров, подстановок нет»)
+/// и полный список препятствий при отказе: `load` дальше вернёт ту же
+/// диагностику, но в лог она попадает **до** многосекундного mmap весов.
+fn report_contract(path: &str) -> bool {
+    match fulcrum_runtime::contract::of_path(std::path::Path::new(path)) {
+        Ok(c) => {
+            let ok = c.ok();
+            for line in c.log_lines() {
+                eprintln!("{line}");
+            }
+            ok
+        }
+        Err(e) => {
+            eprintln!("шапка GGUF: {e}");
+            false
+        }
     }
 }
 
@@ -654,6 +678,9 @@ fn ppl(path: &str, args: Vec<String>) {
     }
 
     let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb, o.threads);
+    if !report_contract(path) {
+        std::process::exit(1);
+    }
     let t0 = std::time::Instant::now();
     let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
@@ -722,6 +749,9 @@ fn generate(path: &str, args: Vec<String>) {
     drop(g);
 
     let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb, o.threads);
+    if !report_contract(path) {
+        std::process::exit(1);
+    }
     let t0 = std::time::Instant::now();
     let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
@@ -923,6 +953,9 @@ fn logits(path: &str, ids: &str, tail: Vec<String>) {
         std::process::exit(2);
     }
     let backend = make_backend(o.backend, o.hsaco.as_deref(), o.vram_mb, o.threads);
+    if !report_contract(path) {
+        std::process::exit(1);
+    }
     let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
         Ok(m) => m,
         Err(e) => {

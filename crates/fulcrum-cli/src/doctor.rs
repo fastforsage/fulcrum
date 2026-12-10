@@ -401,6 +401,58 @@ pub fn model_check(path: &Path) -> Check {
     }
 }
 
+/// Контракт модели: хватает ли файлу параметров и тензоров для нашего графа.
+///
+/// Отдельная проверка от `model_check` намеренно: та отвечает «влезет ли»,
+/// эта — «чего не хватает». В `doctor --json` это разные строки, и по ним
+/// видно, чинить надо файл или железо.
+pub fn contract_check(path: &Path) -> Check {
+    let c = match fulcrum_runtime::contract::of_path(path) {
+        Ok(c) => c,
+        Err(e) => {
+            return Check::bad(
+                "контракт",
+                format!("шапка не прочиталась: {e}"),
+                "файл битый или это не GGUF: `fulcrum inspect FILE --check`",
+            )
+        }
+    };
+    match c.error() {
+        None => {
+            let defaults: Vec<String> = c
+                .defaulted()
+                .iter()
+                .map(|p| p.key.clone())
+                .collect();
+            let detail = if defaults.is_empty() {
+                format!("{} · всё задано явно", c.summary())
+            } else {
+                format!("{} · по умолчанию: {}", c.summary(), defaults.join(", "))
+            };
+            Check::ok("контракт", detail)
+        }
+        Some(err) => {
+            let summary = err.lines().next().unwrap_or("не подходит").to_string();
+            let missing: Vec<String> = c
+                .missing()
+                .iter()
+                .map(|p| p.key.clone())
+                .chain(c.missing_tensors().iter().map(|t| t.to_string()))
+                .take(6)
+                .collect();
+            Check::bad(
+                "контракт",
+                format!(
+                    "{}: {}",
+                    summary.trim_start_matches("файл не подходит движку: "),
+                    if missing.is_empty() { "см. причину".to_string() } else { missing.join(", ") }
+                ),
+                "полный список и подсказки: `fulcrum inspect FILE --check`",
+            )
+        }
+    }
+}
+
 /// Лимит `RLIMIT_MEMLOCK` процесса (КиБ) — для честного отчёта о `mlock`.
 pub fn memlock_limit_bytes() -> Option<u64> {
     #[repr(C)]
@@ -461,6 +513,7 @@ pub fn run_checks() -> Vec<Check> {
     ];
     if let Some(p) = std::env::var("FULCRUM_MODEL").ok().filter(|s| !s.trim().is_empty()) {
         checks.push(model_check(Path::new(&p)));
+        checks.push(contract_check(Path::new(&p)));
     }
     checks
 }

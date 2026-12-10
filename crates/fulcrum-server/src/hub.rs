@@ -188,6 +188,18 @@ impl Hub {
             resolve_threads(r.threads)
         ));
 
+        // Контракт модели читаем до загрузки: в журнале окажется полный список
+        // того, чего файлу не хватает для нашего графа, — а не одна строка
+        // ошибки после многосекундного чтения весов. Шапка читается мгновенно.
+        match fulcrum_runtime::contract::of_path(&path) {
+            Ok(c) => {
+                for line in c.log_lines() {
+                    self.log.push(line);
+                }
+            }
+            Err(e) => self.log.push(format!("шапка GGUF не прочитана: {e}")),
+        }
+
         let backend: Box<dyn fulcrum_runtime::backend::Backend> = match kind.as_str() {
             "hip" | "gpu" => hip_backend(r.vram_mb).map_err(|e| {
                 self.log.push(format!("ошибка GPU: {e}"));
