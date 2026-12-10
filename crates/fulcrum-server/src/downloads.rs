@@ -772,9 +772,9 @@ fn writable(dir: &Path) -> Result<(), String> {
 /// только для чтения, видно в `/proc/self/mountinfo`, владельца — в `stat`.
 fn diagnosis(dir: &Path) -> String {
     if is_read_only_mount(dir) {
-        return "Каталог смонтирован только для чтения. В docker-compose.gfx906.yml \
+        return "Каталог смонтирован только для чтения. В docker-compose.yml \
                 замените `:/models:ro` на `:/models:rw` и пересоздайте контейнер: \
-                `docker compose -f docker-compose.gfx906.yml up -d --force-recreate`."
+                `docker compose up -d --force-recreate`."
             .to_string();
     }
     let euid = libc_geteuid();
@@ -789,9 +789,9 @@ fn diagnosis(dir: &Path) -> String {
         // строки с ${...} держим отдельно: в format! фигурные скобки пришлось
         // бы экранировать, и текст команды перестаёт быть копируемым глазами
         const COMPOSE_USER: &str = "user: \"${PUID:-1000}:${PGID:-1000}\"";
-        const RUN_AS_ME: &str = "PUID=$(id -u) PGID=$(id -g) MODELS_DIR=/home/admin/models docker compose -f docker-compose.gfx906.yml up -d --force-recreate";
+        const RUN_AS_ME: &str = "PUID=$(id -u) PGID=$(id -g) MODELS_DIR=/home/admin/models docker compose up -d --force-recreate";
         format!(
-            "{hint} Проще всего — запустить контейнер под собой: в docker-compose.gfx906.yml \
+            "{hint} Проще всего — запустить контейнер под собой: в docker-compose.yml \
              уже есть `{COMPOSE_USER}`, поэтому достаточно передать ваши номера: \
              `{RUN_AS_ME}`. Либо один раз разрешить запись всем: `chmod 777 {}`.",
             dir.display()

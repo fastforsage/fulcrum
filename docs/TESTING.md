@@ -115,7 +115,7 @@ cargo test -p fulcrum-hip                             # HIP-обвязка + з�
 cargo test -p fulcrum-runtime --test backends         # паритет CPU↔CPU и CPU↔HIP
 cargo test -p fulcrum-server --test api               # HTTP-API генерации (E5)
 ./scripts/gpu-acceptance.sh model.gguf                # весь чек-лист на настоящей карте
-./scripts/tests/gfx906-up.sh                          # скрипт развёртывания на заглушке docker
+./scripts/tests/dockerfile-legacy.sh                  # Dockerfile без BuildKit-only инструкций
 ```
 
 GPU-тесты сами собирают поддельную `libamdhip64.so` (`gcc -shared -fPIC`, файл
@@ -125,7 +125,7 @@ GPU-тесты сами собирают поддельную `libamdhip64.so` (
 `describe()` и не проверяет ветку ошибки.
 
 CI (`.github/workflows/build.yml`) гоняет `cargo test --workspace --locked
---all-targets`, `bash -n` по всем скриптам + `scripts/tests/gfx906-up.sh`
+--all-targets`, `bash -n` по всем скриптам + `scripts/tests/dockerfile-legacy.sh`
 (подменяет `docker` заглушкой и проверяет, что скрипт собирает правильные
 команды, env-файл и не пересобирает готовый образ), затем
 `cargo build --release --locked` и smoke-проверку бинарника. Локально те же
@@ -327,7 +327,7 @@ python3 docs/tools/make_bpe_fixture.py --tokref /tmp/tokref --pre none --name bp
 | экзотические пре-токенизаторы BPE | `falcon`, `deepseek-coder`, SPM-в-BPE (`gemma4`) считаются gpt2-раскладкой; `bert` (wordpiece) отвергается | эталон llama.cpp на этих словарях: `docs/tools/make_bpe_fixture.py` умеет снимать id с любого `ggml-vocab-*.gguf` |
 | keep-alive, очередь запросов, батчинг, KV-кэш по префиксу | в прототипе API их нет (мьютекс + `Connection: close`) | гипотезы H-10…H-12 в [ROADMAP.md](ROADMAP.md); тесты появятся вместе с кодом |
 | отмена на настоящей карте | проверена только колбэком и вручную на CPU | гипотеза H-13: `rocm-smi` и VRAM через секунду после обрыва |
-| Docker-образ | smoke в `docker.yml` на каждый PR: запуск контейнера, `/health`, `/api/stats`, страница, `inspect` на отсутствующем файле, поиск `libamdhip64` (значит `dlopen` в образе жив); отдельная job `nodocker` собирает образ через `scripts/mkimage.py`, грузит его в докер и проверяет `/v1/completions` и SSE | демо-проверка «пользователь видит» — [DEMO.md](DEMO.md), развёртывание — [DEPLOY.md](DEPLOY.md) |
+| Docker-образ | `docker.yml` на каждый PR собирает стадию на минимальной glibc-базе: бинарь запускается, `devices` находит `libamdhip64` (dlopen жив), контейнер отвечает `/health`, `/api/stats`, страница, `inspect` на отсутствующем файле возвращает 1 | развёртывание — [DEPLOY.md](DEPLOY.md) |
 
 ---
 

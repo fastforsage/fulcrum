@@ -7,6 +7,23 @@
 
 ## [Unreleased]
 
+### Удалено
+
+- **Один образ, один стек: `gfx906`.** Убраны цели `runtime`/`tiny`/`ext` и
+  `builder-tiny` — они были источником постоянной путаницы («поднялся образ без
+  ROCm, GPU не виден», «контейнер называется `fulcrum-demo`», «статический
+  бинарь не умеет `dlopen`»). Теперь `Dockerfile` собирает `fulcrum:gfx906`
+  (ROCm и `.hsaco` внутри), `docker-compose.yml` — это и есть gfx906-стек
+  (`/dev/kfd`, `container_name: fulcrum`, `MODELS_DIR`/`MODEL_FILE`).
+- Убраны `docker-compose.gpu.yml`, `docker-compose.dockhand.yml`,
+  `docker-compose.gfx906.yml` (слит в `docker-compose.yml`),
+  `scripts/gfx906-up.sh`, `scripts/build-rocm-src.sh`, `scripts/mkimage.py`,
+  `scripts/dockerfile-prune.py`, `scripts/demo.sh`, `docker/rocm-hip-src.Dockerfile`,
+  `docs/DEMO.md`, `docs/ROCM-STACK.md` и их тесты: это были альтернативные пути
+  сборки, которые никто не проверял на железе.
+- CI: `docker.yml` — одна job вместо шести (стадия на минимальной базе + smoke
+  на каждый PR, реальный образ и push только по тегу `v*`).
+
 ### Исправлено
 
 - **«в /models 2 файла, но ни одного *.gguf» — теперь видно, что именно
