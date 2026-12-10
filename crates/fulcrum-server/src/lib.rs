@@ -19,6 +19,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
 pub mod analyze;
+pub mod downloads;
 pub mod hub;
 pub mod engine;
 
@@ -149,6 +150,16 @@ input[type=number]{width:104px}
 select{max-width:320px}
 .err{color:var(--bad);font-size:13px;margin-top:10px}
 .hint{color:var(--mut);font-size:12.5px;margin-top:10px}
+.dl{border:1px solid var(--line);border-radius:11px;padding:11px 13px;margin:8px 0;background:#0c0e12}
+.dl-h{display:flex;justify-content:space-between;gap:10px;align-items:baseline;flex-wrap:wrap}
+.dl-h b{font-size:13.5px;font-weight:600}
+.dl-note{color:var(--mut);font-size:11.5px;white-space:nowrap}
+.dl-why{color:var(--mut);font-size:12.5px;margin-top:3px}
+.dl-f{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.dl-meta{color:var(--mut);font-size:12px;font-variant-numeric:tabular-nums}
+.dl-meta.bad{color:var(--bad)}
+.dl-acts{display:flex;gap:8px}
+.dl button{font:12.5px inherit;padding:5px 11px;border-radius:8px}
 #logbox{height:52vh;overflow:auto;white-space:pre-wrap;word-break:break-word;font:12.5px/1.55 ui-monospace,monospace}
 .big{font-size:30px;font-weight:650;font-variant-numeric:tabular-nums}
 .mini{color:var(--mut);font-size:12px}
@@ -223,6 +234,19 @@ select{max-width:320px}
   </div>
   <div class="err" id="m-err"></div>
   <p class="hint">Загрузка синхронная: пока идёт — страница ждёт. Прогресс и итог пишутся в «журнал».</p>
+ </section>
+
+ <section class="card">
+  <h2>Скачать модель</h2>
+  <p class="sub">Прямо с Hugging Face в каталог моделей (<span class="mono" id="dl-dir">…</span>). Прогресс виден сразу: сервер качает в фоне, файл появляется в списке выше, когда готов.</p>
+  <div class="fields">
+   <label style="flex:1">репозиторий<input id="dl-repo" placeholder="bartowski/Qwen2.5-7B-Instruct-GGUF" style="width:100%"></label>
+   <label style="flex:1">файл<input id="dl-file" placeholder="пусто — подберём Q4_K_M" style="width:100%"></label>
+   <label>&nbsp;<button class="ghost" id="dl-custom">Скачать указанное</button></label>
+  </div>
+  <div class="err" id="dl-err"></div>
+  <div id="dl-list">…</div>
+  <p class="hint" id="dl-hint"></p>
  </section>
 </div>
 
@@ -426,6 +450,102 @@ $("m-unload").onclick=async()=>{
   await info_load();
  }catch(e){o.className="status bad";o.textContent="нет ответа: "+e}
 };
+
+// ---- скачивание моделей ----
+const gb=b=>b?(b/2**30).toFixed(2)+" ГиБ":"—";
+const mbps=v=>!v?"—":(v/1048576).toFixed(1)+" МБ/с";
+const eta=s=>{
+ if(!s)return"—";
+ const h=Math.floor(s/3600),m=Math.round(s%3600/60);
+ return h?`${h} ч ${m} мин`:`${Math.max(1,m)} мин`;
+};
+const ST={queued:"в очереди",running:"качается",done:"готово",failed:"ошибка",cancelled:"отменено"};
+let dlTimer=null,dlSeenDone="";
+function dlStats(j){
+ const st=ST[j.state]||j.state;
+ if(j.state==="running"||j.state==="queued"){
+  return `<span>${j.percent.toFixed(0)}% · ${gb(j.done)}${j.total?" из "+gb(j.total):""}${j.speed_bps?" · "+mbps(j.speed_bps):""}${j.eta_s?" · осталось "+eta(j.eta_s):""}</span>`;
+ }
+ if(j.state==="done")return `<span>готово · ${gb(j.total)}</span>`;
+ if(j.state==="failed")return `<span class="bad">${esc(j.error||"ошибка")}</span>`;
+ return `<span>${esc(st)}</span>`;
+}
+function dlBar(j){
+ const p=j.state==="done"?100:Math.max(2,j.percent||0);
+ const cls=j.state==="failed"?"bar r":j.state==="done"?"bar":"bar w";
+ return `<div class="${cls}"><i style="width:${p}%"></i></div>`;
+}
+function dlRow(o){ // o: {title,why,note,present,job,id?}
+ const j=o.job;
+ let acts="";
+ if(j&&!["done","failed","cancelled"].includes(j.state))
+  acts=`<button class="danger" data-act="cancel" data-key="${esc(j.key)}">отмена</button>`;
+ else if(j)
+  acts=`<button class="ghost" data-act="forget" data-key="${esc(j.key)}">убрать</button>`;
+ else if(o.present)
+  acts=`<span class="status ok">уже в каталоге</span>`;
+ else if(o.id)
+  acts=`<button class="pri" data-act="start" data-id="${esc(o.id)}">Скачать</button>`;
+ const meta=j?dlStats(j):(o.present?"файл на месте":gb(o.bytes));
+ return `<div class="dl">
+  <div class="dl-h"><b>${esc(o.title)}</b><span class="dl-note">${esc(o.note||"")}</span></div>
+  ${o.why?`<div class="dl-why">${esc(o.why)}</div>`:""}
+  ${j?dlBar(j):""}
+  <div class="dl-f"><span class="dl-meta${j&&j.state==="failed"?" bad":""}">${meta}</span>
+   <span class="dl-acts">${acts}</span></div>
+ </div>`;
+}
+async function loadDownloads(){
+ try{
+  const j=await(await fetch("/api/downloads")).json();
+  $("dl-dir").textContent=j.dir||"";
+  const bits=[];
+  if(!j.curl)bits.push("на сервере нет curl — скачивание недоступно (поставьте curl в систему)");
+  if(!j.writable)bits.push("каталог моделей только для чтения: в compose нужно `:/models:rw`, а не `:ro`");
+  bits.push(j.token?`токен HF найден (${j.token_source})`:"токена HF нет — закрытые репозитории (Llama) ответят 403: задайте HF_TOKEN или сделайте `hf auth login` в контейнере");
+  $("dl-hint").textContent=bits.join(" · ");
+  const items=(j.items||[]).map(dlRow);
+  const custom=(j.custom||[]).map(x=>dlRow({title:x.title||x.repo,why:"ваш репозиторий",note:x.file||"",job:x}));
+  $("dl-list").innerHTML=items.join("")+(custom.length?`<div class="dl-h" style="margin-top:14px"><b>свои репозитории</b></div>`+custom.join(""):"");
+  const active=(j.items||[]).some(i=>i.job&&!["done","failed","cancelled"].includes(i.job.state))
+   ||(j.custom||[]).some(x=>!["done","failed","cancelled"].includes(x.state));
+  // новая готовая загрузка → обновить список файлов и карточку модели
+  const doneKey=(j.items||[]).filter(i=>i.job&&i.job.state==="done").map(i=>i.job.key).join(",")
+   +"|"+(j.custom||[]).filter(x=>x.state==="done").map(x=>x.key).join(",");
+  if(doneKey!==dlSeenDone&&doneKey.replace(/\|/g,"")!==""){
+   dlSeenDone=doneKey;loadModels();
+  }
+  clearTimeout(dlTimer);dlTimer=setTimeout(loadDownloads,active?800:5000);
+ }catch(e){
+  $("dl-err").textContent="нет связи: "+e;
+  clearTimeout(dlTimer);dlTimer=setTimeout(loadDownloads,5000);
+ }
+}
+async function dlPost(url){
+ $("dl-err").textContent="";
+ try{
+  const r=await fetch(url,{method:"POST"});
+  const j=await r.json();
+  if(!j.ok)$("dl-err").textContent=j.error||("HTTP "+r.status);
+  await loadDownloads();
+ }catch(e){$("dl-err").textContent="нет ответа: "+e}
+}
+$("dl-list").addEventListener("click",ev=>{
+ const b=ev.target.closest("button[data-act]");
+ if(!b)return;
+ const act=b.dataset.act;
+ if(act==="start")dlPost("/api/downloads/start?id="+encodeURIComponent(b.dataset.id));
+ else if(act==="cancel")dlPost("/api/downloads/cancel?key="+encodeURIComponent(b.dataset.key));
+ else if(act==="forget")dlPost("/api/downloads/cancel?key="+encodeURIComponent(b.dataset.key));
+});
+$("dl-custom").onclick=()=>{
+ const repo=$("dl-repo").value.trim(),file=$("dl-file").value.trim();
+ if(!repo){$("dl-err").textContent="укажите репозиторий в виде owner/name";return}
+ const q=new URLSearchParams({repo});
+ if(file)q.set("file",file);
+ dlPost("/api/downloads/start?"+q);
+};
+loadDownloads();
 
 // ---- бенчмарк ----
 $("b-go").onclick=async()=>{
@@ -915,6 +1035,14 @@ pub fn handle_hub(stream: &mut TcpStream, hub: &Hub, key: Option<&str>) -> io::R
             &stats_json_with(&collect_sys(), engine),
         ),
         (_, "/health") => respond(stream, "200 OK", "application/json", "{\"ok\":true}"),
+        (_, "/api/downloads") => respond(
+            stream,
+            "200 OK",
+            "application/json; charset=utf-8",
+            &hub.downloads.json(),
+        ),
+        ("POST", "/api/downloads/start") => download_start(stream, hub, &req),
+        ("POST", "/api/downloads/cancel") => download_cancel(stream, hub, &req),
         (_, "/api/models") => respond(
             stream,
             "200 OK",
@@ -987,6 +1115,82 @@ fn model_load(stream: &mut TcpStream, hub: &Hub, req: &Request) -> io::Result<()
             respond(stream, "400 Bad Request", "application/json; charset=utf-8", &body)
         }
     }
+}
+
+/// `POST /api/downloads/start?id=…` или `?repo=owner/name&file=…` — начать загрузку.
+///
+/// Прогресс не ждём: `curl` крутится в своём потоке, страница опрашивает
+/// `GET /api/downloads`. Так соединение не висит минуты на 18-гигабайтном файле.
+fn download_start(stream: &mut TcpStream, hub: &Hub, req: &Request) -> io::Result<()> {
+    let q = parse_query(&req.query);
+    let get = |k: &str| {
+        q.iter()
+            .find(|(k2, _)| k2 == k)
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_default()
+    };
+    let id = get("id");
+    let (code, body) = if !id.is_empty() {
+        match hub.downloads.start_item(&id) {
+            Ok(key) => (200, format!("{{\"ok\":true,\"key\":\"{}\"}}", engine::json_escape(&key))),
+            Err((code, msg)) => (
+                code,
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", engine::json_escape(&msg)),
+            ),
+        }
+    } else {
+        match hub.downloads.start_custom(&get("repo"), &get("file")) {
+            Ok(key) => (200, format!("{{\"ok\":true,\"key\":\"{}\"}}", engine::json_escape(&key))),
+            Err((code, msg)) => (
+                code,
+                format!("{{\"ok\":false,\"error\":\"{}\"}}", engine::json_escape(&msg)),
+            ),
+        }
+    };
+    let status = match code {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        404 => "404 Not Found",
+        409 => "409 Conflict",
+        503 => "503 Service Unavailable",
+        _ => "500 Internal Server Error",
+    };
+    respond(stream, status, "application/json; charset=utf-8", &body)
+}
+
+/// `POST /api/downloads/cancel?key=…` — отменить загрузку или убрать запись.
+fn download_cancel(stream: &mut TcpStream, hub: &Hub, req: &Request) -> io::Result<()> {
+    let q = parse_query(&req.query);
+    let key = q
+        .iter()
+        .find(|(k, _)| k == "key")
+        .map(|(_, v)| v.trim().to_string())
+        .unwrap_or_default();
+    if key.is_empty() {
+        return respond(
+            stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"не указан `key` загрузки\"}",
+        );
+    }
+    let (code, body) = match hub.downloads.cancel(&key) {
+        Ok(cancelled) => (
+            200,
+            format!("{{\"ok\":true,\"cancelled\":{cancelled}}}"),
+        ),
+        Err((code, msg)) => (
+            code,
+            format!("{{\"ok\":false,\"error\":\"{}\"}}", engine::json_escape(&msg)),
+        ),
+    };
+    let status = match code {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        404 => "404 Not Found",
+        _ => "500 Internal Server Error",
+    };
+    respond(stream, status, "application/json; charset=utf-8", &body)
 }
 
 /// `GET /api/bench?n=128&prompt=…` — честный замер на загруженной модели.

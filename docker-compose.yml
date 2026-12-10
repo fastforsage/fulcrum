@@ -31,8 +31,9 @@ services:
     volumes:
       # метрики GPU/VRAM (amdgpu)
       - /sys/class/drm:/sys/class/drm:ro
-      # модели — только чтение; положите .gguf в ./models
-      - ./models:/models:ro
+      # модели: сюда кладут .gguf и сюда же пишет страница («Скачать модель»),
+      # поэтому rw. Нужен только чтение — верните :ro, скачивание откажет с подсказкой.
+      - ./models:/models:rw
     read_only: true
     tmpfs:
       - /tmp
