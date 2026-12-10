@@ -416,6 +416,12 @@ pub struct Stats {
     pub staging: u64,
     /// Байт, уехавших по PCIe при загрузке весов.
     pub upload_bytes: u64,
+    /// Сколько байт весов всего прочитали GEMV (включая попадания в VRAM).
+    ///
+    /// Вместе с `upload_bytes` даёт `f` — долю весов, которая на токен
+    /// приезжает с хоста. Это главная величина для скорости: при `f = 0.8`
+    /// никакие оптимизации ядра уже не помогают.
+    pub read_bytes: u64,
     /// Миллисекунды: деквант+загрузка весов, запуск ядра, обмен x/y.
     pub ms_upload: f64,
     pub ms_kernel: f64,
@@ -452,6 +458,17 @@ impl Stats {
             self.ms_kernel,
             self.ms_copy
         );
+        // Попадания и `f`: без них «5 ток/с» не отличить от «ядро медленное».
+        let calls = self.hits + self.loads + self.staging;
+        if calls > 0 {
+            let hit = self.hits as f64 * 100.0 / calls as f64;
+            let f = self.upload_bytes as f64 / self.read_bytes.max(1) as f64;
+            out.push_str(&format!(
+                " · попаданий {hit:.0}% · с хоста {:.2} ГБ из {:.2} ГБ (f={f:.2})",
+                self.upload_bytes as f64 / (1u64 << 30) as f64,
+                self.read_bytes as f64 / (1u64 << 30) as f64
+            ));
+        }
         if self.quant_gemv > 0 {
             out.push_str(&format!(
                 " · квантованных GEMV {} (веса в VRAM без раздувания в f32)",
@@ -888,6 +905,7 @@ impl HipBackend {
 
         if let Ok(mut st) = self.stats.lock() {
             st.gemv += 1;
+            st.read_bytes += g.rows.len() as u64;
             if cached {
                 st.hits += 1;
             } else {
@@ -952,8 +970,10 @@ impl HipBackend {
         let mut fresh = 0usize;
         let mut hits = 0usize;
         let mut upload_bytes = 0usize;
+        let mut read_bytes = 0usize;
         for j in jobs.iter() {
             let g = &j.g;
+            read_bytes += g.rows.len();
             let key: Key = (g.rows.as_ptr() as usize, g.rows.len(), g.dtype as u32);
             match cache.get(&key) {
                 Some(buf) => {
@@ -1134,6 +1154,7 @@ impl HipBackend {
             st.hits += hits as u64;
             st.loads += fresh as u64;
             st.upload_bytes += upload_bytes as u64;
+            st.read_bytes += read_bytes as u64;
             st.ms_upload += ms_load;
             st.ms_kernel += ms_kernel;
             st.ms_copy += ms_copy;
@@ -1148,6 +1169,43 @@ impl HipBackend {
         }
         Ok(())
     }
+}
+
+/// Замер шины хост ↔ карта: сколько ГБ/с реально даёт H2D и D2H.
+///
+/// Зачем: на скорости токена доля `f` (какая часть весов на токен приезжает с
+/// хоста — см. `Stats::read_bytes`) умножается именно на эту скорость. Без
+/// замера приходится предполагать, а предположение вдвое меняет прогноз:
+/// при 12 ГБ/с 0.8 ГБ с хоста — это 69 мс, при 6 ГБ/с — уже 140 мс.
+///
+/// Копия идёт на закреплённой памяти и в один поток устройства: это ровно тот
+/// путь, каким едут веса на горячем пути (`copy_h2d_at`).
+pub fn transfer_gbs(hip: &Hip, mb: usize, iters: usize) -> Result<(f64, f64), String> {
+    let bytes = mb.max(1) * (1 << 20);
+    let iters = iters.max(1);
+    let dst = hip.alloc(bytes).map_err(|e| e.to_string())?;
+    let mut host = hip.pinned(bytes).map_err(|e| e.to_string())?;
+    for (i, b) in host.as_mut_slice().iter_mut().enumerate() {
+        *b = (i & 0x7F) as u8;
+    }
+    // Прогрев: первый запуск тянет за собой создание контекста и таблиц.
+    hip.copy_h2d(&dst, host.as_slice()).map_err(|e| e.to_string())?;
+    hip.sync().map_err(|e| e.to_string())?;
+
+    let t = Instant::now();
+    for _ in 0..iters {
+        hip.copy_h2d(&dst, host.as_slice()).map_err(|e| e.to_string())?;
+    }
+    hip.sync().map_err(|e| e.to_string())?;
+    let h2d = (bytes * iters) as f64 / t.elapsed().as_secs_f64() / 1e9;
+
+    let t = Instant::now();
+    for _ in 0..iters {
+        hip.copy_d2h(host.as_mut_slice(), &dst).map_err(|e| e.to_string())?;
+    }
+    hip.sync().map_err(|e| e.to_string())?;
+    let d2h = (bytes * iters) as f64 / t.elapsed().as_secs_f64() / 1e9;
+    Ok((h2d, d2h))
 }
 
 /// Упакованный q8_1 для int8-ядра: `[int8 q[n]] [f32 d[n/32]] [f32 s[n/32]]`.
@@ -1693,6 +1751,28 @@ mod tests {
         // без стейджинга — без паники на «нет матриц»
         let clean = Stats { staging: 0, ..Stats::default() };
         assert!(!clean.line().contains("FULCRUM_VRAM_MB"));
+    }
+
+    /// Строка профиля обязана называть `f` — долю весов с хоста: по ней видно,
+    /// упёрлись мы в шину (f велик) или в ядро (f мал). Без этого «5 ток/с»
+    /// лечится наугад.
+    #[test]
+    fn stats_line_reports_host_fraction() {
+        let s = Stats {
+            gemv: 100,
+            hits: 40,
+            loads: 60,
+            staging: 0,
+            read_bytes: 1024,
+            upload_bytes: 768,
+            ..Stats::default()
+        };
+        let line = s.line();
+        assert!(line.contains("попаданий 40%"), "{line}");
+        assert!(line.contains("f=0.75"), "{line}");
+        // ничего не читали — не делим на ноль и не врём про попадания
+        let empty = Stats::default();
+        assert!(!empty.line().contains("f="), "{}", empty.line());
     }
 
     #[test]

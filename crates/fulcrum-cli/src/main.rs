@@ -637,6 +637,38 @@ fn bench_quant(
     }
 }
 
+/// `fulcrum bench --pcie` — сколько ГБ/с реально идёт хост ↔ карта.
+///
+/// Это второй вход в модель скорости: время токена ≈ «веса из VRAM» +
+/// `f` · «все веса» / эта скорость (см. docs/DECODE-PLAN.md §1). Ядра для
+/// замера не нужны, поэтому .hsaco здесь не требуется.
+fn bench_pcie(size: usize, iters: Option<usize>) {
+    let hip = match fulcrum_hip::Hip::load() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("ошибка GPU: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mb = size.clamp(16, 512);
+    let iters = iters.unwrap_or(10).clamp(1, 200);
+    match fulcrum_runtime::hip::transfer_gbs(&hip, mb, iters) {
+        Ok((h2d, d2h)) => {
+            out!("шина: {mb} МБ × {iters} · H2D {h2d:.1} ГБ/с · D2H {d2h:.1} ГБ/с");
+            out!(
+                "токен ≈ 11 мс (1 ГБ весов из VRAM) + f · 1 ГБ / {h2d:.1} ГБ/с: \
+                 при f=0.8 — {:.0} мс, при f=0.15 — {:.0} мс",
+                1000.0 * 0.8 / h2d,
+                1000.0 * 0.15 / h2d
+            );
+        }
+        Err(e) => {
+            eprintln!("ошибка шины: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn make_backend(
     kind: BackendKind,
     hsaco: Option<&str>,
@@ -738,6 +770,7 @@ fn bench(args: Vec<String>) {
     let mut iters: Option<usize> = None;
     let mut threads: Option<usize> = None;
     let mut quant: Option<String> = None;
+    let mut pcie = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -749,6 +782,7 @@ fn bench(args: Vec<String>) {
                 }
             }
             "--hsaco" => hsaco = it.next(),
+            "--pcie" | "--transfer" => pcie = true,
             "--quant" | "-q" => quant = it.next(),
             "--size" | "-s" => size = it.next().and_then(|v| v.parse().ok()).unwrap_or(size),
             "--iters" => iters = it.next().and_then(|v| v.parse().ok()),
@@ -762,6 +796,11 @@ fn bench(args: Vec<String>) {
     if size < 64 || size > 16384 {
         eprintln!("bench: размер должен быть 64…16384 (получено {size})");
         std::process::exit(2);
+    }
+
+    if pcie {
+        bench_pcie(size, iters);
+        return;
     }
 
     if let Some(q) = quant.as_deref() {
