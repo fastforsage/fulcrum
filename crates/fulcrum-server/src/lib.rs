@@ -500,7 +500,7 @@ async function loadDownloads(){
   const j=await(await fetch("/api/downloads")).json();
   $("dl-dir").textContent=j.dir||"";
   const bits=[];
-  if(!j.curl)bits.push("на сервере нет curl — скачивание недоступно (поставьте curl в систему)");
+  if(!j.curl)bits.push("на сервере нет curl — скачивание недоступно: поставьте curl + ca-certificates в образ (apt-get install -y curl ca-certificates / apk add curl ca-certificates) и перезапустите контейнер; официальные образы fulcrum ставят их сами");
   if(!j.writable)bits.push("каталог моделей только для чтения: в compose нужно `:/models:rw`, а не `:ro`");
   bits.push(j.token?`токен HF найден (${j.token_source})`:"токена HF нет — закрытые репозитории (Llama) ответят 403: задайте HF_TOKEN или сделайте `hf auth login` в контейнере");
   $("dl-hint").textContent=bits.join(" · ");

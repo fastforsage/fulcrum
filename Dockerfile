@@ -82,7 +82,9 @@ LABEL org.opencontainers.image.title="fulcrum-tiny" \
       org.opencontainers.image.source="https://github.com/fastforsage/fulcrum" \
       org.opencontainers.image.licenses="MIT"
 
-RUN adduser -D -H -h /tmp -u 10001 fulcrum \
+# curl нужен странице «Скачать модель» (бинарь статический, но HTTPS тянет curl).
+RUN apk add --no-cache curl ca-certificates \
+ && adduser -D -H -h /tmp -u 10001 fulcrum \
  && mkdir -p /models \
  && chown fulcrum:fulcrum /models
 
@@ -115,6 +117,22 @@ LABEL org.opencontainers.image.title="fulcrum-ext" \
 # Базу не трогаем: она может быть минимальной. Нужны только каталог под модели
 # и $HOME на запись — ROCm кладёт кэш ядер именно туда.
 RUN mkdir -p /models && chmod 1777 /models
+
+# curl ставим best-effort: база может быть любой (debian, ubuntu, alpine, rhel…).
+# Не поставилось — образ работает, но «Скачать модель» честно ответит 503.
+RUN set -eu; \
+    if [ "$(id -u)" != "0" ]; then \
+        echo "база запускается не от root — curl не ставим; поставьте его в базу сами" >&2; \
+    elif command -v apt-get >/dev/null 2>&1; then \
+        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+        && rm -rf /var/lib/apt/lists/*; \
+    elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl ca-certificates; \
+    elif command -v dnf >/dev/null 2>&1; then dnf install -y curl ca-certificates && dnf clean all; \
+    elif command -v microdnf >/dev/null 2>&1; then microdnf install -y curl ca-certificates; \
+    elif command -v yum >/dev/null 2>&1; then yum install -y curl ca-certificates; \
+    else echo "в базе нет пакетного менеджера — curl не поставлен" >&2; fi; \
+    if command -v curl >/dev/null 2>&1; then echo "curl: $(curl --version | head -1)"; \
+    else echo "ВНИМАНИЕ: curl нет — скачивание моделей со страницы будет недоступно" >&2; fi
 
 COPY --from=builder /usr/local/bin/fulcrum /usr/local/bin/fulcrum
 
@@ -195,6 +213,18 @@ RUN set -eu; \
     fi; \
     chmod 0644 /usr/local/lib/fulcrum/gemv_f32.hsaco 2>/dev/null || true
 
+# curl — для страницы «Скачать модель»; в базах ROCm его обычно нет.
+RUN set -eu; \
+    if [ "$(id -u)" != "0" ]; then \
+        echo "база не root — curl не ставим; поставьте его в базу сами" >&2; \
+    elif command -v apt-get >/dev/null 2>&1; then \
+        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+        && rm -rf /var/lib/apt/lists/*; \
+    elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl ca-certificates; \
+    elif command -v dnf >/dev/null 2>&1; then dnf install -y curl ca-certificates && dnf clean all; \
+    else echo "пакетного менеджера нет — curl не поставлен" >&2; fi; \
+    command -v curl >/dev/null 2>&1 || echo "ВНИМАНИЕ: curl нет — скачивание моделей недоступно" >&2
+
 ENV FULCRUM_BIND=0.0.0.0:8090 \
     FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so \
     FULCRUM_HSACO=/usr/local/lib/fulcrum/gemv_f32.hsaco \
@@ -223,9 +253,11 @@ LABEL org.opencontainers.image.title="fulcrum" \
 # libstdc++/libelf/libnuma/libdrm — зависимости `libamdhip64.so`, которую
 # монтируют с хоста для `--backend hip`. Без них `dlopen` падает на «cannot
 # open shared object file», и это выглядит как поломка движка, а не образа.
+# curl + ca-certificates — для страницы «Скачать модель»: TLS делает curl,
+# своих HTTP-крейтов у сервера нет (см. crates/fulcrum-server/src/downloads.rs).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      libstdc++6 libelf1 libnuma1 libdrm2 \
+      libstdc++6 libelf1 libnuma1 libdrm2 curl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 10001 fulcrum \
  && useradd -u 10001 -g fulcrum -M -d /tmp -s /usr/sbin/nologin fulcrum \
