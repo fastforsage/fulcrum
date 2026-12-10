@@ -252,6 +252,11 @@ fn rejects_architecture_with_different_graph() {
         ("deepseek2", "MLA"),
         ("phi3", "Phi"),
         ("falcon", "FFN"),
+        // Qwen3.5/3-Next — гибрид: линейное внимание (delta net) в большинстве
+        // слоёв. Имя обязано объяснять это, а не «считаем по раскладке».
+        ("qwen35", "delta net"),
+        ("qwen35moe", "delta net"),
+        ("qwen3next", "delta net"),
     ] {
         let path = GgufBuilder::new()
             .meta("general.architecture", MetaVal::Str(arch.into()))

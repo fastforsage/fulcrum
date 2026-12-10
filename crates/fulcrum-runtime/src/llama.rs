@@ -56,7 +56,7 @@ pub struct LlamaConfig {
 /// раскладка FFN. Всё остальное проверяем по тензорам.
 /// Имена, которые точно считаются нашей раскладкой (llama-семейство).
 pub const KNOWN_ARCHS: &[&str] = &[
-    "llama", "mistral", "mixtral", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen3next",
+    "llama", "mistral", "mixtral", "qwen2", "qwen2moe", "qwen3", "qwen3moe",
     "yi", "tinyllama", "stablelm", "smollm",
 ];
 
@@ -107,6 +107,17 @@ pub fn unsupported_arch(arch: &str) -> Option<&'static str> {
     }
     if hit("lfm") {
         return Some("у LFM2 свёрточные слои и другой граф внимания");
+    }
+    // Гибриды Qwen: большинство слоёв — линейное внимание (gated delta net),
+    // полное — раз в N слоёв, плюс гейт на выходе внимания. Это не «другая
+    // раскладка», а другая формула: ни один тензор `attn_q/k/v` в линейных
+    // слоях не значит того же, что в llama.
+    if hit("qwen3next") || hit("qwen35") || hit("qwen4") {
+        return Some(
+            "гибридное внимание: линейные слои gated delta net (состояние вместо KV) и \
+             полное внимание раз в несколько слоёв — нужен отдельный граф, его в движке \
+             пока нет",
+        );
     }
     if hit("bert") || hit("nomic") || hit("jina") {
         return Some("энкодер без авторегрессионного выхода");
