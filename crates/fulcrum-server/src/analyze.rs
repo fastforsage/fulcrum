@@ -47,13 +47,7 @@ pub fn models_json(dir: &Path) -> String {
         .map(|(n, s)| format!("{{\"name\":\"{}\",\"bytes\":{s}}}", json_escape(n)))
         .collect();
     let hint = if found.is_empty() {
-        format!(
-            ",\"hint\":\"{}\"",
-            json_escape(&format!(
-                "в {} нет *.gguf: смонтируйте каталог с моделями (`-v $PWD:/models:ro`)",
-                dir.display()
-            ))
-        )
+        format!(",\"hint\":\"{}\"", json_escape(&empty_hint(dir)))
     } else {
         String::new()
     };
@@ -61,6 +55,48 @@ pub fn models_json(dir: &Path) -> String {
         "{{\"dir\":\"{}\",\"models\":[{}]{hint}}}",
         json_escape(&dir.display().to_string()),
         items.join(",")
+    )
+}
+
+/// Подсказка, когда моделей не нашлось: что именно мы смотрим и что с этим делать.
+///
+/// Три частые причины, и все три надо назвать по отдельности: каталога нет,
+/// каталог есть но пуст, каталог есть и в нём файлы — только не `.gguf`
+/// (например, смонтировали не тот каталог). И главное: путь `/models` — это
+/// путь **внутри контейнера**, слева в `-v` должен стоять хостовый каталог.
+fn empty_hint(dir: &Path) -> String {
+    let entries: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+                .take(40)
+                .collect()
+        })
+        .unwrap_or_default();
+    let what = if !dir.exists() {
+        format!("каталога {} в контейнере нет", dir.display())
+    } else if entries.is_empty() {
+        format!("{} пуст", dir.display())
+    } else {
+        format!(
+            "в {} {} файл(ов), но ни одного *.gguf",
+            dir.display(),
+            entries.len()
+        )
+    };
+    let from = match std::env::var("FULCRUM_MODELS_DIR") {
+        Ok(v) if !v.is_empty() => format!("путь задан в FULCRUM_MODELS_DIR={v}"),
+        _ => "FULCRUM_MODELS_DIR не задан, поэтому берём /models".to_string(),
+    };
+    format!(
+        "{what} ({from}). {} — это каталог ВНУТРИ контейнера: смонтируйте в него каталог \
+         с моделями с хоста, `-v <каталог на хосте>:{}:rw` (слева — хостовый путь, там где \
+         лежат .gguf; справа — то, что видит контейнер), и проверьте: `docker exec <имя> \
+         ls {}`. Другой каталог внутри контейнера задаётся `-e FULCRUM_MODELS_DIR=...`. \
+         Или просто скачайте нужную модель на этой же странице — «Скачать модель».",
+        dir.display(),
+        dir.display(),
+        dir.display()
     )
 }
 
@@ -200,7 +236,27 @@ mod tests {
         let d = tmpdir("empty");
         let j = models_json(&d);
         assert!(j.contains("\"models\":[]"), "{j}");
-        assert!(j.contains("нет *.gguf"), "{j}");
+        assert!(j.contains("пуст"), "говорим прямо, что каталог пуст: {j}");
+        assert!(
+            j.contains("внутри контейнера"),
+            "`/models` — путь внутри контейнера, это и надо объяснить: {j}"
+        );
+        assert!(j.contains("-v "), "подсказываем монтирование: {j}");
+        assert!(
+            !j.contains("$PWD") && !j.contains("PWD"),
+            "в `docker run -v` слева хостовый путь, а `$PWD` — это загадка для читателя: {j}"
+        );
+        assert!(j.contains("docker exec"), "как проверить, что видит контейнер: {j}");
+
+        // каталога нет вовсе — это другой диагноз, и назван он должен быть иначе
+        let gone = d.join("nope");
+        let j = models_json(&gone);
+        assert!(j.contains("нет") && !j.contains("пуст"), "{j}");
+
+        // смонтировали не тот каталог: файлы есть, но не модели
+        std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        let j = models_json(&d);
+        assert!(j.contains("ни одного *.gguf") && j.contains("1 файл"), "{j}");
     }
 
     #[test]
