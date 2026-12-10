@@ -202,6 +202,20 @@ FULCRUM_HIP_MODULE=target/hip/gemv_f32.hsaco \
 | `--hsaco FILE` | путь к HSACO-модулю (важнее `FULCRUM_HSACO`/`FULCRUM_HIP_MODULE`) |
 | `--vram-mb N` | бюджет VRAM под веса: по умолчанию 6/7 от **свободной** VRAM; `FULCRUM_VRAM_MB` |
 
+Первый запуск 35B-файла на 16-гигабайтной карте (22 ГиБ весов, гибрид
+`qwen35moe`):
+
+```bash
+# ядро собирается на хосте, контейнер видит его через /models
+./scripts/build-hip.sh && cp target/hip/gemv_f32.hsaco models/
+docker exec fulcrum fulcrum inspect /models/model.gguf --check   # до весов
+docker exec fulcrum fulcrum generate /models/model.gguf "Привет" \
+  --backend hip --hsaco /models/gemv_f32.hsaco --vram-mb 13000 --n 8
+```
+
+`--vram-mb` берётся от реально свободной VRAM минус ~1 ГиБ под контекст: всё,
+что не осело, едет по PCIe на каждом токене.
+
 Бюджет — это не «сколько весит модель», а сколько весов осядет в VRAM. Что не
 осело, перекачивается по PCIe на каждом токене (`staging` в строке профиля):
 корректно, но медленно. На 16-гигабайтной карте 22-гигабайтный файл целиком не
