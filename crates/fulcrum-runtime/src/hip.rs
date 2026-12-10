@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fulcrum_gguf::DType;
-use fulcrum_hip::{Buffer, DeviceInfo, Hip, Kernel, Module};
+use fulcrum_hip::{Buffer, DeviceInfo, Hip, HipStream, Kernel, Module, PinnedHost};
 
 use crate::backend::{dequant_row, dequant_supported, Backend, Gemv};
 
@@ -35,6 +35,12 @@ use crate::backend::{dequant_row, dequant_supported, Backend, Gemv};
 pub const KERNEL_NAME: &str = "gemv_f32";
 /// Ядро для квантованных весов (тот же модуль, другое имя).
 pub const KERNEL_QUANT: &str = "gemv_quant";
+/// То же ядро, но `x` сначала кладётся в LDS: глобальных чтений `x` в 7 раз
+/// больше, чем весов, и все они шли в L2 (см. комментарий в `gemv_f32.hip`).
+pub const KERNEL_QUANT_LDS: &str = "gemv_quant_lds";
+/// Сколько байт LDS разрешено занять под `x` (у gfx906 64 КБ на CU, и на блок
+/// их жалко целиком: при 32 КБ на CU остаётся два блока, то есть 8 волн).
+pub const LDS_CAP: usize = 32 << 10;
 /// Потоков в блоке: 4 волны по 64. Одна волна ведёт одну строку матрицы,
 /// поэтому блок закрывает 4 строки за запуск.
 pub const BLOCK: u32 = 256;
@@ -59,6 +65,71 @@ struct Entry {
     bytes: usize,
 }
 
+/// Быстрый транспорт «хост ↔ устройство».
+///
+/// Зачем отдельный тип: раньше на каждый GEMV приходилось по два постраничных
+/// `hipMemcpy` (~20 мкс шт. на 8–32 КБ) и `hipDeviceSynchronize`. На модели, где
+/// за токен 1300 матриц, это 50 мс на токен только на обмен мелкими векторами —
+/// и ещё по ~1.1 мс на каждую подгруженную матрицу (740 МБ/с вместо 6 ГБ/с).
+///
+/// Здесь:
+/// * `x`/`y` лежат в закреплённой (page-locked) памяти — копии идут DMA-ом;
+/// * веса грузятся кусками через закреплённый буфер `w`;
+/// * всё это в одном потоке: `копия x → ядро → копия y` и **одна**
+///   `hipStreamSynchronize` на GEMV.
+struct Transport {
+    stream: HipStream,
+    /// Закреплённый буфер под `x` (растёт по мере надобности).
+    x: PinnedHost,
+    /// Закреплённый буфер под `y`.
+    y: PinnedHost,
+    /// Закреплённый буфер под загрузку весов (один кусок матрицы).
+    w: PinnedHost,
+    /// Сколько байт загрузки весов прошло через `x`/`y`/`w` (для лога).
+    pinned_bytes: usize,
+}
+
+impl Transport {
+    /// Открыть транспорт, если HIP умеет закреплённую память и асинхронные копии.
+    fn open(hip: &Hip) -> Option<Transport> {
+        if !hip.fast_transport() {
+            return None;
+        }
+        let stream = hip.stream().ok()?;
+        Some(Transport {
+            stream,
+            x: hip.pinned(64 << 10).ok()?,
+            y: hip.pinned(1 << 20).ok()?,
+            w: hip.pinned(16 << 20).ok()?,
+            pinned_bytes: 0,
+        })
+    }
+
+    /// Загрузить матрицу на устройство: кусками из закреплённого буфера.
+    fn upload(&mut self, dst: &Buffer, data: &[u8], hip: &Hip) -> Result<(), String> {
+        let chunk = self.w.len().max(1);
+        for (i, part) in data.chunks(chunk).enumerate() {
+            self.w.as_mut_slice()[..part.len()].copy_from_slice(part);
+            hip.copy_h2d_at(dst, i * chunk, &self.w.as_slice()[..part.len()], &self.stream)
+                .map_err(|e| e.to_string())?;
+            // Буфер один: следующий кусок затирает его, поэтому ждём копию.
+            self.stream.sync().map_err(|e| e.to_string())?;
+        }
+        self.pinned_bytes += data.len();
+        Ok(())
+    }
+
+    /// Убедиться, что закреплённый буфер не меньше `bytes` (перевыделяем с запасом).
+    fn ensure(slot: &mut PinnedHost, bytes: usize, hip: &Hip) -> Result<(), String> {
+        if slot.len() >= bytes {
+            return Ok(());
+        }
+        let want = bytes.next_power_of_two().max(64 << 10);
+        *slot = hip.pinned(want).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 /// Состояние VRAM под один бэкенд.
 struct Cache {
     /// Плотные f32-матрицы в VRAM.
@@ -70,10 +141,45 @@ struct Cache {
     /// Матрицы, не влезшие в бюджет: один переиспользуемый буфер.
     staging: Option<(usize, Arc<Buffer>)>,
     /// Слоты `x` и `y` (размеры меняются только при смене слоя).
-    x: Option<(usize, Buffer)>,
-    y: Option<(usize, Buffer)>,
+    x: Slot,
+    y: Slot,
+    /// Свободные буферы устройства по размеру: на MoE-модели матрицы одного
+    /// тензора одинаковы, поэтому `hipMalloc`/`hipFree` на каждом вытеснении
+    /// (а это десятки раз за токен) — чистая потеря времени.
+    pool: HashMap<usize, Vec<Buffer>>,
+    /// Сколько байт держим в пуле (чтобы он не съел бюджет).
+    pooled: usize,
+    /// Быстрый транспорт; `None` — HIP без закреплённой памяти (старый путь).
+    tp: Option<Transport>,
     /// Хост-буфер для декванта (чтобы не выделять десятки МБ на каждый токен).
     scratch: Vec<f32>,
+}
+
+/// Слот обмена фиксированного назначения (`x` или `y`) для одного потока.
+///
+/// Буфер отдаётся **по владению** на время GEMV и возвращается обратно: так на
+/// горячем пути нет ни аллокаций, ни борьбы заимствований с остальными полями
+/// кэша (`tp`, `pool`, счётчики).
+#[derive(Default)]
+struct Slot {
+    buf: Option<Buffer>,
+}
+
+impl Slot {
+    /// Взять буфер размером не меньше `size` (растёт один раз, дальше переиспользуется).
+    fn take(&mut self, size: usize, hip: &Hip) -> Result<Buffer, String> {
+        match self.buf.take() {
+            Some(b) if b.len() >= size => Ok(b),
+            _ => hip.alloc(size).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Вернуть буфер: держим самый большой — он точно понадобится снова.
+    fn put(&mut self, buf: Buffer) {
+        if self.buf.as_ref().map_or(true, |cur| buf.len() > cur.len()) {
+            self.buf = Some(buf);
+        }
+    }
 }
 
 impl Cache {
@@ -84,9 +190,47 @@ impl Cache {
             used: 0,
             budget,
             staging: None,
-            x: None,
-            y: None,
+            x: Slot::default(),
+            y: Slot::default(),
+            pool: HashMap::new(),
+            pooled: 0,
+            tp: None,
             scratch: Vec::new(),
+        }
+    }
+
+    /// Взять буфер устройства: из пула того же размера или новый.
+    fn take_buf(&mut self, bytes: usize, hip: &Hip) -> Result<Buffer, String> {
+        if let Some(v) = self.pool.get_mut(&bytes) {
+            if let Some(buf) = v.pop() {
+                self.pooled -= bytes;
+                return Ok(buf);
+            }
+        }
+        hip.alloc(bytes).map_err(|e| e.to_string())
+    }
+
+    /// Вернуть буфер в пул (или отдать драйверу, если пул распух).
+    fn give_buf(&mut self, buf: Buffer) {
+        const POOL_CAP: usize = 2 << 30;
+        let bytes = buf.len();
+        if self.pooled + bytes > POOL_CAP {
+            return;
+        }
+        // на каждый размер — не больше четырёх: хватает на «вытеснили и снова
+        // понадобилось», а память не копится
+        let slot = self.pool.entry(bytes).or_default();
+        if slot.len() < 4 {
+            self.pooled += bytes;
+            slot.push(buf);
+        }
+    }
+
+    /// Загрузить данные матрицы в буфер устройства (быстрым путём, если есть).
+    fn upload(&mut self, dst: &Buffer, data: &[u8], hip: &Hip) -> Result<(), String> {
+        match self.tp.as_mut() {
+            Some(tp) => tp.upload(dst, data, hip),
+            None => hip.copy_h2d(dst, data).map_err(|e| e.to_string()),
         }
     }
 
@@ -99,6 +243,10 @@ impl Cache {
     }
 
     /// Вытеснить самые давние матрицы, пока не освободится `bytes`.
+    ///
+    /// Освободившиеся буферы уходят в пул, а не в `hipFree`: на MoE-модели
+    /// вытеснение случается десятки раз за токен, и аллокация на горячем пути
+    /// стоила дороже самого ядра.
     fn evict_for(&mut self, bytes: usize) {
         let plan = eviction_plan(&self.order, self.used, self.budget, bytes, |k| {
             self.weights.get(k).map(|e| e.bytes).unwrap_or(0)
@@ -106,6 +254,9 @@ impl Cache {
         for key in plan {
             if let Some(e) = self.weights.remove(&key) {
                 self.used -= e.bytes;
+                if let Ok(buf) = Arc::try_unwrap(e.buf) {
+                    self.give_buf(buf);
+                }
             }
             self.order.retain(|k| *k != key);
         }
@@ -125,8 +276,9 @@ impl Cache {
         if bytes <= self.budget {
             self.evict_for(bytes);
             if self.used + bytes <= self.budget {
-                let buf = Arc::new(hip.alloc(bytes).map_err(|e| e.to_string())?);
-                hip.copy_h2d(&buf, data).map_err(|e| e.to_string())?;
+                let buf = self.take_buf(bytes, hip)?;
+                self.upload(&buf, data, hip)?;
+                let buf = Arc::new(buf);
                 self.used += bytes;
                 self.weights.insert(key, Entry { buf: Arc::clone(&buf), bytes });
                 self.order.push_back(key);
@@ -135,7 +287,7 @@ impl Cache {
         }
         // Не влезло: счётчик покажет, что каждый токен снова платит за PCIe.
         let buf = self.staging(bytes, hip)?;
-        hip.copy_h2d(&buf, data).map_err(|e| e.to_string())?;
+        self.upload(&buf, data, hip)?;
         Ok((buf, false))
     }
 
@@ -150,20 +302,6 @@ impl Cache {
         let buf = Arc::new(hip.alloc(cap).map_err(|e| e.to_string())?);
         self.staging = Some((cap, Arc::clone(&buf)));
         Ok(buf)
-    }
-
-    /// Слот фиксированного размера (x/y): переиспользуется, если размер тот же.
-    fn slot<'a>(
-        slot: &'a mut Option<(usize, Buffer)>,
-        size: usize,
-        hip: &Hip,
-    ) -> Result<&'a Buffer, String> {
-        let reuse = matches!(slot.as_ref(), Some((s, _)) if *s == size);
-        if !reuse {
-            let buf = hip.alloc(size).map_err(|e| e.to_string())?;
-            *slot = Some((size, buf));
-        }
-        Ok(&slot.as_ref().expect("слот только что заполнен").1)
     }
 }
 
@@ -210,6 +348,10 @@ pub struct Stats {
     pub ms_copy: f64,
     /// Сколько GEMV ушло в квантованное ядро (веса в VRAM те же байты, что в файле).
     pub quant_gemv: u64,
+    /// Включён ли быстрый транспорт (закреплённая память + поток).
+    pub fast: bool,
+    /// Сколько GEMV посчитано LDS-ядром (x из LDS, а не из L2).
+    pub lds_gemv: u64,
 }
 
 impl Stats {
@@ -232,6 +374,14 @@ impl Stats {
                 self.quant_gemv
             ));
         }
+        if self.lds_gemv > 0 {
+            out.push_str(&format!(" · LDS-ядро {}", self.lds_gemv));
+        }
+        out.push_str(if self.fast {
+            " · транспорт: pinned+stream (одна синхронизация на GEMV)"
+        } else {
+            " · транспорт: постраничный (нет hipHostMalloc/hipMemcpyAsync — медленный путь)"
+        });
         if self.staging > 0 {
             out.push_str(&format!(
                 " · {} матриц не влезли в бюджет VRAM → каждый токен перекачивает их заново \
@@ -267,6 +417,10 @@ pub struct HipBackend {
     /// Ядро для квантованных весов. `None` — модуль его не содержит, тогда
     /// работает старый путь (деквант на CPU и плотные f32 в VRAM).
     kernel_quant: Option<Kernel>,
+    /// Вариант с LDS. `None` — в .hsaco его нет (старая сборка ядра).
+    kernel_quant_lds: Option<Kernel>,
+    /// Брать ли LDS-вариант, когда он есть и `x` влезает в LDS.
+    lds: bool,
     cache: Mutex<Cache>,
     stats: Mutex<Stats>,
 }
@@ -300,6 +454,12 @@ impl HipBackend {
         let kernel = module.kernel(KERNEL_NAME).map_err(|e| e.to_string())?;
         // новое ядро не обязательно: старый hsaco (и заглушка) живут без него
         let kernel_quant = module.kernel(KERNEL_QUANT).ok();
+        let kernel_quant_lds = module.kernel(KERNEL_QUANT_LDS).ok();
+        // Выключатель для A/B на железе: FULCRUM_GEMV_LDS=0 → вариант через
+        // глобальную память. Остальные значения — авто (LDS, если влезает).
+        let lds = std::env::var("FULCRUM_GEMV_LDS")
+            .map(|v| v != "0" && v != "false" && v != "no")
+            .unwrap_or(true);
         let budget = match std::env::var("FULCRUM_VRAM_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -311,15 +471,32 @@ impl HipBackend {
             // «половина модели не кэшируется» и лишний PCIe на каждом токене.
             None => auto_budget_bytes(device.vram_free, device.vram_total),
         };
+        // Быстрый транспорт поднимаем, только если HIP умеет закреплённую
+        // память и асинхронные копии; иначе — прежний постраничный путь.
+        let transport = Transport::open(&hip);
+        let fast = transport.is_some();
+        let mut cache = Cache::new(budget);
+        cache.tp = transport;
         Ok(HipBackend {
             hip,
             device,
             _module: module,
             kernel,
             kernel_quant,
-            cache: Mutex::new(Cache::new(budget)),
-            stats: Mutex::new(Stats::default()),
+            kernel_quant_lds,
+            lds,
+            cache: Mutex::new(cache),
+            stats: Mutex::new(Stats { fast, ..Stats::default() }),
         })
+    }
+
+    /// Включить/выключить LDS-вариант квантованного ядра (A/B на железе).
+    ///
+    /// Числа от этого не меняются — меняется только источник `x` (LDS против
+    /// L2). Поэтому переключатель можно ставить по результату `fulcrum bench`.
+    pub fn with_gemv_lds(mut self, on: bool) -> HipBackend {
+        self.lds = on;
+        self
     }
 
     /// Ограничить кэш весов (в МиБ). Веса сверх бюджета считаются через
@@ -392,8 +569,17 @@ impl HipBackend {
         Ok(Some(n))
     }
 
-    /// GEMV по квантованным строкам: в VRAM лежат те же байты, что в файле.
-    fn gemv_quant_kernel(&self, kq: &Kernel, g: &Gemv<'_>, y: &mut [f32]) -> Result<(), String> {
+    /// Общая часть обоих GEMV: загрузить веса, прогнать ядро, забрать `y`.
+    ///
+    /// `quant` — какие аргументы готовить (7 для `gemv_quant`, 5 для `gemv_f32`).
+    fn run_gemv(
+        &self,
+        kern: &Kernel,
+        shared: u32,
+        g: &Gemv<'_>,
+        y: &mut [f32],
+        quant: bool,
+    ) -> Result<(), String> {
         let in_dim = g.in_dim();
         let key: Key = (g.rows.as_ptr() as usize, g.rows.len(), g.dtype as u32);
         let mut cache = self
@@ -401,53 +587,145 @@ impl HipBackend {
             .lock()
             .map_err(|_| "кэш буферов отравлен".to_string())?;
 
+        // ---- 1. веса в VRAM (или деквант на CPU для форматов без ядра)
         let t_load = Instant::now();
         let (wbuf, cached, fresh) = match cache.get(&key) {
             Some(buf) => (buf, true, false),
             None => {
-                let (buf, cached) = cache.place(key, g.rows.len(), &self.hip, g.rows)?;
+                let placed = if quant {
+                    cache.place(key, g.rows.len(), &self.hip, g.rows)
+                } else {
+                    let mut scratch = std::mem::take(&mut cache.scratch);
+                    let placed = match HipBackend::dense_prepare(g, in_dim, &mut scratch) {
+                        Ok(None) => cache.place(key, g.rows.len(), &self.hip, g.rows),
+                        Ok(Some(n)) => {
+                            let nb = n * 4;
+                            cache.place(key, nb, &self.hip, as_bytes(&scratch[..n]))
+                        }
+                        Err(e) => {
+                            cache.scratch = scratch;
+                            return Err(e);
+                        }
+                    };
+                    cache.scratch = scratch;
+                    placed
+                };
+                let (buf, cached) = placed?;
                 (buf, cached, true)
             }
         };
         let ms_load = t_load.elapsed().as_secs_f64() * 1000.0;
 
+        // ---- 2. x на устройство, ядро, y обратно.
+        //
+        // Порядок важен для быстрого пути: копия x → запуск → копия y идут в
+        // одном потоке, поэтому ждём один раз в конце, а не после каждого шага.
+        let x_bytes = std::mem::size_of_val(g.x);
+        let y_bytes = g.n_out * 4;
         let t_copy = Instant::now();
-        let xbuf = Cache::slot(&mut cache.x, std::mem::size_of_val(g.x), &self.hip)?;
-        self.hip
-            .copy_h2d(xbuf, as_bytes(g.x))
-            .map_err(|e| e.to_string())?;
-        let xptr = xbuf.device_ptr();
-        let ybuf = Cache::slot(&mut cache.y, g.n_out * 4, &self.hip)?;
+        let xbuf = cache.x.take(x_bytes, &self.hip)?;
+        match cache.tp.as_mut() {
+            Some(tp) => {
+                let Transport { stream, x: px, .. } = tp;
+                Transport::ensure(px, x_bytes, &self.hip)?;
+                px.as_mut_slice()[..x_bytes].copy_from_slice(as_bytes(g.x));
+                self.hip
+                    .copy_h2d_at(&xbuf, 0, &px.as_slice()[..x_bytes], stream)
+                    .map_err(|e| e.to_string())?;
+            }
+            None => self
+                .hip
+                .copy_h2d(&xbuf, as_bytes(g.x))
+                .map_err(|e| e.to_string())?,
+        }
+        let ybuf = cache.y.take(y_bytes, &self.hip)?;
         let ms_copy_in = t_copy.elapsed().as_secs_f64() * 1000.0;
 
         let mut p_w = wbuf.device_ptr();
-        let mut p_x = xptr;
+        let mut p_x = xbuf.device_ptr();
         let mut p_y = ybuf.device_ptr();
         let mut p_in = in_dim as i32;
         let mut p_out = g.n_out as i32;
-        let mut p_dtype = g.dtype as u32 as i32;
-        let mut p_row = g.row_bytes as i32;
-        let mut params: [*mut std::ffi::c_void; 7] = [
-            &mut p_w as *mut _ as *mut _,
-            &mut p_x as *mut _ as *mut _,
-            &mut p_y as *mut _ as *mut _,
-            &mut p_in as *mut _ as *mut _,
-            &mut p_out as *mut _ as *mut _,
-            &mut p_dtype as *mut _ as *mut _,
-            &mut p_row as *mut _ as *mut _,
-        ];
         let grid = (g.n_out as u32).div_ceil(ROWS_PER_BLOCK);
-        let t_kernel = Instant::now();
-        kq.launch((grid, 1, 1), (BLOCK, 1, 1), 0, &mut params)
-            .map_err(|e| format!("{}: {e}", g.name))?;
-        self.hip.sync().map_err(|e| e.to_string())?;
-        let ms_kernel = t_kernel.elapsed().as_secs_f64() * 1000.0;
 
-        let t_d2h = Instant::now();
-        self.hip
-            .copy_d2h(as_bytes_mut(&mut y[..g.n_out]), ybuf)
+        if quant {
+            let mut p_dtype = g.dtype as u32 as i32;
+            let mut p_row = g.row_bytes as i32;
+            let mut params: [*mut std::ffi::c_void; 7] = [
+                &mut p_w as *mut _ as *mut _,
+                &mut p_x as *mut _ as *mut _,
+                &mut p_y as *mut _ as *mut _,
+                &mut p_in as *mut _ as *mut _,
+                &mut p_out as *mut _ as *mut _,
+                &mut p_dtype as *mut _ as *mut _,
+                &mut p_row as *mut _ as *mut _,
+            ];
+            match cache.tp.as_ref() {
+                Some(tp) => {
+                    kern.launch_on(Some(&tp.stream), (grid, 1, 1), (BLOCK, 1, 1), shared, &mut params)
+                }
+                None => kern.launch((grid, 1, 1), (BLOCK, 1, 1), shared, &mut params),
+            }
             .map_err(|e| format!("{}: {e}", g.name))?;
-        let ms_copy = ms_copy_in + t_d2h.elapsed().as_secs_f64() * 1000.0;
+        } else {
+            let mut params: [*mut std::ffi::c_void; 5] = [
+                &mut p_w as *mut _ as *mut _,
+                &mut p_x as *mut _ as *mut _,
+                &mut p_y as *mut _ as *mut _,
+                &mut p_in as *mut _ as *mut _,
+                &mut p_out as *mut _ as *mut _,
+            ];
+            match cache.tp.as_ref() {
+                Some(tp) => {
+                    kern.launch_on(Some(&tp.stream), (grid, 1, 1), (BLOCK, 1, 1), shared, &mut params)
+                }
+                None => kern.launch((grid, 1, 1), (BLOCK, 1, 1), shared, &mut params),
+            }
+            .map_err(|e| format!("{}: {e}", g.name))?;
+        }
+        // В быстром пути `launch` только ставит ядро в очередь: настоящая работа
+        // GPU ждёт в `stream.sync()` ниже. Поэтому «ядро» считаем от запуска до
+        // синхронизации — иначе профиль показывал бы 0 мс там, где 40 мс.
+
+        // ---- 3. y обратно.
+        let out = &mut y[..g.n_out];
+        let ms_kernel;
+        let ms_copy;
+        let t_gpu = Instant::now();
+        match cache.tp.as_mut() {
+            Some(tp) => {
+                let Transport { stream, y: py, .. } = tp;
+                Transport::ensure(py, y_bytes, &self.hip)?;
+                self.hip
+                    .copy_d2h_async(&mut py.as_mut_slice()[..y_bytes], &ybuf, stream)
+                    .map_err(|e| format!("{}: {e}", g.name))?;
+                // Одна синхронизация на весь GEMV: ждём и ядро, и копию.
+                stream.sync().map_err(|e| e.to_string())?;
+                ms_kernel = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                let t_pull = Instant::now();
+                // SAFETY: закреплённый буфер выровнен и содержит ровно `y_bytes`
+                // байт, которые записала D2H-копия выше.
+                let got: &[f32] = unsafe {
+                    std::slice::from_raw_parts(py.as_slice().as_ptr() as *const f32, g.n_out)
+                };
+                out.copy_from_slice(got);
+                ms_copy = ms_copy_in + t_pull.elapsed().as_secs_f64() * 1000.0;
+            }
+            None => {
+                // Медленный путь: ядро в очереди по умолчанию, ждём его, затем
+                // постраничная D2H (синхронная, как и раньше).
+                self.hip.sync().map_err(|e| e.to_string())?;
+                ms_kernel = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                let t_cp = Instant::now();
+                self.hip
+                    .copy_d2h(as_bytes_mut(out), &ybuf)
+                    .map_err(|e| format!("{}: {e}", g.name))?;
+                ms_copy = ms_copy_in + t_cp.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+
+        cache.x.put(xbuf);
+        cache.y.put(ybuf);
 
         if let Ok(mut st) = self.stats.lock() {
             st.gemv += 1;
@@ -463,7 +741,12 @@ impl HipBackend {
             }
             st.ms_kernel += ms_kernel;
             st.ms_copy += ms_copy;
-            st.quant_gemv += 1;
+            if quant {
+                st.quant_gemv += 1;
+            }
+            if quant && shared > 0 {
+                st.lds_gemv += 1;
+            }
         }
         Ok(())
     }
@@ -535,100 +818,25 @@ impl Backend for HipBackend {
             return Err(format!("{}: y короче, чем n_out", g.name));
         }
 
-        // Квантованные веса (Q8_0/Q6_K) не раздуваем в f32: гоняем ядро прямо
-        // по байтам файла. 22 ГБ модели в f32 стали бы 88 ГБ — это и был стоп.
+        // Квантованные веса (Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS) не раздуваем в f32:
+        // гоняем ядро прямо по байтам файла. 22 ГБ модели в f32 стали бы 88 ГБ.
         if let Some(kq) = &self.kernel_quant {
             // Ядро читает строку блоками целиком: если ширина на блок не
             // делится, честнее деквантовать на CPU, чем вернуть половину суммы.
             if let Some(block) = quant_block(g.dtype) {
                 if g.in_dim() % block == 0 {
-                    return self.gemv_quant_kernel(kq, g, y);
+                    let (kern, shared) = match &self.kernel_quant_lds {
+                        Some(kl) if self.lds && g.in_dim() * 4 <= LDS_CAP => {
+                            (kl, (g.in_dim() * 4) as u32)
+                        }
+                        _ => (kq, 0),
+                    };
+                    return self.run_gemv(kern, shared, g, y, true);
                 }
             }
         }
-
-        let in_dim = g.in_dim();
-        let key: Key = (g.rows.as_ptr() as usize, g.rows.len(), g.dtype as u32);
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| "кэш буферов отравлен".to_string())?;
-
-        // Тайминги: без них «1.9 ток/с» невозможно объяснить.
-        let t_load = Instant::now();
-        let (wbuf, cached, fresh) = match cache.get(&key) {
-            Some(buf) => (buf, true, false),
-            None => {
-                let mut scratch = std::mem::take(&mut cache.scratch);
-                let placed = match HipBackend::dense_prepare(g, in_dim, &mut scratch)? {
-                    None => cache.place(key, g.rows.len(), &self.hip, g.rows),
-                    Some(n) => {
-                        let nbytes = n * 4;
-                        cache.place(key, nbytes, &self.hip, as_bytes(&scratch[..n]))
-                    }
-                };
-                cache.scratch = scratch;
-                let (buf, cached) = placed?;
-                (buf, cached, true)
-            }
-        };
-        let ms_load = t_load.elapsed().as_secs_f64() * 1000.0;
-
-        let x_bytes = std::mem::size_of_val(g.x);
-        let y_bytes = g.n_out * 4;
-        let t_copy = Instant::now();
-        let xbuf = Cache::slot(&mut cache.x, x_bytes, &self.hip)?;
-        let copied = self.hip.copy_h2d(xbuf, as_bytes(g.x));
-        let xptr = xbuf.device_ptr();
-        copied.map_err(|e| e.to_string())?;
-        let ybuf = Cache::slot(&mut cache.y, y_bytes, &self.hip)?;
-        let ms_before_kernel = t_copy.elapsed().as_secs_f64() * 1000.0;
-
-        // Аргументы ядра: адреса значений (контракт hipModuleLaunchKernel).
-        let mut p_w = wbuf.device_ptr();
-        let mut p_x = xptr;
-        let mut p_y = ybuf.device_ptr();
-        let mut p_in = in_dim as i32;
-        let mut p_out = g.n_out as i32;
-        let mut params: [*mut std::ffi::c_void; 5] = [
-            &mut p_w as *mut _ as *mut _,
-            &mut p_x as *mut _ as *mut _,
-            &mut p_y as *mut _ as *mut _,
-            &mut p_in as *mut _ as *mut _,
-            &mut p_out as *mut _ as *mut _,
-        ];
-        let grid = (g.n_out as u32).div_ceil(ROWS_PER_BLOCK);
-        let t_kernel = Instant::now();
-        self.kernel
-            .launch((grid, 1, 1), (BLOCK, 1, 1), 0, &mut params)
-            .map_err(|e| format!("{}: {e}", g.name))?;
-        self.hip.sync().map_err(|e| e.to_string())?;
-        let ms_kernel = t_kernel.elapsed().as_secs_f64() * 1000.0;
-        let t_d2h = Instant::now();
-        self.hip
-            .copy_d2h(as_bytes_mut(&mut y[..g.n_out]), ybuf)
-            .map_err(|e| format!("{}: {e}", g.name))?;
-        let ms_copy = ms_before_kernel + t_d2h.elapsed().as_secs_f64() * 1000.0;
-
-        // Учёт: где время и сколько уехало по PCIe (см. `Backend::stats_line`).
-        if let Ok(mut st) = self.stats.lock() {
-            st.gemv += 1;
-            if cached {
-                st.hits += 1;
-            } else {
-                st.staging += 1;
-            }
-            if fresh {
-                st.loads += 1;
-                st.ms_upload += ms_load;
-                st.upload_bytes += wbuf.len() as u64;
-            }
-            st.ms_kernel += ms_kernel;
-            st.ms_copy += ms_copy;
-        }
-        Ok(())
+        self.run_gemv(&self.kernel, 0, g, y, false)
     }
-
 }
 
 fn as_bytes(v: &[f32]) -> &[u8] {

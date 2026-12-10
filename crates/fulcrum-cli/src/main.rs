@@ -125,6 +125,10 @@ fn usage() {
     out!("                            (perplexity: контроль качества после оптимизаций)");
     out!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N] [--iters N] [--threads N]");
     out!("                            (замер GEMV: Гфлоп/с на выбранном устройстве)");
+    out!("       fulcrum bench --quant q4k|q5k|q6k|iq4xs|q8|all [--size N]");
+    out!("                            (замер квантованного ядра: мкс и ГБ/с по весам —");
+    out!("                             это то, что определяет ток/с; FULCRUM_GEMV_LDS=0 —");
+    out!("                             сравнить с чтением x из L2 вместо LDS)");
     out!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
     out!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
     out!("       fulcrum health [http://127.0.0.1:8090/health]   (exit 0 — жив)");
@@ -144,7 +148,7 @@ fn usage_short() {
     eprintln!("                           [--backend cpu|hip|auto] [--hsaco FILE] [--threads N]");
     eprintln!("       fulcrum devices");
     eprintln!("       fulcrum ppl <file.gguf> <текст|@файл>");
-    eprintln!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N]");
+    eprintln!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N] [--quant q4k|all]");
     eprintln!("       fulcrum logits <file.gguf> <id,id,...>");
     eprintln!("       fulcrum tensor <file.gguf> <name> [row]");
     eprintln!("       fulcrum serve [bind] [--model FILE] [--backend cpu|hip|auto] [--threads N]");
@@ -455,6 +459,161 @@ fn wants_gpu(v: Option<&str>) -> bool {
     matches!(v.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("true") | Some("yes"))
 }
 
+/// Замер **квантованного** GEMV: то, чем модель реально считает на GPU.
+///
+/// Зачем отдельно от `bench`: плотный f32-замер ничего не говорит о скорости
+/// квантованного ядра, а именно оно определяет ток/с (40 мс на токен из 196 —
+/// это оно). Здесь печатаются микросекунды на вызов и **ГБ/с по весам**: у
+/// HBM на MI50 ~800 ГБ/с, и если ядро даёт 26 — вопрос не в карте.
+///
+/// `FULCRUM_GEMV_LDS=0` переключает ядро на вариант с чтением `x` из L2, чтобы
+/// сравнить на своём железе; числа при этом совпадают бит-в-бит.
+fn bench_quant(
+    which: &str,
+    device: BackendKind,
+    hsaco: Option<&str>,
+    size: usize,
+    iters: Option<usize>,
+    threads: Option<usize>,
+) {
+    use fulcrum_gguf::DType;
+
+    let dtypes: Vec<(&str, DType)> = match which.to_ascii_lowercase().as_str() {
+        "q8" | "q8_0" => vec![("Q8_0", DType::Q8_0)],
+        "q4k" | "q4_k" => vec![("Q4_K", DType::Q4_K)],
+        "q5k" | "q5_k" => vec![("Q5_K", DType::Q5_K)],
+        "q6k" | "q6_k" => vec![("Q6_K", DType::Q6_K)],
+        "iq4xs" | "iq4_xs" => vec![("IQ4_XS", DType::IQ4_XS)],
+        "all" => vec![
+            ("Q4_K", DType::Q4_K),
+            ("Q5_K", DType::Q5_K),
+            ("Q6_K", DType::Q6_K),
+            ("IQ4_XS", DType::IQ4_XS),
+            ("Q8_0", DType::Q8_0),
+        ],
+        other => {
+            eprintln!("bench: неизвестный формат {other} (q4k|q5k|q6k|iq4xs|q8|all)");
+            std::process::exit(2);
+        }
+    };
+
+    let backend = make_backend(device, hsaco, None, threads);
+    let n_out = size;
+    out!(
+        "устройство: {} · матрица {}×{} · формат {}",
+        backend.name(),
+        n_out,
+        size,
+        which
+    );
+    if backend.is_gpu() {
+        out!("транспорт:  {}", backend.stats_line().unwrap_or_default());
+    }
+    out!("формат     мкс/вызов   ГБ/с по весам   Гвызовов/с   (проверка)");
+    out!("--------------------------------------------------------------");
+
+    for (name, dtype) in dtypes {
+        let Some((per_block, block_bytes)) = dtype.block() else {
+            out!("{name:<10} нет раскладки блока");
+            continue;
+        };
+        let (per_block, block_bytes) = (per_block as usize, block_bytes as usize);
+        if size % per_block != 0 {
+            out!("{name:<10} размер {size} не делится на {per_block}");
+            continue;
+        }
+        let blocks = size / per_block;
+        let row_bytes = blocks * block_bytes;
+
+        // Детерминированные байты в раскладке формата. Шкалы (f16) ставим
+        // конечными, чтобы не получить inf: значения q в 6 битах, d = 0.0625.
+        let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 40) as u8
+        };
+        let mut rows = vec![0u8; row_bytes * n_out];
+        for r in 0..n_out {
+            let base = r * row_bytes;
+            for b in 0..blocks {
+                let blk = base + b * block_bytes;
+                for i in 0..block_bytes {
+                    rows[blk + i] = next();
+                }
+                // шкалы: d (и dmin для Q4_K/Q5_K), у Q6_K — в конце блока
+                let scale_at = match dtype {
+                    DType::Q6_K => blk + block_bytes - 2,
+                    _ => blk,
+                };
+                rows[scale_at] = 0x00;
+                rows[scale_at + 1] = 0x2C; // f16 0.0625
+                if matches!(dtype, DType::Q4_K | DType::Q5_K) {
+                    rows[blk + 2] = 0x00;
+                    rows[blk + 3] = 0x2C;
+                }
+            }
+        }
+        let x: Vec<f32> = (0..size)
+            .map(|i| ((i as f32 * 0.001).sin()) * 0.5)
+            .collect();
+        let mut y = vec![0f32; n_out];
+        let g = Gemv {
+            name: "bench.gemv_quant",
+            dtype,
+            rows: &rows,
+            row_bytes,
+            n_out,
+            x: &x,
+        };
+
+        let t0 = std::time::Instant::now();
+        if let Err(e) = backend.gemv(&g, &mut y) {
+            out!("{name:<10} ошибка: {e}");
+            continue;
+        }
+        let warm = t0.elapsed().as_secs_f64();
+        let iters = iters.unwrap_or_else(|| {
+            ((0.3 / warm.max(1e-9)).ceil() as usize).clamp(3, 500)
+        });
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            if let Err(e) = backend.gemv(&g, &mut y) {
+                out!("{name:<10} ошибка: {e}");
+                break;
+            }
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let us = secs / iters as f64 * 1e6;
+        let gbs = (row_bytes * n_out) as f64 * iters as f64 / secs / 1e9;
+        let calls = iters as f64 / secs;
+
+        // Сверка с CPU-эталоном: ядро может быть быстрым и неправильным.
+        let cpu = CpuBackend::with_threads(resolve_threads(threads));
+        let mut yc = vec![0f32; n_out];
+        let check = match cpu.gemv(&g, &mut yc) {
+            Ok(()) => {
+                let bad = (0..n_out)
+                    .filter(|&i| {
+                        (yc[i] - y[i]).abs() > 1e-3 * yc[i].abs().max(1.0)
+                    })
+                    .count();
+                if bad == 0 {
+                    "ok".to_string()
+                } else {
+                    format!("{bad} строк расходятся")
+                }
+            }
+            Err(e) => format!("эталон не посчитал: {e}"),
+        };
+        out!("{name:<10} {us:>9.1} {gbs:>14.1} {calls:>12.0}   ({check})");
+    }
+    if backend.is_gpu() {
+        out!("--------------------------------------------------------------");
+        out!("ориентир: MI50 HBM ~800 ГБ/с. Если ГБ/с далеко от этого, упор в ядро,");
+        out!("а не в карту. Сравните с FULCRUM_GEMV_LDS=0 (x из L2 вместо LDS).");
+    }
+}
+
 fn make_backend(
     kind: BackendKind,
     hsaco: Option<&str>,
@@ -555,6 +714,7 @@ fn bench(args: Vec<String>) {
     let mut size = 2048usize;
     let mut iters: Option<usize> = None;
     let mut threads: Option<usize> = None;
+    let mut quant: Option<String> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -566,6 +726,7 @@ fn bench(args: Vec<String>) {
                 }
             }
             "--hsaco" => hsaco = it.next(),
+            "--quant" | "-q" => quant = it.next(),
             "--size" | "-s" => size = it.next().and_then(|v| v.parse().ok()).unwrap_or(size),
             "--iters" => iters = it.next().and_then(|v| v.parse().ok()),
             "--threads" | "-t" => threads = it.next().and_then(|v| v.parse().ok()),
@@ -578,6 +739,11 @@ fn bench(args: Vec<String>) {
     if size < 64 || size > 16384 {
         eprintln!("bench: размер должен быть 64…16384 (получено {size})");
         std::process::exit(2);
+    }
+
+    if let Some(q) = quant.as_deref() {
+        bench_quant(&q, device, hsaco.as_deref(), size, iters, threads);
+        return;
     }
 
     let backend = make_backend(device, hsaco.as_deref(), None, threads);

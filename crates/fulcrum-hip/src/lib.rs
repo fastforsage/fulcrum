@@ -122,11 +122,14 @@ impl std::error::Error for Error {}
 type HipError = i32;
 type HipModule = *mut c_void;
 type HipFunction = *mut c_void;
-type HipStream = *mut c_void;
+type HipStreamT = *mut c_void;
 
 /// `hipMemcpyKind`: 1 = host→device, 2 = device→host.
 const MEMCPY_H2D: i32 = 1;
 const MEMCPY_D2H: i32 = 2;
+
+/// `hipHostMallocDefault` (0) — обычная закреплённая память хоста.
+const HOST_MALLOC_DEFAULT: u32 = 0;
 
 /// Атрибуты из `hipDeviceAttribute_t` (значения стабильны с HIP 3).
 /// Запасные характеристики для карт, где ROCm не отдаёт CU/warp/частоту.
@@ -205,7 +208,14 @@ type FnSync = unsafe extern "C" fn() -> HipError;
 type FnModuleLoad = unsafe extern "C" fn(*mut HipModule, *const c_void) -> HipError;
 type FnModuleUnload = unsafe extern "C" fn(HipModule) -> HipError;
 type FnGetFunction = unsafe extern "C" fn(*mut HipFunction, HipModule, *const c_char) -> HipError;
-pub type FnLaunch = unsafe extern "C" fn(
+pub type FnHostMalloc = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> HipError;
+type FnHostFree = unsafe extern "C" fn(*mut c_void) -> HipError;
+type FnMemcpyAsync = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, HipStreamT) -> HipError;
+type FnStreamCreate = unsafe extern "C" fn(*mut HipStreamT) -> HipError;
+type FnStreamSync = unsafe extern "C" fn(HipStreamT) -> HipError;
+type FnStreamDestroy = unsafe extern "C" fn(HipStreamT) -> HipError;
+
+type FnLaunch = unsafe extern "C" fn(
     HipFunction,
     u32,
     u32,
@@ -214,7 +224,7 @@ pub type FnLaunch = unsafe extern "C" fn(
     u32,
     u32,
     u32,
-    HipStream,
+    HipStreamT,
     *mut *mut c_void,
     *mut *mut c_void,
 ) -> HipError;
@@ -234,6 +244,15 @@ struct Fns {
     module_unload: FnModuleUnload,
     get_function: FnGetFunction,
     launch: FnLaunch,
+    // Необязательные символы: без них работает «медленный, но верный» путь
+    // через постраничную память и `hipDeviceSynchronize` (так было до появления
+    // быстрого транспорта). Все `None` — обычная ситуация на старых HIP.
+    host_malloc: Option<FnHostMalloc>,
+    host_free: Option<FnHostFree>,
+    memcpy_async: Option<FnMemcpyAsync>,
+    stream_create: Option<FnStreamCreate>,
+    stream_sync: Option<FnStreamSync>,
+    stream_destroy: Option<FnStreamDestroy>,
 }
 
 /// Открытая библиотека HIP.
@@ -557,6 +576,15 @@ impl Hip {
             }};
         }
 
+        // Необязательный символ: `None`, если библиотека его не отдаёт.
+        macro_rules! opt_sym {
+            ($name:literal, $ty:ty) => {{
+                unsafe { dl_sym(handle, $name) }
+                    // SAFETY: то же, что у `sym!`, но символа может не быть.
+                    .map(|p| unsafe { std::mem::transmute::<*mut c_void, $ty>(p) })
+            }};
+        }
+
         let f = Fns {
             error_string: sym!("hipGetErrorString", FnErrorString),
             last_error: sym!("hipGetLastError", FnLastError),
@@ -572,6 +600,12 @@ impl Hip {
             module_unload: sym!("hipModuleUnload", FnModuleUnload),
             get_function: sym!("hipModuleGetFunction", FnGetFunction),
             launch: sym!("hipModuleLaunchKernel", FnLaunch),
+            host_malloc: opt_sym!("hipHostMalloc", FnHostMalloc),
+            host_free: opt_sym!("hipHostFree", FnHostFree),
+            memcpy_async: opt_sym!("hipMemcpyAsync", FnMemcpyAsync),
+            stream_create: opt_sym!("hipStreamCreate", FnStreamCreate),
+            stream_sync: opt_sym!("hipStreamSynchronize", FnStreamSync),
+            stream_destroy: opt_sym!("hipStreamDestroy", FnStreamDestroy),
         };
         let init: FnInit = sym!("hipInit", FnInit);
         let version_fn: FnRuntimeVersion = sym!("hipRuntimeGetVersion", FnRuntimeVersion);
@@ -734,6 +768,141 @@ impl Hip {
         Ok(())
     }
 
+    /// Есть ли быстрый транспорт: закреплённая память + асинхронные копии + поток.
+    ///
+    /// Зачем: `hipMemcpy` из постраничной памяти на каждый GEMV — это ~1100 мкс
+    /// на матрицу в 800 КБ (≈740 МБ/с: драйвер сначала копирует в свой
+    /// промежуточный буфер и синхронизируется). С закреплённым буфером и одной
+    /// асинхронной копией та же матрица уходит за ~150–200 мкс. На MoE-модели,
+    /// где за токен подгружается несколько десятков матриц, это треть времени.
+    pub fn fast_transport(&self) -> bool {
+        self.f.host_malloc.is_some()
+            && self.f.host_free.is_some()
+            && self.f.memcpy_async.is_some()
+            && self.f.stream_create.is_some()
+            && self.f.stream_sync.is_some()
+    }
+
+    /// Чего именно не хватает для быстрого транспорта (для лога, не для отказа).
+    pub fn fast_transport_missing(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (present, name) in [
+            (self.f.host_malloc.is_some(), "hipHostMalloc"),
+            (self.f.host_free.is_some(), "hipHostFree"),
+            (self.f.memcpy_async.is_some(), "hipMemcpyAsync"),
+            (self.f.stream_create.is_some(), "hipStreamCreate"),
+            (self.f.stream_sync.is_some(), "hipStreamSynchronize"),
+        ] {
+            if !present {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// Закреплённая (page-locked) память хоста: копии из неё идут DMA-ом.
+    pub fn pinned(&self, bytes: usize) -> Result<PinnedHost, Error> {
+        let malloc = self
+            .f
+            .host_malloc
+            .ok_or_else(|| Error::Module("hipHostMalloc нет в этой HIP".into()))?;
+        let free = self
+            .f
+            .host_free
+            .ok_or_else(|| Error::Module("hipHostFree нет в этой HIP".into()))?;
+        let mut p: *mut c_void = std::ptr::null_mut();
+        // SAFETY: out-параметр; HIP либо вернёт указатель, либо код ошибки.
+        let rc = unsafe { malloc(&mut p, bytes.max(1), HOST_MALLOC_DEFAULT) };
+        if rc != 0 || p.is_null() {
+            return Err(self.call_error("hipHostMalloc", rc));
+        }
+        Ok(PinnedHost { ptr: p, size: bytes, free })
+    }
+
+    /// Поток: копии и ядра в нём выполняются по порядку, а синхронизация —
+    /// одна на всю цепочку (`hipStreamSynchronize`), а не после каждого шага.
+    pub fn stream(&self) -> Result<HipStream, Error> {
+        let create = self
+            .f
+            .stream_create
+            .ok_or_else(|| Error::Module("hipStreamCreate нет в этой HIP".into()))?;
+        let sync = self
+            .f
+            .stream_sync
+            .ok_or_else(|| Error::Module("hipStreamSynchronize нет в этой HIP".into()))?;
+        let destroy = self
+            .f
+            .stream_destroy
+            .ok_or_else(|| Error::Module("hipStreamDestroy нет в этой HIP".into()))?;
+        let mut h: HipStreamT = std::ptr::null_mut();
+        // SAFETY: out-параметр.
+        let rc = unsafe { create(&mut h) };
+        if rc != 0 || h.is_null() {
+            return Err(self.call_error("hipStreamCreate", rc));
+        }
+        Ok(HipStream { handle: h, sync, destroy, error_string: self.f.error_string })
+    }
+
+    /// host → device асинхронно, в потоке `st`. Байт `offset..offset+src.len()`
+    /// буфера `dst` — так матрица уезжает кусками через один закреплённый буфер.
+    pub fn copy_h2d_at(
+        &self,
+        dst: &Buffer,
+        offset: usize,
+        src: &[u8],
+        st: &HipStream,
+    ) -> Result<(), Error> {
+        let cp = self
+            .f
+            .memcpy_async
+            .ok_or_else(|| Error::Module("hipMemcpyAsync нет в этой HIP".into()))?;
+        if offset.saturating_add(src.len()) > dst.size {
+            return Err(Error::Module(format!(
+                "copy_h2d_at: {} байт по смещению {offset} не влезает в буфер на {}",
+                src.len(),
+                dst.size
+            )));
+        }
+        let p = unsafe { (dst.ptr as *mut u8).add(offset) as *mut c_void };
+        // SAFETY: границы проверены, src живой до вызова (async-копия из
+        // закреплённой памяти завершается до конца вызова для pageable-источника
+        // и упорядочена потоком для закреплённого).
+        let rc = unsafe { cp(p, src.as_ptr() as *const c_void, src.len(), MEMCPY_H2D, st.handle) };
+        if rc != 0 {
+            return Err(self.call_error("hipMemcpyAsync(H2D)", rc));
+        }
+        Ok(())
+    }
+
+    /// device → host асинхронно, в потоке `st`.
+    pub fn copy_d2h_async(&self, dst: &mut [u8], src: &Buffer, st: &HipStream) -> Result<(), Error> {
+        let cp = self
+            .f
+            .memcpy_async
+            .ok_or_else(|| Error::Module("hipMemcpyAsync нет в этой HIP".into()))?;
+        if dst.len() > src.size {
+            return Err(Error::Module(format!(
+                "copy_d2h_async: {} байт больше буфера {}",
+                dst.len(),
+                src.size
+            )));
+        }
+        // SAFETY: границы проверены, dst живой и не переиспользуется до sync.
+        let rc = unsafe {
+            cp(
+                dst.as_mut_ptr() as *mut c_void,
+                src.ptr,
+                dst.len(),
+                MEMCPY_D2H,
+                st.handle,
+            )
+        };
+        if rc != 0 {
+            return Err(self.call_error("hipMemcpyAsync(D2H)", rc));
+        }
+        Ok(())
+    }
+
     /// Дождаться выполнения всех ядер в очереди по умолчанию.
     pub fn sync(&self) -> Result<(), Error> {
         // SAFETY: без аргументов.
@@ -804,6 +973,109 @@ impl DeviceInfo {
         // gfx906: 64 FP32-линии на CU
         let per_cu = 64f64.max(lanes / 4.0);
         2.0 * cu * per_cu * clk / 1e9
+    }
+}
+
+/// Закреплённая память хоста (`hipHostMalloc`).
+///
+/// Обычная `Vec<u8>` для PCIe — худший вариант: драйверу нельзя отдать её
+/// напрямую, он копирует данные в свой скрытый закреплённый буфер и ждёт. Отсюда
+/// и 740 МБ/с на 800-килобайтной матрице вместо ~6 ГБ/с.
+pub struct PinnedHost {
+    ptr: *mut c_void,
+    size: usize,
+    free: FnHostFree,
+}
+
+// SAFETY: закреплённая память — обычная память процесса, к которой обращаемся
+// только мы; HIP лишь фиксирует её страницы.
+unsafe impl Send for PinnedHost {}
+unsafe impl Sync for PinnedHost {}
+
+impl fmt::Debug for PinnedHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PinnedHost({:p}, {} Б)", self.ptr, self.size)
+    }
+}
+
+impl PinnedHost {
+    pub fn len(&self) -> usize {
+        self.size
+    }
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+    /// Срез для записи перед отправкой на устройство.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr выделен hipHostMalloc на size байт и жив, пока жив self;
+        // &mut self гарантирует уникальность.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.size) }
+    }
+    /// Срез для чтения после копии с устройства.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: то же, но по разделяемой ссылке — содержимое пишет только HIP.
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.size) }
+    }
+}
+
+impl Drop for PinnedHost {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: ptr получен из hipHostMalloc этого рантайма.
+            unsafe {
+                (self.free)(self.ptr);
+            }
+        }
+    }
+}
+
+/// Поток HIP (`hipStream_t`): очередь копий и ядер с одной точкой синхронизации.
+pub struct HipStream {
+    handle: HipStreamT,
+    sync: FnStreamSync,
+    destroy: FnStreamDestroy,
+    error_string: FnErrorString,
+}
+
+// SAFETY: хэндл потока неизменяем; HIP сам синхронизирует внутренние вызовы,
+// а наш бэкенд держит поток под мьютексом кэша.
+unsafe impl Send for HipStream {}
+unsafe impl Sync for HipStream {}
+
+impl fmt::Debug for HipStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HipStream({:p})", self.handle)
+    }
+}
+
+impl HipStream {
+    /// Дождаться, пока в потоке выполнятся все поставленные копии и ядра.
+    pub fn sync(&self) -> Result<(), Error> {
+        // SAFETY: хэндл получен из hipStreamCreate и ещё не уничтожен.
+        let rc = unsafe { (self.sync)(self.handle) };
+        if rc != 0 {
+            return Err(Error::Call {
+                func: "hipStreamSynchronize",
+                code: rc,
+                // SAFETY: HIP возвращает C-строку, живущую до следующего вызова.
+                msg: unsafe { CStr::from_ptr((self.error_string)(rc)) }
+                    .to_string_lossy()
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HipStream {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: хэндл из hipStreamCreate; ядра к этому моменту
+            // синхронизированы вызывающим.
+            unsafe {
+                (self.destroy)(self.handle);
+            }
+        }
     }
 }
 
@@ -923,6 +1195,21 @@ impl Kernel {
         shared: u32,
         params: &mut [*mut c_void],
     ) -> Result<(), Error> {
+        self.launch_on(None, grid, block, shared, params)
+    }
+
+    /// То же, но в конкретном потоке: `None` — очередь по умолчанию.
+    ///
+    /// Поток нужен, чтобы цепочка «копия x → ядро → копия y» шла по порядку
+    /// и ждала один раз (`hipStreamSynchronize`), а не после каждого шага.
+    pub fn launch_on(
+        &self,
+        stream: Option<&HipStream>,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared: u32,
+        params: &mut [*mut c_void],
+    ) -> Result<(), Error> {
         // SAFETY: все аргументы — значения; params живёт на время вызова.
         let rc = unsafe {
             (self.launch)(
@@ -934,7 +1221,7 @@ impl Kernel {
                 block.1,
                 block.2,
                 shared,
-                std::ptr::null_mut(),
+                stream.map_or(std::ptr::null_mut(), |s| s.handle),
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
             )
