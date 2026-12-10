@@ -9,5 +9,8 @@
 /fulcrum-*.tar.gz
 /fulcrum-*.tar.gz.sha256
 
+# локальный env (пути этой машины); образец — .env.example
+/.env
+
 # env-файл от scripts/gfx906-up.sh (gid групп и пути этой машины)
 /.env.gfx906

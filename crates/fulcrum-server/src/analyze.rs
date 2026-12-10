@@ -64,6 +64,42 @@ pub fn models_json(dir: &Path) -> String {
 /// каталог есть но пуст, каталог есть и в нём файлы — только не `.gguf`
 /// (например, смонтировали не тот каталог). И главное: путь `/models` — это
 /// путь **внутри контейнера**, слева в `-v` должен стоять хостовый каталог.
+/// Куда смонтирован каталог на хосте — по `/proc/self/mountinfo`.
+///
+/// Зачем: «в /models 2 файл(ов), но ни одного *.gguf» чаще всего значит, что
+/// в контейнер уехал не тот каталог (`./models` рядом с compose вместо
+/// `/home/admin/models`). Видно это только по источнику монтирования, а он
+/// известен лишь изнутри — вот он и печатается.
+fn mount_source(mountinfo: &str, dir: &Path) -> Option<String> {
+    let want = dir.to_string_lossy();
+    let mut best: Option<(usize, String)> = None;
+    for line in mountinfo.lines() {
+        let (left, right) = line.split_once(" - ")?;
+        let left: Vec<&str> = left.split_whitespace().collect();
+        let right: Vec<&str> = right.split_whitespace().collect();
+        if left.len() < 5 || right.len() < 2 {
+            continue;
+        }
+        let point = left[4].replace("\\040", " ");
+        // у bind-монтирования (наш случай) хостовый каталог лежит в «корне»
+        // монтирования (поле 4), а не в источнике: там имя устройства
+        // (`/dev/sda5`) или `tmpfs`. Берём корень, если он не «/».
+        let root = left[3].replace("\\040", " ");
+        let source = if root != "/" {
+            root
+        } else {
+            right[1].replace("\\040", " ")
+        };
+        // вложенные монтирования: берём самое длинное совпадение
+        let fits = want == point
+            || (want.starts_with(&point) && point.len() > 1 && want[point.len()..].starts_with('/'));
+        if fits && best.as_ref().map(|(l, _)| point.len() > *l).unwrap_or(true) {
+            best = Some((point.len(), source));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
 fn empty_hint(dir: &Path) -> String {
     let entries: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -88,8 +124,19 @@ fn empty_hint(dir: &Path) -> String {
         Ok(v) if !v.is_empty() => format!("путь задан в FULCRUM_MODELS_DIR={v}"),
         _ => "FULCRUM_MODELS_DIR не задан, поэтому берём /models".to_string(),
     };
+    let mounted = std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .and_then(|mi| mount_source(&mi, dir))
+        .map(|src| {
+            format!(
+                " Сейчас в {} смонтирован хостовый {src} — если модели лежат в другом каталоге, \
+                 пересоздайте контейнер с `MODELS_DIR=<нужный каталог>`.",
+                dir.display()
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "{what} ({from}). {} — это каталог ВНУТРИ контейнера: смонтируйте в него каталог \
+        "{what} ({from}).{mounted} {} — это каталог ВНУТРИ контейнера: смонтируйте в него каталог \
          с моделями с хоста, `-v <каталог на хосте>:{}:rw` (слева — хостовый путь, там где \
          лежат .gguf; справа — то, что видит контейнер), и проверьте: `docker exec <имя> \
          ls {}`. Другой каталог внутри контейнера задаётся `-e FULCRUM_MODELS_DIR=...`. \
@@ -329,5 +376,50 @@ mod tests {
                 assert!(body.contains("незнакома"), "{body}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::mount_source;
+    use std::path::Path;
+
+    const INFO: &str = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+30 22 8:5 /home/admin/projects/fulcrum/models /models rw,relatime shared:2 - ext4 /dev/sda5 rw
+31 22 0:40 / /proc rw - proc proc rw
+32 30 8:5 /home/admin/models /models/sub rw - ext4 /dev/sda5 rw
+";
+
+    /// Источник монтирования — единственное, чем можно объяснить «в /models не
+    /// те файлы»: показываем хостовый путь, а не только путь в контейнере.
+    #[test]
+    fn mount_source_finds_the_host_directory() {
+        assert_eq!(
+            mount_source(INFO, Path::new("/models")).as_deref(),
+            Some("/home/admin/projects/fulcrum/models")
+        );
+        // вложенное монтирование перекрывает внешнее
+        assert_eq!(
+            mount_source(INFO, Path::new("/models/sub")).as_deref(),
+            Some("/home/admin/models")
+        );
+    }
+
+    #[test]
+    fn mount_source_is_none_for_unmounted_paths() {
+        assert_eq!(mount_source(INFO, Path::new("/other/place")), None);
+        assert_eq!(mount_source("", Path::new("/models")), None);
+        assert_eq!(mount_source("мусор\nещё мусор", Path::new("/models")), None);
+    }
+
+    /// Пробелы в путях docker экранирует как `\040` — иначе путь рвётся.
+    #[test]
+    fn mount_source_unescapes_spaces() {
+        let info = "40 22 8:5 /home/admin/my\\040models /models rw - ext4 /dev/sda5 rw\n";
+        assert_eq!(
+            mount_source(info, Path::new("/models")).as_deref(),
+            Some("/home/admin/my models")
+        );
     }
 }
