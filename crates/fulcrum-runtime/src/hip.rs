@@ -42,6 +42,10 @@ pub const KERNEL_QUANT_LDS: &str = "gemv_quant_lds";
 pub const KERNEL_QUANT_SET: &str = "gemv_quant_set";
 /// Тот же пакет с `x` из глобальной памяти (широкие матрицы, `FULCRUM_GEMV_LDS=0`).
 pub const KERNEL_QUANT_SET_G: &str = "gemv_quant_set_g";
+/// Q4_K × q8_1 через `dp4a`: веса и активация целые.
+pub const KERNEL_Q4K_I8: &str = "gemv_q4k_i8";
+/// То же, пачкой матриц.
+pub const KERNEL_Q4K_I8_SET: &str = "gemv_q4k_i8_set";
 /// Сколько матриц влезает в один запуск (совпадает с `MAX_SET` в ядре).
 pub const MAX_SET: usize = 16;
 
@@ -379,6 +383,8 @@ pub struct Stats {
     /// Сколько раз матрицы сливались в один запуск и на сколько запусков меньше.
     pub set_calls: u64,
     pub launches_saved: u64,
+    /// Сколько GEMV посчитано целочисленным ядром (Q4_K × q8_1, `dp4a`).
+    pub int8_gemv: u64,
 }
 
 impl Stats {
@@ -408,6 +414,12 @@ impl Stats {
             out.push_str(&format!(
                 " · пакетов {} (−{} запусков)",
                 self.set_calls, self.launches_saved
+            ));
+        }
+        if self.int8_gemv > 0 {
+            out.push_str(&format!(
+                " · int8-ядро {} (Q4_K × q8_1, dp4a; FULCRUM_GEMV_INT8=0 — обратно на float)",
+                self.int8_gemv
             ));
         }
         out.push_str(if self.fast {
@@ -456,6 +468,11 @@ pub struct HipBackend {
     kernel_quant_set: Option<Kernel>,
     /// Пакет без LDS (когда `x` не влезает или LDS выключен).
     kernel_quant_set_g: Option<Kernel>,
+    /// Целочисленное ядро Q4_K × q8_1 (`dp4a`), поштучно и пачкой.
+    kernel_q4k_i8: Option<Kernel>,
+    kernel_q4k_i8_set: Option<Kernel>,
+    /// Включён ли int8-путь активаций (`FULCRUM_GEMV_INT8`, по умолчанию да).
+    int8: bool,
     /// Брать ли LDS-вариант, когда он есть и `x` влезает в LDS.
     lds: bool,
     cache: Mutex<Cache>,
@@ -494,11 +511,20 @@ impl HipBackend {
         let kernel_quant_lds = module.kernel(KERNEL_QUANT_LDS).ok();
         let kernel_quant_set = module.kernel(KERNEL_QUANT_SET).ok();
         let kernel_quant_set_g = module.kernel(KERNEL_QUANT_SET_G).ok();
+        let kernel_q4k_i8 = module.kernel(KERNEL_Q4K_I8).ok();
+        let kernel_q4k_i8_set = module.kernel(KERNEL_Q4K_I8_SET).ok();
         // Выключатель для A/B на железе: FULCRUM_GEMV_LDS=0 → вариант через
         // глобальную память. Остальные значения — авто (LDS, если влезает).
         let lds = std::env::var("FULCRUM_GEMV_LDS")
             .map(|v| v != "0" && v != "false" && v != "no")
             .unwrap_or(true);
+        // int8-активации (Q4_K × q8_1 через dp4a). Включены, если ядро есть:
+        // это и есть рабочий путь 35B-модели. `FULCRUM_GEMV_INT8=0` возвращает
+        // float-ядро — для A/B и для проверки, что числа сходятся.
+        let int8 = std::env::var("FULCRUM_GEMV_INT8")
+            .map(|v| v != "0" && v != "false" && v != "no")
+            .unwrap_or(true)
+            && kernel_q4k_i8.is_some();
         let budget = match std::env::var("FULCRUM_VRAM_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -525,6 +551,9 @@ impl HipBackend {
             kernel_quant_lds,
             kernel_quant_set,
             kernel_quant_set_g,
+            kernel_q4k_i8,
+            kernel_q4k_i8_set,
+            int8,
             lds,
             cache: Mutex::new(cache),
             stats: Mutex::new(Stats { fast, ..Stats::default() }),
@@ -537,6 +566,14 @@ impl HipBackend {
     /// L2). Поэтому переключатель можно ставить по результату `fulcrum bench`.
     pub fn with_gemv_lds(mut self, on: bool) -> HipBackend {
         self.lds = on;
+        self
+    }
+
+    /// int8-активации для Q4_K (`FULCRUM_GEMV_INT8=0` выключает их из окружения;
+    /// здесь то же самое для тестов: сверка форматов идёт на float-пути, а
+    /// int8 проверяется отдельно, со своим допуском).
+    pub fn with_gemv_int8(mut self, on: bool) -> HipBackend {
+        self.int8 = on && self.kernel_q4k_i8.is_some();
         self
     }
 
@@ -613,6 +650,7 @@ impl HipBackend {
     /// Общая часть обоих GEMV: загрузить веса, прогнать ядро, забрать `y`.
     ///
     /// `quant` — какие аргументы готовить (7 для `gemv_quant`, 5 для `gemv_f32`).
+    /// `i8` — ядро ждёт упакованный q8_1 вместо `x` в f32.
     fn run_gemv(
         &self,
         kern: &Kernel,
@@ -620,6 +658,7 @@ impl HipBackend {
         g: &Gemv<'_>,
         y: &mut [f32],
         quant: bool,
+        i8: bool,
     ) -> Result<(), String> {
         let in_dim = g.in_dim();
         let key: Key = (g.rows.as_ptr() as usize, g.rows.len(), g.dtype as u32);
@@ -661,7 +700,14 @@ impl HipBackend {
         //
         // Порядок важен для быстрого пути: копия x → запуск → копия y идут в
         // одном потоке, поэтому ждём один раз в конце, а не после каждого шага.
-        let x_bytes = std::mem::size_of_val(g.x);
+        // В int8-ядро `x` едет не как f32, а упакованным q8_1: вчетверо меньше
+        // по PCIe и уже готовым к `dp4a`.
+        let packed = if i8 { Some(pack_q8_1(g.x)) } else { None };
+        let xb: &[u8] = match &packed {
+            Some(p) => p,
+            None => as_bytes(g.x),
+        };
+        let x_bytes = xb.len();
         let y_bytes = g.n_out * 4;
         let t_copy = Instant::now();
         let xbuf = cache.x.take(x_bytes, &self.hip)?;
@@ -669,15 +715,12 @@ impl HipBackend {
             Some(tp) => {
                 let Transport { stream, x: px, .. } = tp;
                 Transport::ensure(px, x_bytes, &self.hip)?;
-                px.as_mut_slice()[..x_bytes].copy_from_slice(as_bytes(g.x));
+                px.as_mut_slice()[..x_bytes].copy_from_slice(xb);
                 self.hip
                     .copy_h2d_at(&xbuf, 0, &px.as_slice()[..x_bytes], stream)
                     .map_err(|e| e.to_string())?;
             }
-            None => self
-                .hip
-                .copy_h2d(&xbuf, as_bytes(g.x))
-                .map_err(|e| e.to_string())?,
+            None => self.hip.copy_h2d(&xbuf, xb).map_err(|e| e.to_string())?,
         }
         let ybuf = cache.y.take(y_bytes, &self.hip)?;
         let ms_copy_in = t_copy.elapsed().as_secs_f64() * 1000.0;
@@ -689,7 +732,11 @@ impl HipBackend {
         let mut p_out = g.n_out as i32;
         let grid = (g.n_out as u32).div_ceil(ROWS_PER_BLOCK);
 
-        if quant {
+        // У int8-ядра пять аргументов (формат и ширину строки оно знает из n_in),
+        // у `gemv_quant`/`gemv_quant_lds` — семь. Раскладка весов задаётся
+        // флагом `quant`, а он же решает, что делать с весами, поэтому
+        // количество аргументов считается отдельно.
+        if quant && !i8 {
             let mut p_dtype = g.dtype as u32 as i32;
             let mut p_row = g.row_bytes as i32;
             let mut params: [*mut std::ffi::c_void; 7] = [
@@ -785,7 +832,9 @@ impl HipBackend {
             if quant {
                 st.quant_gemv += 1;
             }
-            if quant && shared > 0 {
+            if i8 {
+                st.int8_gemv += 1;
+            } else if quant && shared > 0 {
                 st.lds_gemv += 1;
             }
         }
@@ -807,12 +856,16 @@ impl HipBackend {
     /// Что даёт: на MoE-слое было `2·k + 1` запусков (gate/up каждого эксперта
     /// плюс down каждого), стало два — один на все gate/up (у них общий `x`) и
     /// один на все down (у каждого свой `x`). Синхронизация одна на пакет.
+    /// `lds` — ядро само кладёт `x` в разделяемую память; `i8` — `x` упакован
+    /// в q8_1 (int8-ядро). Оба флага влияют только на то, что именно уезжает
+    /// в `x` и с каким `shared` запускается ядро.
     fn run_set(
         &self,
         kern: &Kernel,
         jobs: &mut [GemvJob<'_>],
         in_dim: usize,
         lds: bool,
+        i8: bool,
     ) -> Result<(), String> {
         let n = jobs.len();
         let dtype = jobs[0].g.dtype;
@@ -857,33 +910,38 @@ impl HipBackend {
         // `x` один и тот же, поэтому копия одна на пакет, а не по штуке.
         let mut sent: Vec<(*const f32, *mut std::ffi::c_void)> = Vec::new();
         let mut xkeep: Vec<(usize, Buffer)> = Vec::new();
+        // Упакованные q8_1 живут до конца запуска: ядро читает их с карты.
+        let mut packed_keep: Vec<Vec<u8>> = Vec::new();
         for (i, j) in jobs.iter().enumerate() {
             let g = &j.g;
             if let Some((_, ptr)) = sent.iter().find(|(p, _)| *p == g.x.as_ptr()) {
                 args.x[i] = *ptr;
                 continue;
             }
+            let xb: &[u8] = if i8 {
+                packed_keep.push(pack_q8_1(g.x));
+                &packed_keep[packed_keep.len() - 1]
+            } else {
+                as_bytes(g.x)
+            };
             // Слоты `x` переиспользуются по номеру внутри пакета: иначе они
             // копились бы по одному за запуск (а в слоте живёт видеопамять).
             let slot = xkeep.len();
             if cache.xs.len() <= slot {
                 cache.xs.push(Slot::default());
             }
-            let x_bytes = std::mem::size_of_val(g.x);
+            let x_bytes = xb.len();
             let xbuf = cache.xs[slot].take(x_bytes, &self.hip)?;
             match cache.tp.as_mut() {
                 Some(tp) => {
                     let Transport { stream, x: px, .. } = tp;
                     Transport::ensure(px, x_bytes, &self.hip)?;
-                    px.as_mut_slice()[..x_bytes].copy_from_slice(as_bytes(g.x));
+                    px.as_mut_slice()[..x_bytes].copy_from_slice(xb);
                     self.hip
                         .copy_h2d_at(&xbuf, 0, &px.as_slice()[..x_bytes], stream)
                         .map_err(|e| e.to_string())?;
                 }
-                None => self
-                    .hip
-                    .copy_h2d(&xbuf, as_bytes(g.x))
-                    .map_err(|e| e.to_string())?,
+                None => self.hip.copy_h2d(&xbuf, xb).map_err(|e| e.to_string())?,
             }
             args.x[i] = xbuf.device_ptr();
             sent.push((g.x.as_ptr(), xbuf.device_ptr()));
@@ -1004,7 +1062,9 @@ impl HipBackend {
             st.ms_kernel += ms_kernel;
             st.ms_copy += ms_copy;
             st.quant_gemv += n as u64;
-            if shared > 0 {
+            if i8 {
+                st.int8_gemv += n as u64;
+            } else if shared > 0 {
                 st.lds_gemv += n as u64;
             }
             st.set_calls += 1;
@@ -1012,6 +1072,38 @@ impl HipBackend {
         }
         Ok(())
     }
+}
+
+/// Упакованный q8_1 для int8-ядра: `[int8 q[n]] [f32 d[n/32]] [f32 s[n/32]]`.
+///
+/// Шкала — на каждые 32 значения: `d = max|x| / 127`, `q = round(x / d)` в
+/// `-127..127`, `s` — сумма **настоящих** `x` по подблоку (член `dmin·m` у Q4_K
+/// считается по ней, поэтому квантование его не портит). Раскладка совпадает с
+/// тем, что читает `q4k_i8_row_dot` в `gemv_f32.hip`, и с заглушкой в тестах.
+pub fn pack_q8_1(x: &[f32]) -> Vec<u8> {
+    let n = x.len();
+    let nb = n.div_ceil(32);
+    let mut out = vec![0u8; n + nb * 8];
+    let (q, rest) = out.split_at_mut(n);
+    let (d, s) = rest.split_at_mut(nb * 4);
+    for b in 0..nb {
+        let lo = b * 32;
+        let hi = (lo + 32).min(n);
+        let mut mx = 0f32;
+        let mut sum = 0f32;
+        for v in &x[lo..hi] {
+            mx = mx.max(v.abs());
+            sum += v;
+        }
+        let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+        for i in lo..hi {
+            let v = (x[i] / scale).round().clamp(-127.0, 127.0) as i8;
+            q[i] = v as u8;
+        }
+        d[b * 4..b * 4 + 4].copy_from_slice(&scale.to_le_bytes());
+        s[b * 4..b * 4 + 4].copy_from_slice(&sum.to_le_bytes());
+    }
+    out
 }
 
 /// Сколько значений в блоке у форматов, которые разбирает `gemv_quant`.
@@ -1066,6 +1158,16 @@ impl Backend for HipBackend {
         Some(self.stats.lock().map(|s| s.line()).unwrap_or_default())
     }
 
+    /// Активации для Q4_K считаются в int8 (`q8_1`), а не в f32: это меняет
+    /// точность, и об этом надо говорить вслух (`fulcrum bench` печатает).
+    fn activation_format(&self) -> &'static str {
+        if self.int8 && self.kernel_q4k_i8.is_some() {
+            "q8_1"
+        } else {
+            "f32"
+        }
+    }
+
     /// Пакет GEMV: если матрицы одного формата и ширины и ядро пакета есть в
     /// `.hsaco` — один запуск на весь пакет, иначе по очереди (старое поведение).
     fn gemv_many(&self, jobs: &mut [GemvJob<'_>]) -> Result<(), String> {
@@ -1098,6 +1200,15 @@ impl Backend for HipBackend {
         if !uniform || !quantized {
             return self.gemv_many_one_by_one(jobs);
         }
+        // Q4_K целиком уходит в целочисленное ядро: пакет — тоже.
+        if self.int8 && first.dtype == DType::Q4_K && in_dim % 256 == 0 {
+            if let Some(kern) = &self.kernel_q4k_i8_set {
+                for chunk in jobs.chunks_mut(MAX_SET) {
+                    self.run_set(kern, chunk, in_dim, false, true)?;
+                }
+                return Ok(());
+            }
+        }
         // LDS-вариант берём, когда `x` в него влезает и он не выключен; иначе —
         // пакет без LDS (пакетирование важнее, чем источник `x`).
         let lds = self.lds && in_dim * 4 <= LDS_CAP;
@@ -1109,7 +1220,7 @@ impl Backend for HipBackend {
         };
         // Больше MAX_SET матриц за раз билдер не отдаёт, но бэкенд не доверяет.
         for chunk in jobs.chunks_mut(MAX_SET) {
-            self.run_set(kern, chunk, in_dim, lds)?;
+            self.run_set(kern, chunk, in_dim, lds, false)?;
         }
         Ok(())
     }
@@ -1128,6 +1239,15 @@ impl Backend for HipBackend {
             return Err(format!("{}: y короче, чем n_out", g.name));
         }
 
+        // Q4_K × q8_1: целочисленное ядро (`dp4a`). Веса уже 4-битные, поэтому
+        // самое дорогое в этом ядре — поток x; в int8 его вчетверо меньше, а
+        // умножение со сложением считает одна инструкция на четыре значения.
+        if self.int8 && g.dtype == DType::Q4_K && g.in_dim() % 256 == 0 {
+            if let Some(kern) = &self.kernel_q4k_i8 {
+                return self.run_gemv(kern, 0, g, y, true, true);
+            }
+        }
+
         // Квантованные веса (Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS) не раздуваем в f32:
         // гоняем ядро прямо по байтам файла. 22 ГБ модели в f32 стали бы 88 ГБ.
         if let Some(kq) = &self.kernel_quant {
@@ -1141,11 +1261,11 @@ impl Backend for HipBackend {
                         }
                         _ => (kq, 0),
                     };
-                    return self.run_gemv(kern, shared, g, y, true);
+                    return self.run_gemv(kern, shared, g, y, true, false);
                 }
             }
         }
-        self.run_gemv(&self.kernel, 0, g, y, false)
+        self.run_gemv(&self.kernel, 0, g, y, false, false)
     }
 }
 

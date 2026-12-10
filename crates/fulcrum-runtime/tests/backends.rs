@@ -131,6 +131,9 @@ fn hip_backend_handles_q4k_weights() {
     };
     let path = spec.gguf_q4k().write("hip-q4k-parity");
 
+    // int8-активации — отдельный тест со своим допуском; здесь сверяется
+    // раскладка форматов, поэтому путь float.
+    let backend = backend.with_gemv_int8(false);
     let mut cpu = LlamaModel::load(&path).unwrap();
     let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
 
@@ -525,7 +528,9 @@ fn quant_parity(dtype: u32, name: &str) {
 
     let path = synth_quantized(&format!("hip-{name}-parity"), dtype);
     let mut cpu = LlamaModel::load(&path).unwrap();
-    let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
+    // раскладка формата, а не точность активаций: сверяемся на float-пути
+    let mut gpu =
+        LlamaModel::load_with_backend(&path, Box::new(backend.with_gemv_int8(false))).unwrap();
 
     for prompt in [&[3u32, 17, 42][..], &[7, 2][..]] {
         let a = cpu.eval_tokens(prompt);
@@ -572,7 +577,8 @@ fn hip_fast_transport_is_reported_and_computes_same_numbers() {
 
     let path = synth_quantized("hip-fast-transport", 12);
     let mut cpu = LlamaModel::load(&path).unwrap();
-    let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
+    let mut gpu =
+        LlamaModel::load_with_backend(&path, Box::new(backend.with_gemv_int8(false))).unwrap();
     let a = cpu.eval_tokens(&[3, 17, 42]);
     let b = gpu.eval_tokens(&[3, 17, 42]);
     assert!(max_rel_diff(&a, &b) < 1e-6);
@@ -597,7 +603,8 @@ fn hip_small_budget_still_parity_and_uses_pool() {
     let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
     let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
         .unwrap()
-        .with_vram_budget(1);
+        .with_vram_budget(1)
+        .with_gemv_int8(false);
     let path = synth_quantized("hip-tight-budget", 12);
     let mut cpu = LlamaModel::load(&path).unwrap();
     let mut gpu = LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap();
@@ -627,7 +634,8 @@ fn hip_lds_kernel_is_bitwise_same_as_global_x() {
         let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
         let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
             .unwrap()
-            .with_gemv_lds(lds);
+            .with_gemv_lds(lds)
+            .with_gemv_int8(false);
         LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap()
     };
 
@@ -773,4 +781,109 @@ fn hip_gemv_many_matches_one_by_one_bitwise() {
     }
     assert_eq!(ref_a, y_a, "неоднородный пакет посчитан иначе");
     assert_eq!(ref_b, y_b, "неоднородный пакет посчитан иначе");
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+    for (x, y) in a.iter().zip(b.iter()) {
+        ab += *x as f64 * *y as f64;
+        aa += *x as f64 * *x as f64;
+        bb += *y as f64 * *y as f64;
+    }
+    if aa == 0.0 || bb == 0.0 {
+        return 0.0;
+    }
+    (ab / (aa.sqrt() * bb.sqrt())) as f32
+}
+
+/// int8-путь (Q4_K × q8_1 через `dp4a`) обязан считать «те же» логиты, что и
+/// float-путь: 8-битные активации дают ошибку порядка 1e-4…1e-2 относительно,
+/// но направление вектора и порядок логитов обязаны совпасть — иначе это не
+/// квантование, а сломанная раскладка.
+///
+/// Сверка идёт с CPU (независимый деквант) и с float-путём того же бэкенда:
+/// первое ловит неверный `pack_q8_1`, второе — неверное чтение шкал в ядре.
+#[test]
+fn hip_int8_kernel_is_within_quantization_noise() {
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let path = synth_quantized("hip-int8-q4k", 12);
+    let mut cpu = LlamaModel::load(&path).unwrap();
+
+    let load = |int8: bool| -> LlamaModel {
+        let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+        let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
+            .unwrap()
+            .with_gemv_int8(int8);
+        LlamaModel::load_with_backend(&path, Box::new(backend)).unwrap()
+    };
+    let mut fast = load(true);
+    let mut exact = load(false);
+
+    for prompt in [&[3u32, 17, 42][..], &[7, 2][..]] {
+        let a = cpu.eval_tokens(prompt);
+        let f = fast.eval_tokens(prompt);
+        let e = exact.eval_tokens(prompt);
+        // float-путь совпадает с CPU почти точно, int8 — в пределах шума
+        assert!(max_rel_diff(&a, &e) < 1e-6, "float-путь сломался на {prompt:?}");
+        let d = max_rel_diff(&a, &f);
+        assert!(d < 3e-2, "int8 ушёл от CPU на {prompt:?}: {d:e}");
+        let cos = cosine(&a, &f);
+        assert!(cos > 0.999, "int8 поменял направление логитов: cos={cos}");
+        // и top-1 тот же: именно это видно в тексте, а не в допусках
+        let top = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|x, y| x.1.partial_cmp(y.1).unwrap())
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        assert_eq!(top(&a), top(&f), "int8 сменил top-1 на {prompt:?}");
+    }
+
+    let line = fast.backend_stats().unwrap();
+    assert!(line.contains("int8-ядро"), "int8-ядро не включилось: {line}");
+    assert!(line.contains("пакетов"), "пакет для int8 не сработал: {line}");
+    assert_eq!(fast.activation_format(), "q8_1");
+    assert_eq!(exact.activation_format(), "f32");
+}
+
+/// Упаковка `x` в q8_1: шкала на каждые 32 значения, сумма — по настоящим `x`,
+/// восстановление в пределах шага квантования. Ошибка здесь тихо ломает все
+/// int8-GEMV сразу, а видно её только по качеству текста.
+#[test]
+fn pack_q8_1_keeps_scales_and_sums() {
+    use fulcrum_runtime::hip::pack_q8_1;
+
+    let n = 256;
+    let x: Vec<f32> = (0..n)
+        .map(|i| ((i as f32) * 0.05).sin() * ((i / 32) as f32 * 0.3 + 0.5))
+        .collect();
+    let p = pack_q8_1(&x);
+    assert_eq!(p.len(), n + (n / 32) * 8, "раскладка [int8][d][s]");
+
+    let q: Vec<i8> = p[..n].iter().map(|b| *b as i8).collect();
+    let d: Vec<f32> = (0..n / 32)
+        .map(|b| f32::from_le_bytes(p[n + b * 4..n + b * 4 + 4].try_into().unwrap()))
+        .collect();
+    let s: Vec<f32> = (0..n / 32)
+        .map(|b| {
+            let at = n + n / 32 * 4 + b * 4;
+            f32::from_le_bytes(p[at..at + 4].try_into().unwrap())
+        })
+        .collect();
+
+    for b in 0..n / 32 {
+        let real: Vec<f32> = x[b * 32..(b + 1) * 32].to_vec();
+        let mx = real.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!((d[b] - mx / 127.0).abs() <= 1e-6 * mx.max(1.0), "шкала {b}");
+        let sum: f32 = real.iter().sum();
+        assert!((s[b] - sum).abs() <= 1e-5 * sum.abs().max(1.0), "сумма {b}");
+        for (i, v) in real.iter().enumerate() {
+            let back = q[b * 32 + i] as f32 * d[b];
+            assert!((back - v).abs() <= d[b], "значение {}: {back} против {v}", b * 32 + i);
+        }
+    }
 }

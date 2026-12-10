@@ -398,3 +398,127 @@ __device__ __forceinline__ float quant_row_dot(const unsigned char *__restrict__
 
     return acc;
 }
+
+// --- Q4_K × q8_1: целочисленное ядро (dp4a) ----------------------------------
+//
+// Зачем. У Q4_K веса уже 4-битные, а поток `x` в f32 — 4 байта на значение, то
+// есть по объёму в 8 раз больше самих весов; на строку выходит `n_in/2` байт
+// весов против `n_in·4` байт `x`. Плюс математика float: два умножения со
+// сложением на каждое значение. Если свести и активацию к 8 битам, скалярное
+// произведение становится целочисленным, а `v_dot4_i32_i8` считает четыре
+// умножения со сложением за одну инструкцию (на gfx906 эта инструкция есть).
+//
+// `x` приходит упакованным (готовит хост, `pack_q8_1` в hip.rs):
+//   [int8 q[n_in]] [float d[n_in/32]] [float s[n_in/32]]
+// q[i] = clamp(round(x[i] / d[i/32]), -127, 127), d — шкала подблока из 32
+// значений, s — сумма исходных x по нему (нужна члену `dmin·m` у Q4_K, иначе
+// пришлось бы складывать x по подблоку внутри ядра).
+//
+// Раскладка. Супер-блок Q4_K — 256 значений и 8 подблоков по 32. В `qs` байт j
+// хранит младшей 4-биткой значение j, старшей — значение j+32: четыре подряд
+// идущих байта дают сразу 4 «низких» и 4 «высоких» значения, по одному `dp4a`
+// на четвёрку. Значит 8 лейнов закрывают 64-значную группу, 32 лейна —
+// супер-блок, а вторая половина волны берёт следующий супер-блок (шаг 2).
+//
+// Умножение на шкалы делается по подблоку и в float: `(d·sc)·d_a·(int)dot`, а
+// член минимума `dmin·m` со знаком минус добавляет один лейн из восьми (t == 0)
+// уже по готовой сумме `s` — сумма всё равно сводится по всей волне, поэтому
+// распределение слагаемых по лейнам на результат не влияет.
+
+// 4 умножения int8 со сложением в int32. На gfx906 это `v_dot4_i32_i8`.
+__device__ __forceinline__ int dot4_i8(int a, int b, int c) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_sdot4)
+    return __builtin_amdgcn_sdot4(a, b, c, false);
+#endif
+#endif
+    // Переносимый путь: он же нужен заглушке HIP в тестах (g++).
+    const signed char a0 = (signed char)(a & 0xFF), a1 = (signed char)((a >> 8) & 0xFF);
+    const signed char a2 = (signed char)((a >> 16) & 0xFF), a3 = (signed char)((a >> 24) & 0xFF);
+    const signed char b0 = (signed char)(b & 0xFF), b1 = (signed char)((b >> 8) & 0xFF);
+    const signed char b2 = (signed char)((b >> 16) & 0xFF), b3 = (signed char)((b >> 24) & 0xFF);
+    return c + (int)a0 * (int)b0 + (int)a1 * (int)b1 + (int)a2 * (int)b2 + (int)a3 * (int)b3;
+}
+
+// Одна строка Q4_K на упакованном q8_1. Возвращает вклад лейна в `y[row]`.
+__device__ __forceinline__ float q4k_i8_row_dot(const unsigned char *__restrict__ r,
+                                                const unsigned char *__restrict__ xq,
+                                                int lane,
+                                                int n_in) {
+    const signed char *qa = (const signed char *)xq;
+    const float *xd = (const float *)(xq + n_in);            // шкалы подблоков
+    const float *xs = (const float *)(xq + n_in) + n_in / 32; // суммы подблоков
+
+    const int half = lane >> 5;        // 0/1: чётные или нечётные супер-блоки
+    const int g = (lane & 31) >> 3;    // 64-значная группа внутри супер-блока
+    const int t = lane & 7;            // четвёрка байт (= 8 значений) внутри группы
+
+    float acc = 0.0f;
+    const int nb = n_in / QK_K;
+    for (int b = half; b < nb; b += 2) {
+        const unsigned char *blk = r + b * 144;
+        const float d = h2f(*(const unsigned short *)blk);
+        const float dmin = h2f(*(const unsigned short *)(blk + 2));
+        const unsigned char *scales = blk + 4;
+        const unsigned char *p = blk + 16 + g * 32 + t * 4;
+
+        // 4 младших и 4 старших 4-битки — в две упаковки по 4 int8.
+        const int lo = (int)(p[0] & 0x0F) | ((int)(p[1] & 0x0F) << 8) |
+                       ((int)(p[2] & 0x0F) << 16) | ((int)(p[3] & 0x0F) << 24);
+        const int hi = (int)(p[0] >> 4) | ((int)(p[1] >> 4) << 8) |
+                       ((int)(p[2] >> 4) << 16) | ((int)(p[3] >> 4) << 24);
+
+        const int base = b * QK_K + g * 64;
+        const int qlo = *(const int *)(qa + base + 4 * t);
+        const int qhi = *(const int *)(qa + base + 32 + 4 * t);
+
+        float s0, m0, s1, m1;
+        k_scale_min(2 * g, scales, &s0, &m0);
+        k_scale_min(2 * g + 1, scales, &s1, &m1);
+        const int sub0 = b * 8 + 2 * g;
+
+        acc += (d * s0) * xd[sub0] * (float)dot4_i8(lo, qlo, 0);
+        acc += (d * s1) * xd[sub0 + 1] * (float)dot4_i8(hi, qhi, 0);
+        if (t == 0) {
+            // `s` — сумма настоящего x по подблоку: член минимума считается
+            // безошибочно, квантование его не портит.
+            acc -= (dmin * m0) * xs[sub0];
+            acc -= (dmin * m1) * xs[sub0 + 1];
+        }
+    }
+    return acc;
+}
+
+extern "C" __global__ void gemv_q4k_i8(const unsigned char *__restrict__ w,
+                                       const unsigned char *__restrict__ xq,
+                                       float *__restrict__ y,
+                                       int n_in,
+                                       int n_out) {
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wave = threadIdx.x / WAVE;
+    const int row = blockIdx.x * (blockDim.x / WAVE) + wave;
+    if (row >= n_out) {
+        return;
+    }
+    const int row_bytes = (n_in / QK_K) * 144;
+    const unsigned char *r = w + (long long)row * row_bytes;
+    row_epilogue(q4k_i8_row_dot(r, xq, lane, n_in), lane, y, row);
+}
+
+// Тот же счёт, но для пачки матриц: блок находит свою матрицу по `first_block`.
+extern "C" __global__ void gemv_q4k_i8_set(QuantSet s, int n_mat, int n_in,
+                                           int dtype, int row_bytes) {
+    int m = 0;
+    while (m + 1 < n_mat && int(blockIdx.x) >= s.first_block[m + 1]) {
+        ++m;
+    }
+    const int lane = threadIdx.x & (WAVE - 1);
+    const int wave = threadIdx.x / WAVE;
+    const int row = (int(blockIdx.x) - s.first_block[m]) * (int(blockDim.x) / WAVE) + wave;
+    if (row >= s.n_out[m]) {
+        return;
+    }
+    const unsigned char *r = (const unsigned char *)s.w[m] + (long long)row * row_bytes;
+    row_epilogue(q4k_i8_row_dot(r, (const unsigned char *)s.x[m], lane, n_in), lane,
+                 s.y[m], row);
+}

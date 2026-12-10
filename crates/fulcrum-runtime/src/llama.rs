@@ -1077,6 +1077,12 @@ impl LlamaModel {
         self.backend.stats_line()
     }
 
+    /// В каком виде бэкенд подаёт активации (`"f32"` или `"q8_1"`): int8
+    /// меняет точность Q4_K-GEMV, и это видно в `fulcrum bench`.
+    pub fn activation_format(&self) -> &'static str {
+        self.backend.activation_format()
+    }
+
     /// y = W · x. Работу делает бэкенд; сюда ошибки попадать не должны
     /// (форматы проверены при загрузке), но если попали — честный NaN.
     fn gemv(&self, w: &Weight, x: &[f32], y: &mut [f32]) {

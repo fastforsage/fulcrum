@@ -187,6 +187,14 @@ hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t module, const cha
         *fn = (hipFunction_t)5;
         return HIP_SUCCESS;
     }
+    if (strcmp(name, "gemv_q4k_i8") == 0) {
+        *fn = (hipFunction_t)6;
+        return HIP_SUCCESS;
+    }
+    if (strcmp(name, "gemv_q4k_i8_set") == 0) {
+        *fn = (hipFunction_t)7;
+        return HIP_SUCCESS;
+    }
     if (strcmp(name, "gemv_quant_lds") == 0) {
         /* LDS-вариант считает то же самое: копию x в LDS делает само ядро,
          * заглушка получает уже готовый указатель на x. */
@@ -346,6 +354,50 @@ static void dq_iq4_xs(const unsigned char *src, float *dst, int n) {
     }
 }
 
+/* Q4_K: 6-битные шкалы и минимумы — как k_scale_min в gemv_f32.hip */
+static void k_scale_min_stub(int j, const unsigned char *q, float *sc, float *m) {
+    if (j < 4) {
+        *sc = (float)(q[j] & 63);
+        *m = (float)(q[j + 4] & 63);
+    } else {
+        *sc = (float)((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+        *m = (float)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+/* Целочисленное Q4_K × q8_1 — та же математика, что в gemv_q4k_i8:
+ * `xq` = [int8 q[n_in]] [f32 d[n/32]] [f32 s[n/32]], шкалы подблоков по 32. */
+static void q4k_i8_row_stub(const unsigned char *r, const unsigned char *xq, int n_in,
+                            float *y, int row) {
+    const signed char *qa = (const signed char *)xq;
+    const float *xd = (const float *)(xq + n_in);
+    const float *xs = (const float *)(xq + n_in) + n_in / 32;
+    float acc = 0.0f;
+    for (int b = 0; b < n_in / 256; b++) {
+        const unsigned char *blk = r + (size_t)b * 144;
+        const float d = h2f_stub(*(const unsigned short *)blk);
+        const float dmin = h2f_stub(*(const unsigned short *)(blk + 2));
+        const unsigned char *scales = blk + 4;
+        for (int g = 0; g < 4; g++) {
+            const unsigned char *p = blk + 16 + g * 32;
+            for (int sub = 0; sub < 2; sub++) {
+                const int is = 2 * g + sub;
+                float sc, mn;
+                k_scale_min_stub(is, scales, &sc, &mn);
+                int dot = 0;
+                for (int i = 0; i < 32; i++) {
+                    const int q = sub == 0 ? (p[i] & 0x0F) : (p[i] >> 4);
+                    const int idx = b * 256 + g * 64 + sub * 32 + i;
+                    dot += q * (int)qa[idx];
+                }
+                acc += (d * sc) * xd[b * 8 + is] * (float)dot;
+                acc -= (dmin * mn) * xs[b * 8 + is];
+            }
+        }
+    }
+    y[row] = acc;
+}
+
 hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int gy,
                                  unsigned int gz, unsigned int bx, unsigned int by,
                                  unsigned int bz, unsigned int shared, hipStream_t stream,
@@ -394,6 +446,45 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
             }
         }
         free(row);
+        return HIP_SUCCESS;
+    }
+
+    if ((long)fn == 6) {
+        /* gemv_q4k_i8(w, xq, y, n_in, n_out) */
+        const unsigned char *w = *(const unsigned char **)params[0];
+        const unsigned char *xq = *(const unsigned char **)params[1];
+        float *y = *(float **)params[2];
+        const int n_in = *(const int *)params[3];
+        const int n_out = *(const int *)params[4];
+        const unsigned long rows_per_block = bx >= 64 ? bx / 64 : 1;
+        if ((unsigned long)gx * rows_per_block < (unsigned long)n_out) return 3;
+        fulcrum_stub_launch_count++;
+        fulcrum_stub_last_grid = (int)gx;
+        for (int r = 0; r < n_out; r++) {
+            q4k_i8_row_stub(w + (size_t)r * (size_t)(n_in / 256) * 144, xq, n_in, y, r);
+        }
+        return HIP_SUCCESS;
+    }
+
+    if ((long)fn == 7) {
+        /* gemv_q4k_i8_set(QuantSet s, n_mat, n_in, dtype, row_bytes) */
+        const void *set = *(const void *const *)params[0];
+        const int n_mat = *(const int *)params[1];
+        const int n_in = *(const int *)params[2];
+        const int row_bytes = *(const int *)params[4];
+        if (!set || n_mat <= 0 || n_mat > 16) return 6;
+        const char *base = (const char *)set;
+        const unsigned char *const *w = (const unsigned char *const *)base;
+        const unsigned char *const *x = (const unsigned char *const *)(base + 16 * sizeof(void *));
+        float *const *y = (float *const *)(base + 32 * sizeof(void *));
+        const int *n_out = (const int *)(base + 48 * sizeof(void *));
+        fulcrum_stub_launch_count++;
+        fulcrum_stub_last_grid = (int)gx;
+        for (int m = 0; m < n_mat; m++) {
+            for (int r = 0; r < n_out[m]; r++) {
+                q4k_i8_row_stub(w[m] + (size_t)r * (size_t)row_bytes, x[m], n_in, y[m], r);
+            }
+        }
         return HIP_SUCCESS;
     }
 
