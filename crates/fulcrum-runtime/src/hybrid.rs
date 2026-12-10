@@ -568,6 +568,11 @@ impl HybridModel {
         self.backend.name()
     }
 
+    /// Сколько байт весов сейчас на устройстве (CPU — 0).
+    pub fn vram_used(&self) -> usize {
+        self.backend.vram_used()
+    }
+
     pub fn backend_stats(&self) -> Option<String> {
         self.backend.stats_line()
     }

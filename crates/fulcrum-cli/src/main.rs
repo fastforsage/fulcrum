@@ -11,7 +11,7 @@ use std::io::Write;
 use fulcrum_gguf::GgufFile;
 use fulcrum_runtime::backend::{resolve_threads, Backend, CpuBackend, Gemv};
 use fulcrum_runtime::hip::HipBackend;
-use fulcrum_runtime::llama::LlamaModel;
+use fulcrum_runtime::model::AnyModel;
 use fulcrum_tokenizer::Tokenizer;
 
 /// Печать в stdout, которая не паникует на закрытом пайпе.
@@ -297,6 +297,16 @@ fn serve(args: Vec<String>) {
     }
 }
 
+/// Чем собран этот бинарь: версия + хеш из `FULCRUM_BUILD` (его ставит сборка
+/// образа). Нужен, чтобы «образ не пересобрался» перестало быть догадкой.
+fn build_stamp() -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    match std::env::var("FULCRUM_BUILD") {
+        Ok(b) if !b.trim().is_empty() => format!("{v}+{}", b.trim()),
+        _ => format!("{v}+local"),
+    }
+}
+
 /// Сказать в stderr, что файлу нужно для нашего графа — до чтения весов.
 ///
 /// Одна строка при удаче («архитектура, 12/12 параметров, подстановок нет»)
@@ -308,6 +318,16 @@ fn report_contract(path: &str) -> bool {
             let ok = c.ok();
             for line in c.log_lines() {
                 eprintln!("{line}");
+            }
+            if !ok {
+                // «модель не подходит» бывает двух видов: файл правда чужой или
+                // бинарь старше кода (в контейнере остался прежний образ). Без
+                // отметки сборки это не отличить, и полдня уходит не туда.
+                eprintln!(
+                    "сборка: {} — если архитектура должна поддерживаться, бинарь/образ старше кода: \
+                     пересоберите (docker compose up -d --build) или проверьте `fulcrum devices`",
+                    build_stamp()
+                );
             }
             ok
         }
@@ -717,7 +737,7 @@ fn ppl(path: &str, args: Vec<String>) {
         std::process::exit(1);
     }
     let t0 = std::time::Instant::now();
-    let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
+    let mut model = match AnyModel::open(std::path::Path::new(path), backend) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("ошибка: {e}");
@@ -729,7 +749,7 @@ fn ppl(path: &str, args: Vec<String>) {
     // Хвост, который не влезает в контекст, отбрасываем: PPL на обрезанном
     // тексте — это PPL другого текста, о нём надо предупредить.
     let mut ids = ids;
-    let ctx = model.cfg.ctx;
+    let ctx = model.ctx();
     if ids.len() > ctx {
         eprintln!("внимание: текст обрезан до {ctx} токенов (контекст модели)");
         ids.truncate(ctx);
@@ -753,7 +773,13 @@ fn ppl(path: &str, args: Vec<String>) {
     let per_tok = nll / n;
     let bits = per_tok / std::f64::consts::LN_2;
 
-    out!("модель:     {} слоёв, d={}, бэкенд {}", model.cfg.n_layers, model.cfg.d_model, model.backend_name());
+    out!(
+        "модель:     {} слоёв, d={}, граф {}, бэкенд {}",
+        model.n_layers(),
+        model.d_model(),
+        model.kind(),
+        model.backend_name()
+    );
     out!("загрузка:   {load_s:.1} c");
     out!("токенов:    {} (в зачёт {})", ids.len(), n as usize);
     out!("NLL:        {per_tok:.4} нат/токен, {bits:.4} бит/токен");
@@ -788,7 +814,10 @@ fn generate(path: &str, args: Vec<String>) {
         std::process::exit(1);
     }
     let t0 = std::time::Instant::now();
-    let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
+    // Граф выбирается по шапке: плотная/экспертная llama-семейка или гибрид
+    // qwen3.5 (линейные слои + полное внимание + MTP). Раньше здесь был
+    // `LlamaModel` напрямую, и гибридный файл падал на «нужен другой граф».
+    let mut model = match AnyModel::open(std::path::Path::new(path), backend) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("ошибка: {e}");
@@ -798,18 +827,16 @@ fn generate(path: &str, args: Vec<String>) {
     let load_s = t0.elapsed().as_secs_f32();
 
     if o.mlock {
-        let rep = if model.cfg.is_moe() {
-            model.lock_experts()
-        } else {
-            model.lock_all()
-        };
-        eprintln!("{}", rep.describe());
+        match model.lock_weights(false) {
+            Some(rep) => eprintln!("{}", rep.describe()),
+            None => eprintln!("--mlock: для гибридного графа прижатие весов пока не сделано — пропускаю"),
+        }
     }
 
     if o.ctx > 0 {
-        model.cfg.ctx = o.ctx.min(model.cfg.ctx);
+        model.set_ctx(o.ctx.min(model.ctx()));
     }
-    let ctx_left = model.cfg.ctx.saturating_sub(o.n + 2);
+    let ctx_left = model.ctx().saturating_sub(o.n + 2);
     let mut prompt = o.prompt.clone();
     if prompt.is_empty() {
         prompt = "Once upon a time".to_string();
@@ -826,25 +853,24 @@ fn generate(path: &str, args: Vec<String>) {
         ids.truncate(ctx_left);
     }
 
+    let (n_heads, n_kv) = model.heads();
     eprintln!(
-        "модель: {} слоёв, d={}, heads={}/{} kv, vocab={}, ctx={}, бэкенд {} ({} потоков) — загружена за {:.1} c",
-        model.cfg.n_layers,
-        model.cfg.d_model,
-        model.cfg.n_heads,
-        model.cfg.n_kv_heads,
-        model.cfg.n_vocab,
-        model.cfg.ctx,
+        "модель: {} слоёв, d={}, граф {}, heads={n_heads}/{n_kv} kv, vocab={}, ctx={}, бэкенд {} ({} потоков) — загружена за {load_s:.1} c",
+        model.n_layers(),
+        model.d_model(),
+        model.kind(),
+        model.vocab(),
+        model.ctx(),
         model.backend_name(),
         model.threads().max(1),
-        load_s
     );
-    if model.cfg.is_moe() {
+    if let Some((n_exp, n_used, d_ff)) = model.moe() {
         eprintln!(
-            "смешивание экспертов: {} в слое, активируется {} на токен, ширина эксперта {}",
-            model.cfg.n_expert,
-            model.cfg.n_expert_used,
-            model.cfg.d_ff_exp
+            "смешивание экспертов: {n_exp} в слое, активируется {n_used} на токен, ширина эксперта {d_ff}"
         );
+    }
+    if model.has_mtp() {
+        eprintln!("MTP-голова в файле есть (спекулятивное декодирование пока не подключено)");
     }
     eprintln!("промпт: {:?} → {} токенов", prompt, ids.len());
 
@@ -871,7 +897,7 @@ fn generate(path: &str, args: Vec<String>) {
 }
 
 fn generate_loop(
-    model: &mut LlamaModel,
+    model: &mut AnyModel,
     tok: &Tokenizer,
     ids: &mut Vec<u32>,
     o: &GenOpts,
@@ -901,7 +927,7 @@ fn generate_loop(
         produced += 1;
         ids.push(next);
 
-        if pos + 1 >= model.cfg.ctx {
+        if pos + 1 >= model.ctx() {
             eprintln!("\n[упёрлись в ctx]");
             break;
         }
@@ -995,7 +1021,7 @@ fn logits(path: &str, ids: &str, tail: Vec<String>) {
     if !report_contract(path) {
         std::process::exit(1);
     }
-    let mut model = match LlamaModel::load_with_backend(std::path::Path::new(path), backend) {
+    let mut model = match AnyModel::open(std::path::Path::new(path), backend) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("ошибка: {e}");

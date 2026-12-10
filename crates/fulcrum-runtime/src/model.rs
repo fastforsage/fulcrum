@@ -127,6 +127,57 @@ impl AnyModel {
         }
     }
 
+    /// Прижать веса в RAM (mlock), чтобы первая загрузка не ждала диск.
+    /// Гибриду пока недоступно: у него своя раскладка, и прижатие там не
+    /// реализовано — возвращаем `None`, а вызывающий говорит это вслух.
+    pub fn lock_weights(&mut self, experts_only: bool) -> Option<crate::mlock::Report> {
+        let _ = experts_only;
+        match self {
+            AnyModel::Dense(m) => Some(if m.cfg.is_moe() { m.lock_experts() } else { m.lock_all() }),
+            AnyModel::Hybrid(_) => None,
+        }
+    }
+
+    /// Сколько байт весов сейчас на устройстве (CPU — 0).
+    pub fn vram_used(&self) -> usize {
+        match self {
+            AnyModel::Dense(m) => m.vram_used(),
+            AnyModel::Hybrid(m) => m.vram_used(),
+        }
+    }
+
+    /// Прогон по готовым id, логиты последнего токена (сбрасывает состояние).
+    pub fn eval_tokens(&mut self, ids: &[u32]) -> Vec<f32> {
+        self.reset();
+        let mut logits = Vec::new();
+        for (i, &t) in ids.iter().enumerate() {
+            logits = self.forward(t, i);
+        }
+        logits
+    }
+
+    /// Головы внимания: (всего, kv). У гибрида kv-голов в линейных слоях нет,
+    /// поэтому здесь — значения полного внимания: столько нужно для KV-кэша.
+    pub fn heads(&self) -> (usize, usize) {
+        match self {
+            AnyModel::Dense(m) => (m.cfg.n_heads, m.cfg.n_kv_heads),
+            AnyModel::Hybrid(m) => (m.cfg.n_heads, m.cfg.n_kv),
+        }
+    }
+
+    /// MoE-часть: (экспертов в слое, на токен, ширина эксперта).
+    pub fn moe(&self) -> Option<(usize, usize, usize)> {
+        match self {
+            AnyModel::Dense(m) if m.cfg.is_moe() => {
+                Some((m.cfg.n_expert, m.cfg.n_expert_used, m.cfg.d_ff_exp))
+            }
+            AnyModel::Hybrid(m) if m.cfg.n_expert > 0 => {
+                Some((m.cfg.n_expert, m.cfg.n_used, m.cfg.d_ff_exp))
+            }
+            _ => None,
+        }
+    }
+
     pub fn has_mtp(&self) -> bool {
         match self {
             AnyModel::Dense(_) => false,
