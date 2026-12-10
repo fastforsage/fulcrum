@@ -10,7 +10,7 @@
 //! Числа скорости — **оценка по полосе памяти**, а не замер: у неё явно указан
 //! КПД ядер (`eff`), и она нужна только для того, чтобы понять, где предел.
 
-use fulcrum_gguf::GgufFile;
+use fulcrum_gguf::{GgufFile, Value};
 
 /// Сколько байт в одном значении KV-кэша.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,14 @@ pub struct ModelFacts {
     pub file_bytes: u64,
     /// Форматы, которые движок не умеет деквантовать (по именам).
     pub unsupported: Vec<String>,
+    /// Сколько слоёв держит KV-кэш. У гибридов (Qwen3.5/3-Next) KV есть только
+    /// у слоёв с полным вниманием, остальные держат рекуррентное состояние —
+    /// и считать им KV значит завысить память в разы.
+    pub n_kv_layers: usize,
+    /// Сколько слоёв с линейным вниманием (gated delta net).
+    pub n_linear_layers: usize,
+    /// Байт рекуррентного состояния всех линейных слоёв (f32): свёртка + S.
+    pub linear_state_bytes: u64,
 }
 
 impl ModelFacts {
@@ -160,12 +168,55 @@ impl ModelFacts {
 
         f.expert_bytes = per_layer_experts.values().copied().max().unwrap_or(0);
         f.n_experts_total = f.n_layers * f.n_expert;
+
+        // --- гибрид: какие слои держат KV, какие — состояние DeltaNet ---
+        let d_conv = num("ssm.conv_kernel").unwrap_or(0) as usize;
+        let head_v = num("ssm.state_size").unwrap_or(0) as usize;
+        let n_v = num("ssm.time_step_rank").unwrap_or(0) as usize;
+        let n_k = num("ssm.group_count").unwrap_or(0) as usize;
+        let inner = num("ssm.inner_size").unwrap_or(0) as usize;
+        let hybrid = d_conv > 0 && head_v > 0 && n_v > 0;
+        if hybrid {
+            // раскладка conv-состояния: [q(key), k(key), v(value)] по каналам
+            let conv_channels = 2 * n_k * head_v + inner.max(n_v * head_v);
+            let per_layer_state =
+                (d_conv.saturating_sub(1) * conv_channels + head_v * head_v * n_v) as u64 * 4;
+            let interval = num("full_attention_interval").unwrap_or(4).max(1);
+            // recurrent_layers из файла — факт, иначе «полное внимание раз в N»
+            let recur: Option<Vec<bool>> = match g.metadata.get(&format!("{arch}.attention.recurrent_layers")) {
+                Some(Value::Array(v)) => Some(
+                    v.iter()
+                        .map(|x| match x {
+                            Value::Bool(b) => *b,
+                            Value::U32(n) => *n != 0,
+                            Value::I32(n) => *n != 0,
+                            _ => false,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            };
+            for i in 0..f.n_layers {
+                let linear = match &recur {
+                    Some(r) => r.get(i).copied().unwrap_or(false),
+                    None => (i + 1) % interval as usize != 0,
+                };
+                if linear {
+                    f.n_linear_layers += 1;
+                    f.linear_state_bytes += per_layer_state;
+                } else {
+                    f.n_kv_layers += 1;
+                }
+            }
+        } else {
+            f.n_kv_layers = f.n_layers;
+        }
         Ok(f)
     }
 
     /// Байт на токен в KV-кэше для контекста `ctx`.
     pub fn kv_bytes(&self, ctx: usize, dtype: KvDtype) -> u64 {
-        let per = self.n_layers as f64
+        let per = self.n_kv_layers.max(0) as f64
             * ctx as f64
             * self.n_kv as f64
             * self.head_dim as f64
@@ -316,7 +367,9 @@ impl Plan {
         let ctx = if o.ctx > 0 { o.ctx } else { facts.ctx };
         let kv_bytes = facts.kv_bytes(ctx, o.kv);
         let scratch = 256 * MIB;
-        let fixed_vram = facts.dense_bytes + kv_bytes + scratch;
+        // состояние DeltaNet живёт на карте (его читает каждый токен), поэтому
+        // это такая же «постоянная» часть, как веса внимания и KV
+        let fixed_vram = facts.dense_bytes + kv_bytes + facts.linear_state_bytes + scratch;
 
         let budget = o.vram_mb.saturating_mul(MIB).saturating_sub(o.reserve_mb * MIB);
         let expert_slots = if facts.expert_bytes == 0 {
@@ -409,6 +462,16 @@ impl Plan {
                 expert_slots, facts.n_experts_total
             ));
             advice.push("mlock холодных экспертов: иначе диск и своп съедят весь выигрыш".to_string());
+        }
+        if facts.n_linear_layers > 0 {
+            advice.push(format!(
+                "гибрид: KV только на {} из {} слоёв, остальные держат состояние DeltaNet \
+                 ({:.0} МиБ) — контекст дешевле, чем у обычного трансформера, и его можно \
+                 держать в VRAM целиком",
+                facts.n_kv_layers,
+                facts.n_layers,
+                facts.linear_state_bytes as f64 / MIB as f64
+            ));
         }
         if placement == Placement::AllVram {
             advice.push("всё в VRAM: узкое место — ядро (квантованный GEMV), а не память".to_string());
@@ -567,6 +630,9 @@ mod tests {
             dense_bytes: (1.2 * 1e9) as u64,
             router_bytes: 21_500_000,
             expert_bytes: (1.85 * 1e6) as u64,
+            n_kv_layers: 41,
+            n_linear_layers: 0,
+            linear_state_bytes: 0,
             n_experts_total: 41 * 256,
             file_bytes: (23.7 * 1e9) as u64,
             unsupported: vec![],
@@ -712,6 +778,9 @@ mod doc_numbers {
             dense_bytes: (1.2 * 1e9) as u64,
             router_bytes: 21_500_000,
             expert_bytes: (1.85 * 1e6) as u64,
+            n_kv_layers: 41,
+            n_linear_layers: 0,
+            linear_state_bytes: 0,
             n_experts_total: 41 * 256,
             file_bytes: (23.7 * 1e9) as u64,
             unsupported: vec![],
