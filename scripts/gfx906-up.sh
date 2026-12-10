@@ -196,6 +196,14 @@ TXT
 fi
 
 # ---------- 6. запуск ----------
+# Контейнер с тем же именем мог остаться от ручного `docker run` — compose на
+# этом падает («name "/fulcrum" is already in use»), а не пересоздаёт его.
+CONTAINER_NAME_SH="${CONTAINER_NAME:-fulcrum}"
+if docker container inspect "$CONTAINER_NAME_SH" >/dev/null 2>&1; then
+    echo "→ под именем $CONTAINER_NAME_SH уже есть контейнер — пересоздаю"
+    docker rm -f "$CONTAINER_NAME_SH" >/dev/null
+fi
+
 echo "→ docker compose up -d"
 docker compose --env-file "$ENVFILE" -f "$COMPOSE" up -d
 

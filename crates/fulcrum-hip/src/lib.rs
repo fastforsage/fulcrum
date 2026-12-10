@@ -129,6 +129,42 @@ const MEMCPY_H2D: i32 = 1;
 const MEMCPY_D2H: i32 = 2;
 
 /// Атрибуты из `hipDeviceAttribute_t` (значения стабильны с HIP 3).
+/// Запасные характеристики для карт, где ROCm не отдаёт CU/warp/частоту.
+///
+/// Значения из паспорта карты (gfx906 и ближайшие), а не «угадайка»: лучше
+/// назвать 60 CU для MI50, чем напечатать «0 CU, ~0.0 Тфлоп/с» и заставить
+/// человека искать поломку там, где её нет.
+fn known_gpu(name: &str) -> Option<(i32, i32, i32)> {
+    let n = name.to_ascii_lowercase();
+    if n.contains("mi50") || n.contains("radeon pro vii") {
+        Some((60, 64, 1_725_000))
+    } else if n.contains("mi60") {
+        Some((64, 64, 1_800_000))
+    } else if n.contains("mi100") {
+        Some((120, 64, 1_502_000))
+    } else if n.contains("mi210") || n.contains("mi250") {
+        Some((104, 64, 1_700_000))
+    } else {
+        None
+    }
+}
+
+/// Дополнить нулевые/отрицательные атрибуты значениями из таблицы.
+fn fill_known(name: &str, cu: i32, warp: i32, clk_khz: i32) -> (i32, i32, i32) {
+    let bad = |v: i32| v <= 0;
+    if !(bad(cu) || bad(warp) || bad(clk_khz)) {
+        return (cu, warp, clk_khz);
+    }
+    match known_gpu(name) {
+        Some((k_cu, k_warp, k_clk)) => (
+            if bad(cu) { k_cu } else { cu },
+            if bad(warp) { k_warp } else { warp },
+            if bad(clk_khz) { k_clk } else { clk_khz },
+        ),
+        None => (cu.max(0), warp.max(0), clk_khz.max(0)),
+    }
+}
+
 const ATTR_MAX_THREADS_PER_BLOCK: i32 = 1;
 const ATTR_WARP_SIZE: i32 = 10;
 const ATTR_CLOCK_RATE: i32 = 13;
@@ -626,13 +662,22 @@ impl Hip {
             if rc != 0 {
                 return Err(self.call_error("hipMemGetInfo", rc));
             }
+            // Часть ROCm-сборок не отдаёт CUDA-совместимые атрибуты (0 или
+            // ошибка) — тогда CU/warp/частота берутся из таблицы по имени карты.
+            // Врать нулями хуже: «0 CU, ~0 Тфлоп/с» читается как «карта мертва».
+            let (cu, warp, clk) = fill_known(
+                &name,
+                attr(ATTR_MULTIPROCESSOR_COUNT),
+                attr(ATTR_WARP_SIZE),
+                attr(ATTR_CLOCK_RATE),
+            );
             out.push(DeviceInfo {
                 index: i,
                 name,
-                multiprocessors: attr(ATTR_MULTIPROCESSOR_COUNT),
+                multiprocessors: cu,
                 max_threads_per_block: attr(ATTR_MAX_THREADS_PER_BLOCK),
-                warp_size: attr(ATTR_WARP_SIZE),
-                clock_khz: attr(ATTR_CLOCK_RATE),
+                warp_size: warp,
+                clock_khz: clk,
                 vram_total: total,
                 vram_free: free,
             });
@@ -1094,6 +1139,22 @@ mod diag_tests {
         assert!(msg.contains("libfmt.so.12"), "{msg}");
         assert!(msg.contains("хост-дистрибутива"), "{msg}");
         assert!(msg.contains("gfx906"), "ожидали рецепт: {msg}");
+    }
+
+    #[test]
+    fn missing_attributes_come_from_the_card_table() {
+        // ROCm не отдал ничего: подставляем паспортные числа карты
+        assert_eq!(
+            fill_known("AMD Radeon Pro VII", 0, 0, 0),
+            (60, 64, 1_725_000)
+        );
+        assert_eq!(fill_known("AMD Instinct MI60", 0, 0, 0), (64, 64, 1_800_000));
+        // что ROCm отдал — не трогаем
+        assert_eq!(fill_known("AMD Radeon Pro VII", 60, 64, 1_700_000), (60, 64, 1_700_000));
+        // незнакомая карта: лучше «нет данных» (0), чем выдуманное число
+        assert_eq!(fill_known("AMD Radeon Graphics", 0, 0, 0), (0, 0, 0));
+        assert_eq!(known_gpu("mi50"), Some((60, 64, 1_725_000)));
+        assert_eq!(known_gpu("неизвестная"), None);
     }
 
     #[test]

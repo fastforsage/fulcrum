@@ -475,16 +475,32 @@ fn devices() {
                 Ok(list) if !list.is_empty() => {
                     out!("устройств: {}", list.len());
                     for d in list {
+                        // Если ROCm не отдал CU/warp/частоту (бывает и так), не
+                        // печатаем нули: они читаются как «карта не работает».
+                        let specs = if d.multiprocessors > 0 && d.warp_size > 0 && d.clock_khz > 0 {
+                            format!(
+                                "{} CU, warp {}, {} МГц",
+                                d.multiprocessors,
+                                d.warp_size,
+                                d.clock_khz / 1000
+                            )
+                        } else {
+                            "CU/warp/частота не сообщаются (hipDeviceGetAttribute молчит)"
+                                .to_string()
+                        };
+                        let tflops = if d.multiprocessors > 0 && d.clock_khz > 0 {
+                            format!("~{:.1} Тфлоп/с FP32", d.fp32_gflops() / 1000.0)
+                        } else {
+                            "Тфлоп/с: нет данных".to_string()
+                        };
                         out!(
-                            "  [{}] {} — {} CU, warp {}, {} МГц, VRAM {:.1} ГиБ (свободно {:.1}), ~{:.1} Тфлоп/с FP32",
+                            "  [{}] {} — {}, VRAM {:.1} ГиБ (свободно {:.1}), {}",
                             d.index,
                             d.name,
-                            d.multiprocessors,
-                            d.warp_size,
-                            d.clock_khz / 1000,
+                            specs,
                             d.vram_total as f64 / (1u64 << 30) as f64,
                             d.vram_free as f64 / (1u64 << 30) as f64,
-                            d.fp32_gflops() / 1000.0
+                            tflops
                         );
                     }
                     out!("");

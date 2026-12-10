@@ -121,7 +121,9 @@ RUN mkdir -p /models && chmod 1777 /models
 # curl ставим best-effort: база может быть любой (debian, ubuntu, alpine, rhel…).
 # Не поставилось — образ работает, но «Скачать модель» честно ответит 503.
 RUN set -eu; \
-    if [ "$(id -u)" != "0" ]; then \
+    if command -v curl >/dev/null 2>&1; then \
+        echo "curl уже в базе: $(curl --version | head -1)"; \
+    elif [ "$(id -u)" != "0" ]; then \
         echo "база запускается не от root — curl не ставим; поставьте его в базу сами" >&2; \
     elif command -v apt-get >/dev/null 2>&1; then \
         apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
@@ -214,8 +216,13 @@ RUN set -eu; \
     chmod 0644 /usr/local/lib/fulcrum/gemv_f32.hsaco 2>/dev/null || true
 
 # curl — для страницы «Скачать модель»; в базах ROCm его обычно нет.
+# curl обычно уже есть в ROCm-базах. Если есть — не трогаем apt: `apt-get update`
+# в таких образах тянет сторонние репозитории (rocm/apt-gfx906) и на плохой сети
+# висит минутами, а нам нужен один бинарь.
 RUN set -eu; \
-    if [ "$(id -u)" != "0" ]; then \
+    if command -v curl >/dev/null 2>&1; then \
+        echo "curl уже в базе: $(curl --version | head -1)"; \
+    elif [ "$(id -u)" != "0" ]; then \
         echo "база не root — curl не ставим; поставьте его в базу сами" >&2; \
     elif command -v apt-get >/dev/null 2>&1; then \
         apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \

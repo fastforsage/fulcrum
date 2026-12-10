@@ -111,14 +111,14 @@ fi
 
 cat <<EOF
 
-Запуск:
+Запуск (слева в -v — каталог НА ХОСТЕ с .gguf; :rw нужен для скачивания со страницы):
   MI50/gfx906:  ./scripts/gfx906-up.sh            # compose + проверки, см. --help
-  CPU/монитор:  docker run --rm -p 8090:8090 -v \$PWD/models:/models:ro \\
+  CPU/монитор:  docker run --rm -p 8090:8090 -v /home/admin/models:/models:rw \\
                   -e FULCRUM_MODEL=/models/model.gguf $TAG
   GPU (MI50):   docker run --rm -p 8090:8090 --device=/dev/kfd --device=/dev/dri \\
                   --group-add video -v /opt/rocm:/opt/rocm:ro \\
-                  -v \$PWD/models:/models:ro \\
-                  -e FULCRUM_MODEL=/models/model.gguf -e FULCRUM_BACKEND=hip \\
+                  -v /home/admin/models:/models:rw \\
+                  -e FULCRUM_REQUIRE_GPU=1 -e FULCRUM_MODEL=/models/model.gguf \\
                   -e FULCRUM_HIP_LIB=/opt/rocm/lib/libamdhip64.so $TAG
 
 Подробности — docs/DEPLOY.md
