@@ -227,7 +227,8 @@ impl Contract {
         }
         for q in self.bad_quants.iter().take(5) {
             out.push_str(&format!(
-                "\n  · формат не поддержан: {q} — нужен F16/Q4_0/Q8_0/Q4_K/Q6_K"
+                "\n  · формат не поддержан: {q} — движок читает: {}",
+                fulcrum_kernels::quant::supported_list()
             ));
         }
         if self.bad_quants.len() > 5 {
@@ -422,8 +423,8 @@ fn scan(
     // --- чужие графы отвергаем сразу и по делу ---
     if let Some(why) = crate::llama::unsupported_arch(&arch) {
         c.blocker = Some(format!(
-            "архитектура «{arch}» не поддерживается: {why}; нужен файл llama-семейства \
-             (llama, mistral, qwen2, qwen3, qwen3moe)"
+            "архитектура «{arch}» не поддерживается: {why}. Читаем: {}",
+            crate::llama::supported_archs_list()
         ));
         return c;
     }

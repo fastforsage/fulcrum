@@ -443,6 +443,38 @@ pub fn supported(dtype_id: u32) -> bool {
     }
 }
 
+/// Форматы, которые движок реально умеет читать, — в порядке ggml.
+///
+/// Список нужен двум местам: сообщению «формат не поддержан» (чтобы человек
+/// видел, что брать вместо) и проверке контракта при загрузке. Держим рядом с
+/// `supported()`, иначе подсказка отстаёт от кода (так и было: писали «нужен
+/// Q4_0/Q8_0», а IQ4_XS и все K-кванты уже работали).
+pub const SUPPORTED_NAMES: &[&str] = &[
+    "f32", "f16", "bf16", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q2_k", "q3_k", "q4_k", "q5_k",
+    "q6_k", "q8_k", "iq2_xxs", "iq4_nl", "iq4_xs",
+];
+
+/// Список для человека: «F32, F16, …, IQ4_XS» (как их зовут в именах файлов).
+pub fn supported_list() -> String {
+    SUPPORTED_NAMES
+        .iter()
+        .map(|n| n.to_uppercase())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Формат, который чаще всего просят, но который мы не читаем (для подсказки).
+pub fn nearest_alternative(dtype_id: u32) -> Option<&'static str> {
+    use fulcrum_gguf::DType;
+    Some(match DType::from_u32(dtype_id)? {
+        DType::IQ1_S | DType::IQ1_M => "IQ4_XS или Q4_K_M",
+        DType::IQ2_S | DType::IQ2_XS | DType::IQ2_XXS => "IQ4_XS или Q4_K_M",
+        DType::IQ3_XXS | DType::IQ3_S => "IQ4_XS или Q4_K_M",
+        DType::TQ1_0 | DType::TQ2_0 | DType::MXFP4 | DType::Q8_1 => "Q4_K_M или Q8_0",
+        _ => return None,
+    })
+}
+
 pub fn dequant_row_by_id(dtype_id: u32, row: &[u8], y: &mut [f32]) -> Result<(), String> {
     let dt = fulcrum_gguf::DType::from_u32(dtype_id).ok_or("неизвестный dtype")?;
     let (block, per, f): (usize, usize, fn(&[u8], &mut [f32])) = match dt {
@@ -480,6 +512,40 @@ fn spread(row: &[u8], block_bytes: usize, per: usize, f: fn(&[u8], &mut [f32]), 
     let blocks = (row.len() / block_bytes).min(y.len() / per);
     for b in 0..blocks {
         f(&row[b * block_bytes..(b + 1) * block_bytes], &mut y[b * per..(b + 1) * per]);
+    }
+}
+
+#[cfg(test)]
+mod supported_tests {
+    use super::*;
+
+    /// Список для подсказки не должен расходиться с самим деквантом.
+    #[test]
+    fn supported_names_match_the_dequantiser() {
+        use fulcrum_gguf::DType;
+        for id in 0u32..=40 {
+            let Some(dt) = DType::from_u32(id) else { continue };
+            let named = SUPPORTED_NAMES.contains(&dt.name());
+            assert_eq!(
+                named,
+                supported(id),
+                "{}: в списке {named}, а supported() = {}",
+                dt.name(),
+                supported(id)
+            );
+        }
+        // популярные кванты — точно есть, иначе «Q4 не работает» снова
+        for want in ["Q4_0", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "IQ4_NL", "IQ4_XS"] {
+            assert!(supported_list().contains(want), "{want} нет в списке");
+        }
+    }
+
+    #[test]
+    fn unsupported_quant_gets_a_concrete_alternative() {
+        use fulcrum_gguf::DType;
+        let alt = nearest_alternative(DType::IQ3_S as u32).expect("подсказка");
+        assert!(alt.contains("Q4_K_M"), "{alt}");
+        assert!(nearest_alternative(DType::Q4_K as u32).is_none());
     }
 }
 

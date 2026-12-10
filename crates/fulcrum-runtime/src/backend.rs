@@ -153,7 +153,12 @@ impl Backend for CpuBackend {
             return Err(format!("{}: y короче, чем n_out", g.name));
         }
         if !self.supports(g.dtype) {
-            return Err(format!("{}: формат {} не поддержан", g.name, g.dtype.name()));
+            return Err(format!(
+                "{}: формат {} не поддержан — читаем: {}",
+                g.name,
+                g.dtype.name(),
+                fulcrum_kernels::quant::supported_list()
+            ));
         }
 
         let workers = self.workers(g.n_out);
@@ -221,6 +226,11 @@ fn rows_dot(g: &Gemv<'_>, y: &mut [f32], first: usize) -> Result<(), String> {
 /// деквантуются на CPU и уезжают в VRAM уже плотными (`docs/HIP.md` §7).
 pub fn dequant_supported(dtype: DType) -> bool {
     fulcrum_kernels::quant::supported(dtype as u32)
+}
+
+/// Какие форматы весов движок читает — одной строкой для подсказок и логов.
+pub fn supported_formats() -> String {
+    fulcrum_kernels::quant::supported_list()
 }
 
 /// Деквант одной строки (или её куска по 256 значений) в f32.
