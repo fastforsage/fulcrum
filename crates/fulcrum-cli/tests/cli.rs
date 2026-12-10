@@ -722,3 +722,46 @@ fn inspect_scans_a_directory_of_models() {
     assert!(out.contains("итог: грузится 2"), "нет итога:\n{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Сводка должна честно разделять «нам нужен другой граф» и «файл битый»:
+/// от этого зависит, что делать дальше. Раньше qwen35moe и inkling попадали в
+/// «не читается», и итог «грузится 1, нужен другой граф 0, не читается 4»
+/// противоречил строкам выше.
+#[test]
+fn scan_separates_missing_graph_from_broken_files() {
+    use fulcrum_testkit::{GgufBuilder, MetaVal};
+    let dir = std::env::temp_dir().join(format!("fulcrum-scan-kind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // гибрид qwen3.5: архитектура знакома по имени, графа нет
+    let hybrid = GgufBuilder::new()
+        .meta("general.architecture", MetaVal::Str("qwen35moe".into()))
+        .meta("qwen35moe.block_count", MetaVal::U32(41))
+        .tensor_f32("token_embd.weight", &[8, 4], &vec![0f32; 32])
+        .write("scan-kind-hybrid");
+    std::fs::copy(&hybrid, dir.join("hybrid.gguf")).unwrap();
+
+    // незнакомая архитектура без наших ключей: шапка не по нашей схеме
+    let foreign = GgufBuilder::new()
+        .meta("general.architecture", MetaVal::Str("zonk_llm".into()))
+        .meta("zonk_llm.block_count", MetaVal::U32(24))
+        .tensor_f32("token_embd.weight", &[8, 4], &vec![0f32; 32])
+        .write("scan-kind-foreign");
+    std::fs::copy(&foreign, dir.join("foreign.gguf")).unwrap();
+
+    // и одна рабочая модель — она не должна уехать в тот же счётчик
+    let ok = Synth::tiny().gguf().write("scan-kind-ok");
+    std::fs::copy(&ok, dir.join("ok.gguf")).unwrap();
+
+    let o = run(&["inspect", dir.to_str().unwrap()]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+
+    assert!(out.contains("hybrid.gguf") && out.contains("гибрид"), "{out}");
+    assert!(out.contains("шапка не по нашей схеме"), "{out}");
+    assert!(
+        out.contains("итог: грузится 1, нужен другой граф 2, не читается 0"),
+        "итог должен сходиться со строками:\n{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

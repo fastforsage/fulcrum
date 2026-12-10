@@ -578,10 +578,12 @@ fn scan_models(dir: &str, o: &InspectOpts) {
         );
         if let Some(f) = &facts {
             if f.n_linear_layers > 0 {
-                details.push_str(&format!(
-                    " ({}+{}: линейных+полных)",
-                    f.n_linear_layers, f.n_kv_layers
-                ));
+                let full = f.n_kv_layers.saturating_sub(f.n_mtp_layers);
+                details.push_str(&format!(" ({full} полных + {} линейных", f.n_linear_layers));
+                if f.n_mtp_layers > 0 {
+                    details.push_str(&format!(" + {} MTP", f.n_mtp_layers));
+                }
+                details.push(')');
             }
             if f.n_expert > 0 {
                 // общий эксперт — три матрицы (gate/up/down) ширины shexp
@@ -608,27 +610,47 @@ fn scan_models(dir: &str, o: &InspectOpts) {
         out!("");
         out!("  {}", trunc(&name, 70));
         out!("      {details}");
-        let verdict = if !rep.bad_quants.is_empty() {
-            bad += 1;
-            format!("форматы не читаем: {}", rep.bad_quants.join(", "))
-        } else if !rep.missing.is_empty() {
-            need_graph += 1;
-            format!(
-                "нужен другой граф: нет {} (архитектура «{}»)",
-                rep.missing.iter().take(2).cloned().collect::<Vec<_>>().join(", "),
-                rep.arch
-            )
-        } else if !rep.verdict.loads() {
-            bad += 1;
-            rep.verdict.reason().unwrap_or("не грузится").to_string()
-        } else {
-            ok += 1;
-            match rep.verdict.reason() {
-                Some(note) => format!("грузится, с замечанием: {note}"),
-                None => "грузится".to_string(),
+        let verdict = match rep.kind {
+            fulcrum_runtime::llama::RejectKind::None => {
+                ok += 1;
+                match rep.verdict.reason() {
+                    Some(note) => format!("грузится, с замечанием: {note}"),
+                    None => "грузится".to_string(),
+                }
+            }
+            fulcrum_runtime::llama::RejectKind::OtherGraph => {
+                need_graph += 1;
+                format!("нужен другой граф: {}", short_arch_reason(&rep.arch))
+            }
+            fulcrum_runtime::llama::RejectKind::ForeignHeader => {
+                need_graph += 1;
+                format!("нужен другой граф: шапка не по нашей схеме (arch «{}»)", rep.arch)
+            }
+            fulcrum_runtime::llama::RejectKind::MissingTensors => {
+                need_graph += 1;
+                format!(
+                    "нужен другой граф: нет {} (arch «{}»)",
+                    rep.missing.iter().take(2).cloned().collect::<Vec<_>>().join(", "),
+                    rep.arch
+                )
+            }
+            fulcrum_runtime::llama::RejectKind::BadQuants => {
+                bad += 1;
+                format!("форматы не читаем: {}", rep.bad_quants.join(", "))
+            }
+            fulcrum_runtime::llama::RejectKind::BrokenHeader => {
+                bad += 1;
+                rep.verdict.reason().unwrap_or("не грузится").to_string()
             }
         };
         out!("      вердикт: {verdict}");
+        // Подробную причину печатаем отдельной строкой: в сводке она мешает,
+        // но именно она говорит, что писать в графе.
+        if !matches!(rep.kind, fulcrum_runtime::llama::RejectKind::None) {
+            if let Some(why) = rep.verdict.reason() {
+                out!("      почему: {}", trunc(why, 150));
+            }
+        }
         if o.json {
             out!(
                 "      json: {{\"name\":\"{}\",\"arch\":\"{}\",\"loads\":{},\"bytes\":{}}}",
@@ -641,6 +663,23 @@ fn scan_models(dir: &str, o: &InspectOpts) {
     }
     out!("");
     out!("итог: грузится {ok}, нужен другой граф {need_graph}, не читается {bad}");
+}
+
+/// Короткий ярлык «чего не хватает» по имени архитектуры: в сводке длинный
+/// текст причины занимает пол-экрана и повторяется для каждой модели.
+fn short_arch_reason(arch: &str) -> &'static str {
+    let a = arch.to_ascii_lowercase();
+    if a.starts_with("qwen3next") || a.starts_with("qwen35") || a.starts_with("qwen4") {
+        "гибрид (delta net в линейных слоях)"
+    } else if a.starts_with("inkling") {
+        "зацикленное ядро и относительные позиции"
+    } else if a.starts_with("gemma") {
+        "нормы Gemma (1+w)"
+    } else if a.starts_with("deepseek") {
+        "MLA-внимание"
+    } else {
+        "граф не наш"
+    }
 }
 
 /// Размер для человека: мелочь в мегабайтах, остальное в гигабайтах.

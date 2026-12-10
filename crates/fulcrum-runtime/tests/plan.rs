@@ -112,3 +112,42 @@ fn hybrid_counts_kv_only_where_it_exists() {
         p.advice
     );
 }
+
+/// MTP-блоки в хвосте файла — это не линейные слои и не «полное внимание по
+/// интервалу», а отдельные декодер-блоки со своим KV.
+///
+/// Реальный файл `Ornith-1.5-35B-A3B-...`: 41 блок = 40 ствола + 1 MTP. Без
+/// этой поправки раскладка читалась как «31 линейный + 10 полных», хотя верно
+/// «30 линейных + 10 полных + 1 MTP», и KV считался не на тех слоях.
+#[test]
+fn mtp_block_is_neither_linear_nor_interval_full() {
+    use fulcrum_testkit::{GgufBuilder, MetaVal};
+    let path = GgufBuilder::new()
+        .meta("general.architecture", MetaVal::Str("qwen35moe".into()))
+        .meta("qwen35moe.block_count", MetaVal::U32(41))
+        .meta("qwen35moe.nextn_predict_layers", MetaVal::U32(1))
+        .meta("qwen35moe.embedding_length", MetaVal::U32(2048))
+        .meta("qwen35moe.attention.head_count", MetaVal::U32(16))
+        .meta("qwen35moe.attention.head_count_kv", MetaVal::U32(2))
+        .meta("qwen35moe.attention.key_length", MetaVal::U32(256))
+        .meta("qwen35moe.context_length", MetaVal::U32(262144))
+        .meta("qwen35moe.full_attention_interval", MetaVal::U32(4))
+        .meta("qwen35moe.ssm.conv_kernel", MetaVal::U32(4))
+        .meta("qwen35moe.ssm.state_size", MetaVal::U32(128))
+        .meta("qwen35moe.ssm.time_step_rank", MetaVal::U32(32))
+        .meta("qwen35moe.ssm.group_count", MetaVal::U32(16))
+        .meta("qwen35moe.ssm.inner_size", MetaVal::U32(4096))
+        .tensor_f32("token_embd.weight", &[2048, 64], &vec![0f32; 2048 * 64])
+        .write("plan-hybrid-mtp");
+    let g = fulcrum_gguf::GgufFile::open(&path).expect("шапка");
+    let f = ModelFacts::from_gguf(&g).expect("факты");
+
+    assert_eq!(f.n_layers, 41, "блоки считаются как в файле");
+    assert_eq!(f.n_mtp_layers, 1);
+    assert_eq!(f.n_linear_layers, 30, "MTP не линейный");
+    assert_eq!(f.n_kv_layers, 11, "10 полных + 1 MTP со своим KV");
+
+    // KV корректен только для 11 слоёв, а не для 41
+    let kv = f.kv_bytes(1024, KvDtype::F32);
+    assert_eq!(kv, 11 * 1024 * 2 * 256 * 2 * 4);
+}
