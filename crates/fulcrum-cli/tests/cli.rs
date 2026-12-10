@@ -784,3 +784,40 @@ fn scan_separates_missing_graph_from_broken_files() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Строка про гибрид должна называть состав так, как он есть в файле:
+/// 41 блок = 40 в стволе (каждый 4-й — полное внимание) + 1 MTP, у которого
+/// свой KV, но в основном проходе он не считается. Раньше в счёте KV MTP
+/// складывался с полными слоями и получалось «31 + 10».
+#[test]
+fn inspect_names_hybrid_composition_linear_full_and_mtp() {
+    use fulcrum_testkit::{GgufBuilder, MetaVal};
+    let hybrid = GgufBuilder::new()
+        .meta("general.architecture", MetaVal::Str("qwen35moe".into()))
+        .meta("qwen35moe.block_count", MetaVal::U32(41))
+        .meta("qwen35moe.nextn_predict_layers", MetaVal::U32(1))
+        .meta("qwen35moe.embedding_length", MetaVal::U32(2048))
+        .meta("qwen35moe.attention.head_count", MetaVal::U32(16))
+        .meta("qwen35moe.attention.head_count_kv", MetaVal::U32(2))
+        .meta("qwen35moe.attention.key_length", MetaVal::U32(128))
+        .meta("qwen35moe.attention.value_length", MetaVal::U32(128))
+        .meta("qwen35moe.context_length", MetaVal::U32(32768))
+        .meta("qwen35moe.expert_count", MetaVal::U32(256))
+        .meta("qwen35moe.expert_used_count", MetaVal::U32(8))
+        .meta("qwen35moe.feed_forward_length", MetaVal::U32(768))
+        .meta("qwen35moe.ssm.conv_kernel", MetaVal::U32(4))
+        .meta("qwen35moe.ssm.group_count", MetaVal::U32(16))
+        .meta("qwen35moe.ssm.time_step_rank", MetaVal::U32(32))
+        .meta("qwen35moe.ssm.state_size", MetaVal::U32(128))
+        .meta("qwen35moe.ssm.inner_size", MetaVal::U32(4096))
+        .tensor_f32("token_embd.weight", &[2048, 4], &vec![0f32; 2048 * 4])
+        .write("inspect-hybrid-line");
+
+    let o = run(&["inspect", hybrid.to_str().unwrap()]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("30 линейных (DeltaNet) + 10 полных + MTP-блок (1)"),
+        "состав гибрида должен быть 30 + 10 + 1, а не 31 + 10:\n{out}"
+    );
+}
