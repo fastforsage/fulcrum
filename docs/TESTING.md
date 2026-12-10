@@ -4,7 +4,7 @@
 **как** поддерживать тесты в рабочем состоянии. Он же — инструкция для того,
 кто впервые ломает тест и не понимает, «эталон врёт или код».
 
-Сводка на текущий момент: **272 теста + 1 doctest = 273 проверки**, ещё
+Сводка на текущий момент: **285 тестов + 1 doctest = 286 проверок**, ещё
 **5 тестов помечены `#[ignore]`** — они запускаются только на настоящей карте
 (`scripts/gpu-acceptance.sh`). `cargo test --workspace` ≈ 7 секунд,
 внешних зависимостей нет (тестовый каркас `fulcrum-testkit` — тоже только std).
@@ -55,8 +55,9 @@ GPU-путь проверяется на поддельной `libamdhip64.so`, 
 |---|---|---|
 | `crates/fulcrum-gguf/src/lib.rs` | 9 | шапка, типы метаданных, чтение тензора, чужой magic |
 | `crates/fulcrum-gguf/tests/parse.rs` | 4 | выравнивание data-секции (32/64/1024), смещения тензоров, размеры квантованных блоков, версия/magic/обрезка файла |
-| `crates/fulcrum-tokenizer/src/lib.rs` | 8 | SPM, byte-fallback, BOS/EOS |
-| `crates/fulcrum-tokenizer/tests/edges.rs` | 9 | multibyte, `<0xXX>`-края, `<unk>` вместо байта, спец-токены не матчатся из текста, отказ на BPE |
+| `crates/fulcrum-tokenizer/src/lib.rs` | 14 | SPM (byte-fallback, BOS/EOS, `<unk>`) и BPE (таблица байтов GPT-2, мержи по рангам, байтовый фолбэк, пре-токенизация qwen/llama3) |
+| `crates/fulcrum-tokenizer/tests/edges.rs` | 9 | multibyte, `<0xXX>`-края, `<unk>` вместо байта, спец-токены не матчатся из текста, отказ на неизвестном типе словаря (`bert`) |
+| `crates/fulcrum-tokenizer/tests/bpe_parity.rs` | 5 | **сверка с llama.cpp**: id на словарях `qwen2`, `qwen35`, `llama3`, `gpt2` (фикстуры `tests/data/bpe-*`), декод обратно в текст, спец-токены в тексте, `decode_bytes` для кириллицы, BOS из метаданных |
 | `crates/fulcrum-kernels/src/*` | 29 | GEMM/softmax/attention/RMSNorm/MoE + деквант всех ходовых квантов (K-кванты, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_K`, `IQ4_NL/IQ4_XS`) + инварианты таблиц IQ2_XXS |
 | `crates/fulcrum-kernels/tests/golden_dequant.rs` | 16 | **сверка с ggml**: `Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K`, `Q4_0/Q4_1/Q5_0/Q5_1/Q8_0`, IQ2_XXS, **IQ4_NL/IQ4_XS** — по 8 блоков каждого, плюс F16/BF16 и `dequant_row_by_id` |
 | `crates/fulcrum-runtime/src/sysinfo.rs` | 6 | sysfs: выбор дискретной карты (iGPU 512 МиБ не перекрывает MI50), hwmon и `power1_input` как запасной источник, разбор `/proc/meminfo` |
@@ -134,6 +135,7 @@ CI (`.github/workflows/build.yml`) гоняет `cargo test --workspace --locked
 |---|---|
 | `GgufBuilder` | собрать валидный GGUF v3 в памяти: `meta`, `tensor_f32`, `tensor_raw`, `llama_config`, `alignment`, `build`/`write` |
 | `Synth::tiny()` | готовая llama-модель (2 слоя, d=64, 4 головы, GQA 2:1, словарь 64, ctx 32) с SPM-словарём |
+| `Synth::bpe()` | то же, но `qwen2`-архитектура и **BPE-словарь** (`gpt2`): 256 байтовых символов + мержи + `<|im_start|>`. Нужна, чтобы проверять загрузку и генерацию на реальном типе словаря |
 | `lcg_f32`/`lcg_bytes` | детерминированные «случайные» данные без внешнего `rand` |
 | `f16_bits`/`put_f16` | f16-байты для норм и блоков квантов |
 | `write_tmp` | временный файл в `$TMPDIR`, имя уникально для процесса |
@@ -263,6 +265,41 @@ llama-cli -m model.gguf -st -no-warmup --ids 1,9038,2501 -n 0 ...
 
 Результаты приёмки фиксируются в `docs/PLAN.md` (статус этапа), а не в тестах.
 
+### 6.1 Токенизатор: эталон снимается с llama.cpp так же
+
+У BPE нет «правильных» id на бумаге — они такие, какие выдаёт эталонная
+реализация. Поэтому эталон не выдумываем, а снимаем:
+
+```bash
+# 1. собрать llama.cpp с библиотекой (нужен только cmake/g++)
+git clone --depth 1 https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
+cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build -DCMAKE_BUILD_TYPE=Release
+make -C /tmp/llama.cpp/build llama -j4
+
+# 2. собрать наш ключ к llama_tokenize (он же — docs/tools/tokref.c)
+gcc -O2 -I /tmp/llama.cpp/include -I /tmp/llama.cpp/ggml/include docs/tools/tokref.c \
+    -o /tmp/tokref -L /tmp/llama.cpp/build/bin -lllama -lggml -lggml-base -lggml-cpu \
+    -Wl,-rpath,/tmp/llama.cpp/build/bin
+
+# 3. перегенерировать фикстуры и эталонные id (словарь пишется тут же)
+python3 docs/tools/make_bpe_fixture.py --tokref /tmp/tokref --pre qwen2
+python3 docs/tools/make_bpe_fixture.py --tokref /tmp/tokref --pre qwen35
+python3 docs/tools/make_bpe_fixture.py --tokref /tmp/tokref --pre llama3
+python3 docs/tools/make_bpe_fixture.py --tokref /tmp/tokref --pre none --name bpe-gpt2
+```
+
+В репозитории лежат уже снятые `crates/fulcrum-tokenizer/tests/data/bpe-*.gguf`
+и `*.ids` (по ~6 КБ), так что `cargo test` llama.cpp не требует. Сверить свой
+словарь руками на настоящей модели можно и без фикстур: `tokref model.gguf` и
+`cargo run -p fulcrum-tokenizer --example tokenize -- model.gguf` читают один и
+тот же текст со стандартного ввода и печатают id — вывод должен совпасть.
+
+Что уже сверено на реальных словарях из `llama.cpp/models/ggml-vocab-*.gguf`
+(корпус из 67 строк: пунктуация, цифры, кириллица, CJK, эмодзи, переводы строк):
+`gpt-2`, `mpt`, `qwen2`, `qwen35`, `llama-bpe`, `starcoder`, `refact`,
+`command-r` — **совпадение байт в байт**; `falcon` и `deepseek-coder` пока
+расходятся (другие пре-токенизаторы), `gemma-4` использует SPM-в-BPE — не поддержан.
+
 ---
 
 ## 7. Что пока не покрыто (честный список)
@@ -278,7 +315,7 @@ llama-cli -m model.gguf -st -no-warmup --ids 1,9038,2501 -n 0 ...
 | запуск настоящего `.hsaco` | нечем собрать (нет HIP-компилятора) | `scripts/build-hip.sh` на машине с ROCm; до тех пор контракт ядра зафиксирован заглушкой |
 | скорость на реальной карте | в CI и песочнице нет GPU | `fulcrum bench` + `scripts/gpu-acceptance.sh`; числа вписать в PLAN.md |
 | абсолютная PPL на реальных весах | 1B-модель в CI не качаем, а на скалярном CPU это минуты | `fulcrum ppl` вручную на коротком тексте (~40 с на 16 токенов TinyLlama); в тестах — синтетическая модель и сверка воспроизводимости |
-| BPE-токенизатор | не реализован | тест на словаре GPT-2 рядом с реализацией |
+| экзотические пре-токенизаторы BPE | `falcon`, `deepseek-coder`, SPM-в-BPE (`gemma4`) считаются gpt2-раскладкой; `bert` (wordpiece) отвергается | эталон llama.cpp на этих словарях: `docs/tools/make_bpe_fixture.py` умеет снимать id с любого `ggml-vocab-*.gguf` |
 | keep-alive, очередь запросов, батчинг, KV-кэш по префиксу | в прототипе API их нет (мьютекс + `Connection: close`) | гипотезы H-10…H-12 в [ROADMAP.md](ROADMAP.md); тесты появятся вместе с кодом |
 | отмена на настоящей карте | проверена только колбэком и вручную на CPU | гипотеза H-13: `rocm-smi` и VRAM через секунду после обрыва |
 | Docker-образ | smoke в `docker.yml` на каждый PR: запуск контейнера, `/health`, `/api/stats`, страница, `inspect` на отсутствующем файле, поиск `libamdhip64` (значит `dlopen` в образе жив); отдельная job `nodocker` собирает образ через `scripts/mkimage.py`, грузит его в докер и проверяет `/v1/completions` и SSE | демо-проверка «пользователь видит» — [DEMO.md](DEMO.md), развёртывание — [DEPLOY.md](DEPLOY.md) |

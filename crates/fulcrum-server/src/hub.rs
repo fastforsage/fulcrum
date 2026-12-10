@@ -245,9 +245,10 @@ impl Hub {
     pub fn model_json(&self) -> String {
         match self.engine() {
             Some(e) => format!(
-                "{{\"id\":\"{}\",\"backend\":\"{}\",\"threads\":{},\"layers\":{},\"d_model\":{},\"vocab\":{},\"ctx\":{}}}",
+                "{{\"id\":\"{}\",\"backend\":\"{}\",\"tok\":\"{}\",\"threads\":{},\"layers\":{},\"d_model\":{},\"vocab\":{},\"ctx\":{}}}",
                 crate::engine::json_escape(&e.id),
                 crate::engine::json_escape(&e.info.backend),
+                e.tokenizer_kind(),
                 e.info.threads,
                 e.info.layers,
                 e.info.d_model,

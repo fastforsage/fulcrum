@@ -121,6 +121,7 @@ f32-модель ↔ llama.cpp), оракулы: подмена `output.weight` 
 | Шапка v3, метаданные, таблица тензоров | R2 | 2 / 3 |
 | `Value`, `DType`, `row_bytes`, выравнивание 32/1024 | R2 | 1 / 2 |
 | SPM: словарь, скоры, `▁`, dummy-prefix | R2 | 2 / 3 |
+| BPE (`gpt2`): байтовый алфавит, мержи, пре-токенизация qwen2/qwen35/llama3, разбор `tokenizer.ggml.pre` | R2 | 1 / 2 |
 
 **Приёмка:** `inspect` печатает все 201 тензор и метаданные TinyLlama;
 `tokenize "Once upon a time"` → `1 9038 2501 263 931`.

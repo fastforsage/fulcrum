@@ -1,13 +1,19 @@
 //! Fulcrum E1 — токенизатор из GGUF-словаря.
 //!
-//! E1 покрывает SentencePiece (llama/mistral-словари): замена пробелов на `▁`,
-//! жадный longest-match, byte-fallback `<0xXX>`, декод с обратной заменой.
-//! BPE (gpt2/roberta) — следующий кирпич (E1.1): constructor отдаёт ошибку.
+//! Два вида словарей:
+//!
+//! * **SentencePiece** (`llama`, `spm`): замена пробелов на `▁`, жадный
+//!   longest-match, byte-fallback `<0xXX>`, декод с обратной заменой;
+//! * **BPE** (`gpt2`): современные Qwen/Llama-3/Gemma — байтовый алфавит,
+//!   мержи и пре-токенизация; реализация в [`bpe`].
 
 use std::collections::HashMap;
 use std::fmt;
 
 use fulcrum_gguf::{GgufFile, Value};
+
+pub mod bpe;
+pub use bpe::{Bpe, Pretok};
 
 /// U+2581 — знак «␣» SentencePiece.
 pub const SP: char = '\u{2581}';
@@ -34,6 +40,17 @@ impl std::error::Error for Error {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Spm,
+    /// BPE: байтовый алфавит + мержи (Qwen, Llama-3, Gemma, …).
+    Bpe,
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Kind::Spm => f.write_str("spm"),
+            Kind::Bpe => f.write_str("bpe"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -46,6 +63,12 @@ pub struct Tokenizer {
     pub eos_id: Option<u32>,
     pub pad_id: Option<u32>,
     byte_ids: [Option<u32>; 256],
+    /// BPE-часть (для `Kind::Bpe`).
+    pub bpe: Option<Bpe>,
+    /// Добавлять ли BOS автоматически (`tokenizer.ggml.add_bos_token`).
+    /// Для SPM по умолчанию да, для BPE — нет: у Qwen вместо BOS служит
+    /// `<|im_start|>` в шаблоне чата.
+    pub add_bos_token: bool,
     pub chat_template: Option<String>,
 }
 
@@ -65,14 +88,15 @@ impl Tokenizer {
             .str_meta("tokenizer.ggml.type")
             .or_else(|| g.str_meta("tokenizer.ggml.model"))
             .ok_or(Error::Missing("tokenizer.ggml.type"))?;
-        match ttype {
-            "llama" | "spm" | "sentencepiece" => {}
+        let is_bpe = match ttype {
+            "llama" | "spm" | "sentencepiece" => false,
+            "gpt2" | "bpe" => true,
             other => {
                 return Err(Error::Unsupported(format!(
-                    "тип «{other}» (BPE) — следующий кирпич E1.1"
+                    "тип «{other}»: умеем sentencepiece (llama/spm) и gpt2 (BPE)"
                 )))
             }
-        }
+        };
 
         let arr = meta_array(g, "tokenizer.ggml.tokens")?;
         let mut tokens = Vec::with_capacity(arr.len());
@@ -93,8 +117,52 @@ impl Tokenizer {
             }
         }
 
+        let bpe = if is_bpe {
+            let merges = match g.metadata.get("tokenizer.ggml.merges") {
+                Some(Value::Array(a)) => {
+                    let mut v = Vec::with_capacity(a.len());
+                    for m in a {
+                        match m {
+                            Value::Str(s) => v.push(s.clone()),
+                            _ => return Err(Error::Type("merges: str[]")),
+                        }
+                    }
+                    v
+                }
+                // словарь без мержей — это «BPE только по словарю»; не падаем,
+                // просто ни одна пара не сольётся (так бывает у урезанных файлов)
+                _ => Vec::new(),
+            };
+            let token_type: Option<Vec<i32>> = match g.metadata.get("tokenizer.ggml.token_type") {
+                Some(Value::Array(a)) => Some(
+                    a.iter()
+                        .map(|v| match v {
+                            Value::I32(x) => *x,
+                            Value::U32(x) => *x as i32,
+                            _ => 1,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            };
+            let pre = g.str_meta("tokenizer.ggml.pre");
+            let pretok = Pretok::from_pre(pre);
+            // Llama-3 и qwen4: слово берётся из словаря целиком, мержи не нужны
+            let qwen4 = pre.map(|p| p.eq_ignore_ascii_case("qwen4")).unwrap_or(false);
+            let ignore_merges = matches!(pretok, Pretok::Llama3) || qwen4;
+            Some(Bpe::new(
+                pretok,
+                ignore_merges,
+                &tokens,
+                &merges,
+                token_type.as_deref(),
+            ))
+        } else {
+            None
+        };
+
         Ok(Tokenizer {
-            kind: Kind::Spm,
+            kind: if is_bpe { Kind::Bpe } else { Kind::Spm },
             tokens,
             ids,
             unk_id: g.metadata.get("tokenizer.ggml.unknown_token_id").and_then(as_u32),
@@ -102,8 +170,18 @@ impl Tokenizer {
             eos_id: g.metadata.get("tokenizer.ggml.eos_token_id").and_then(as_u32),
             pad_id: g.metadata.get("tokenizer.ggml.pad_token_id").and_then(as_u32),
             byte_ids,
+            bpe,
+            add_bos_token: match g.metadata.get("tokenizer.ggml.add_bos_token") {
+                Some(Value::Bool(b)) => *b,
+                _ => !is_bpe,
+            },
             chat_template: g.str_meta("tokenizer.chat_template").map(|s| s.to_string()),
         })
+    }
+
+    /// Каким словарём работает токенизатор.
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -135,6 +213,17 @@ impl Tokenizer {
     fn encode_full(&self, text: &str, add_bos: bool, add_space_prefix: bool) -> Result<Vec<u32>, Error> {
         match self.kind {
             Kind::Spm => Ok(self.encode_spm(text, add_bos, add_space_prefix)),
+            Kind::Bpe => {
+                let bpe = self.bpe.as_ref().ok_or(Error::Missing("tokenizer.ggml.merges"))?;
+                let mut out = Vec::with_capacity(text.len() / 3 + 1);
+                if add_bos {
+                    if let Some(b) = self.bos_id {
+                        out.push(b);
+                    }
+                }
+                out.extend(bpe.encode(text));
+                Ok(out)
+            }
         }
     }
 
@@ -185,9 +274,36 @@ impl Tokenizer {
         out
     }
 
-    /// Обратный текст: `▁`→пробел, `<0xXX>`→байт, спец-токены — молча.
+    /// Обратный текст: для BPE — байты через обратную таблицу, для SPM —
+    /// `▁`→пробел и `<0xXX>`→байт. Спец-токены пропускаются.
+    ///
+    /// Невалидный UTF-8 заменяется на `` — для потоковой выдачи используйте
+    /// [`Tokenizer::decode_bytes`], чтобы не порвать символ на два куска.
     pub fn decode(&self, ids: &[u32]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
+    }
+
+    /// То же, что [`Tokenizer::decode`], но сырыми байтами.
+    ///
+    /// Нужно при генерации по одному токену: кириллическая буква в BPE часто
+    /// занимает 2 байта и приходит двумя токенами, поэтому посреди строки
+    /// может оказаться недописанный UTF-8. Байты отдаём как есть, а движок
+    /// сам решает, какой хвост ещё нельзя показывать.
+    pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
         let mut bytes: Vec<u8> = Vec::with_capacity(ids.len() * 4);
+        if let (Kind::Bpe, Some(bpe)) = (self.kind, self.bpe.as_ref()) {
+            let special: std::collections::HashSet<u32> =
+                bpe.specials.iter().map(|(_, id)| *id).collect();
+            for &id in ids {
+                if special.contains(&id) || self.is_special(id) {
+                    continue;
+                }
+                if let Some(t) = self.token_str(id) {
+                    bytes.extend_from_slice(&bpe.token_bytes(t));
+                }
+            }
+            return bytes;
+        }
         for &id in ids {
             if self.is_special(id) {
                 continue;
@@ -206,7 +322,7 @@ impl Tokenizer {
                 }
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+        bytes
     }
 }
 
@@ -372,10 +488,32 @@ mod tests {
         assert_eq!(t.decode(&ids), "<s>");
     }
 
+    /// gpt2-словарь без мержей больше не ошибка: грузим и режем по байтам.
     #[test]
-    fn rejects_bpe() {
+    fn accepts_gpt2_without_merges() {
         let mut m = Meta::new();
         m.s("tokenizer.ggml.type", "gpt2");
+        m.arr_str("tokenizer.ggml.tokens", &["h", "e", "l", "o"]);
+        let mut b = Vec::new();
+        put_u32(&mut b, fulcrum_gguf::GGUF_MAGIC);
+        put_u32(&mut b, fulcrum_gguf::GGUF_VERSION);
+        put_u64(&mut b, 0);
+        put_u64(&mut b, m.n);
+        b.extend_from_slice(&m.bytes);
+        let path = write_tmp(&b);
+        let g = GgufFile::open(&path).unwrap();
+        let t = Tokenizer::from_gguf(&g).unwrap();
+        assert_eq!(t.kind(), Kind::Bpe);
+        assert_eq!(t.encode("hello", false).unwrap(), vec![0, 1, 2, 2, 3]);
+        assert_eq!(t.decode(&[0, 1, 2, 2, 3]), "hello");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Незнакомый тип словаря — понятная ошибка, а не паника.
+    #[test]
+    fn rejects_unknown_tokenizer_type() {
+        let mut m = Meta::new();
+        m.s("tokenizer.ggml.type", "bert");
         m.arr_str("tokenizer.ggml.tokens", &["hello"]);
         let mut b = Vec::new();
         put_u32(&mut b, fulcrum_gguf::GGUF_MAGIC);
@@ -386,7 +524,7 @@ mod tests {
         let path = write_tmp(&b);
         let g = GgufFile::open(&path).unwrap();
         let e = Tokenizer::from_gguf(&g).unwrap_err();
-        assert!(e.to_string().contains("BPE"));
+        assert!(e.to_string().contains("bert"), "{}", e);
         std::fs::remove_file(path).unwrap();
     }
 

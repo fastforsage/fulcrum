@@ -46,6 +46,8 @@ pub enum MetaVal {
     Str(String),
     StrArray(Vec<String>),
     U32Array(Vec<u32>),
+    /// `token_type` у BPE-словарей: 1 — обычный, 3 — управляющий (`<|im_start|>`).
+    I32Array(Vec<i32>),
 }
 
 impl MetaVal {
@@ -59,6 +61,7 @@ impl MetaVal {
             MetaVal::Str(_) => 8,
             MetaVal::StrArray(_) => 9,
             MetaVal::U32Array(_) => 9,
+            MetaVal::I32Array(_) => 9,
         }
     }
 }
@@ -241,6 +244,13 @@ impl GgufBuilder {
                     put_u64(&mut b, items.len() as u64);
                     for it in items {
                         put_u32(&mut b, *it);
+                    }
+                }
+                MetaVal::I32Array(items) => {
+                    put_u32(&mut b, 5);
+                    put_u64(&mut b, items.len() as u64);
+                    for it in items {
+                        put_u32(&mut b, *it as u32);
                     }
                 }
             }
@@ -427,6 +437,111 @@ impl Synth {
                 .tensor_f32(&p("ffn_gate.weight"), &[d as u64, ff as u64], &lcg_f32(d * ff, 500 + s))
                 .tensor_f32(&p("ffn_up.weight"), &[d as u64, ff as u64], &lcg_f32(d * ff, 600 + s))
                 .tensor_f32(&p("ffn_down.weight"), &[ff as u64, d as u64], &lcg_f32(d * ff, 700 + s));
+        }
+        b
+    }
+}
+
+/// Словарь BPE (GPT-2-стиль) для тестов: 256 байтовых символов + мержи.
+///
+/// Возвращает `(tokens, merges)`; спец-токены добавляет [`Synth::gguf_bpe`].
+pub fn bpe_vocab() -> (Vec<String>, Vec<String>) {
+    // таблица GPT-2 «байт → символ»
+    let mut bs: Vec<u32> = Vec::new();
+    bs.extend(0x21..=0x7e);
+    bs.extend(0xa1..=0xac);
+    bs.extend(0xae..=0xff);
+    let mut cs: Vec<u32> = bs.clone();
+    let mut n = 0u32;
+    for b in 0u32..256 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut byte_chars = vec!['\0'; 256];
+    for (b, c) in bs.iter().zip(cs.iter()) {
+        byte_chars[*b as usize] = char::from_u32(*c).unwrap();
+    }
+    let enc = |w: &str| -> String { w.bytes().map(|b| byte_chars[b as usize]).collect() };
+
+    let mut tokens: Vec<String> = byte_chars.iter().map(|c| c.to_string()).collect();
+    let mut merges: Vec<String> = Vec::new();
+    for w in [" the", "Hello", "world", "код", "тест"] {
+        let word = enc(w);
+        let mut left = word.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        for ch in word.chars().skip(1) {
+            let pair = format!("{left} {}", char::from(ch));
+            if !merges.contains(&pair) {
+                merges.push(pair);
+                let merged = format!("{left}{ch}");
+                if !tokens.contains(&merged) {
+                    tokens.push(merged);
+                }
+            }
+            left.push(ch);
+        }
+    }
+    (tokens, merges)
+}
+
+impl Synth {
+    /// Синтетическая модель с **BPE-словарём** (`tokenizer.ggml.model=gpt2`,
+    /// `pre=qwen2`) и архитектурой qwen2 — как у настоящих Qwen.
+    pub fn bpe() -> Synth {
+        let (tokens, _) = bpe_vocab();
+        Synth {
+            d_model: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv: 2,
+            d_ff: 128,
+            n_vocab: (tokens.len() + 3) as u64, // + спец-токены
+            ctx: 32,
+        }
+    }
+
+    /// GGUF с BPE-словарём: байтовые символы, мержи, три спец-токена.
+    pub fn gguf_bpe(&self) -> GgufBuilder {
+        let (mut tokens, merges) = bpe_vocab();
+        let n_plain = tokens.len();
+        tokens.push("<|im_start|>".into());
+        tokens.push("<|im_end|>".into());
+        tokens.push("<|endoftext|>".into());
+        assert_eq!(tokens.len() as u64, self.n_vocab, "testkit: словарь не совпал");
+
+        let mut types = vec![1i32; n_plain];
+        types.extend([3, 3, 3]); // управляющие
+
+        let (d, ff) = (self.d_model as usize, self.d_ff as usize);
+        let vocab = self.n_vocab as usize;
+        let dh = d / self.n_heads as usize;
+        let mut b = GgufBuilder::new()
+            .llama_config_as("qwen2", d as u64, self.n_layers, self.n_heads, self.n_kv, ff as u64, self.n_vocab, self.ctx)
+            .meta("tokenizer.ggml.model", MetaVal::Str("gpt2".into()))
+            .meta("tokenizer.ggml.pre", MetaVal::Str("qwen2".into()))
+            .meta("tokenizer.ggml.tokens", MetaVal::StrArray(tokens))
+            .meta("tokenizer.ggml.merges", MetaVal::StrArray(merges))
+            .meta("tokenizer.ggml.token_type", MetaVal::I32Array(types))
+            .meta("tokenizer.ggml.bos_token_id", MetaVal::U32((n_plain + 1) as u32))
+            .meta("tokenizer.ggml.eos_token_id", MetaVal::U32((n_plain + 1) as u32))
+            .meta("tokenizer.ggml.add_bos_token", MetaVal::Bool(false))
+            .tensor_f32("token_embd.weight", &[d as u64, vocab as u64], &lcg_f32(d * vocab, 11))
+            .tensor_f32("output_norm.weight", &[d as u64], &norms(d));
+        for i in 0..self.n_layers {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            let sd = i;
+            b = b
+                .tensor_f32(&p("attn_norm.weight"), &[d as u64], &norms(d))
+                .tensor_f32(&p("ffn_norm.weight"), &[d as u64], &norms(d))
+                .tensor_f32(&p("attn_q.weight"), &[d as u64, d as u64], &lcg_f32(d * d, 100 + sd))
+                .tensor_f32(&p("attn_k.weight"), &[d as u64, (self.n_kv as usize * dh) as u64], &lcg_f32(d * self.n_kv as usize * dh, 200 + sd))
+                .tensor_f32(&p("attn_v.weight"), &[d as u64, (self.n_kv as usize * dh) as u64], &lcg_f32(d * self.n_kv as usize * dh, 300 + sd))
+                .tensor_f32(&p("attn_output.weight"), &[d as u64, d as u64], &lcg_f32(d * d, 400 + sd))
+                .tensor_f32(&p("ffn_gate.weight"), &[d as u64, ff as u64], &lcg_f32(d * ff, 500 + sd))
+                .tensor_f32(&p("ffn_up.weight"), &[d as u64, ff as u64], &lcg_f32(d * ff, 600 + sd))
+                .tensor_f32(&p("ffn_down.weight"), &[ff as u64, d as u64], &lcg_f32(d * ff, 700 + sd));
         }
         b
     }

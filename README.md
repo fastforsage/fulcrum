@@ -2,7 +2,7 @@
 
 [![build](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/build.yml)
 [![docker](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml/badge.svg)](https://github.com/fastforsage/fulcrum/actions/workflows/docker.yml)
-![tests](https://img.shields.io/badge/tests-272%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-285%20passing-brightgreen)
 ![rustc](https://img.shields.io/badge/rustc-1.73%2B-informational)
 ![deps](https://img.shields.io/badge/dependencies-0-success)
 ![license](https://img.shields.io/badge/license-MIT-blue)
@@ -11,7 +11,7 @@
 
 - **Цель:** AMD `gfx906` (MI50 / MI60 / Radeon VII), 35B-модели в 2–5 битах.
 - **Сейчас:** CPU-форвард реальных весов — TinyLlama 1.1B в IQ2_XXS (2.06 bpw,
-  322 МБ) генерирует осмысленный текст; GGUF, SPM-токенизатор, деквант на лету,
+  322 МБ) генерирует осмысленный текст; GGUF, SPM/BPE-токенизатор, деквант на лету,
   KV-cache, веб-монитор, Docker-образ. Плюс **MoE**: `qwen3moe` (Qwen3-30B-A3B
   и файнтюны) с маршрутизацией top-k, QK-нормами и `mmap` — см.
   [docs/MOE.md](docs/MOE.md); план раскладки на карте (кэш экспертов, префетч,
@@ -63,7 +63,7 @@
  └──────┬──────┬───────┬──────┘
         ▼      ▼       ▼
  fulcrum-  fulcrum-  fulcrum-tokenizer
- kernels    hip         SPM
+ kernels    hip      SPM/BPE
   деквант  dlopen
         └──────┬───────┘
                ▼
@@ -165,7 +165,7 @@ $BIN inspect /models/ornith-35b-Q4_K.gguf --tensors --metadata   # полный 
 $BIN inspect /models/ornith-35b-Q4_K.gguf --check   # загрузится ли: раскладка, форматы, MTP-тензоры
 $BIN inspect /models/ornith-35b-Q4_K.gguf --layout  # как устроен файл: метаданные и шаблоны имён тензоров
 
-# токенизация (SPM-словарь из GGUF)
+# токенизация: тип словаря (SPM или BPE) определяется по файлу сам
 $BIN tokenize /models/ornith-35b-Q4_K.gguf "Привет, мир"
 
 # генерация (жадно; без --greedy — сэмплинг с температурой/top-k)
@@ -213,6 +213,26 @@ $BIN bench --device hip --hsaco target/hip/gemv_f32.hsaco
 с причиной; `auto` — откат на CPU с предупреждением. GPU пока умеет только
 `F32`-веса: модель с квантами отвергается при загрузке с именем тензора, а не
 считается молча в NaN.
+
+## Токенизаторы
+
+Тип словаря берётся из `tokenizer.ggml.model`, выбирать руками нечего:
+
+| Словарь | Кто так устроен | Как считается |
+|---|---|---|
+| `llama` / `spm` | Llama-2, Mistral, TinyLlama, Saiga | пробел → `▁`, жадный longest-match, `<0xXX>`-фолбэк |
+| `gpt2` (BPE) | Qwen2/3/3.5, Llama-3, Gemma-подобные, код-модели | байтовый алфавит GPT-2, мержи по рангам, пре-токенизация из `tokenizer.ggml.pre` |
+
+Пре-токенизаторы (`tokenizer.ggml.pre`) поддержаны для `gpt-2`, `mpt`,
+`llama3`/`llama-bpe`, `qwen2`/`deepseek-r1-qwen`/`stablelm2`, `qwen35`/`qwen4`,
+`starcoder`/`refact`/`command-r`. Незнакомый `pre` не роняет загрузку — берётся
+GPT-2-раскладка (расходится только на редких сочетаниях цифр и пробелов);
+`falcon`, `deepseek-coder` и SPM-в-BPE (`gemma4`) пока приближённо.
+
+Точность проверяется не на глаз: `crates/fulcrum-tokenizer/tests/bpe_parity.rs`
+сверяет id с `llama_tokenize` из llama.cpp на четырёх словарях, а
+`docs/tools/make_bpe_fixture.py` + `docs/tools/tokref.c` показывают, как такой
+эталон снимается с настоящего llama.cpp.
 
 ## Поддержка квантов
 
@@ -485,7 +505,7 @@ docker run --rm -v "$PWD/models:/models:ro" fastforsage/fulcrum:dev \
 
 ## Тесты
 
-**273 проверки** (272 теста + doctest примера `GgufBuilder`), `cargo test --workspace`
+**286 проверок** (285 тестов + doctest примера `GgufBuilder`), `cargo test --workspace`
 ≈ 7 секунд, внешних зависимостей нет. GPU-путь проверяется на поддельной
 `libamdhip64.so`, которую тесты собирают через `gcc` (нет `gcc` — тест
 пропускается, а не падает); ещё 5 тестов на настоящую карту помечены `#[ignore]`
@@ -541,7 +561,7 @@ llama.cpp на реальной модели — [docs/TESTING.md §6](docs/TEST
 ├── .github/ISSUE_TEMPLATE/    # шаблоны багов и предложений
 └── crates/
     ├── fulcrum-gguf/          # читатель GGUF v3 (+ tests/parse.rs)
-    ├── fulcrum-tokenizer/     # SPM-токенизатор, BPE — E1.1 (+ tests/edges.rs)
+    ├── fulcrum-tokenizer/     # SPM + BPE (+ tests/edges.rs, bpe_parity.rs)
     ├── fulcrum-kernels/       # GEMM/attention/softmax/rms/MoE + деквант (+ tests/golden_dequant.rs)
     ├── fulcrum-runtime/       # forward Llama + KV-cache + шов бэкендов (+ tests/forward.rs, backends.rs)
     ├── fulcrum-hip/           # HIP через dlopen: память, модули, запуск ядер (без ROCm в сборке)

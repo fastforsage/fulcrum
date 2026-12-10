@@ -131,14 +131,22 @@ fn decode_skips_specials_and_unknown_ids() {
 }
 
 #[test]
-fn rejects_bpe_and_broken_vocabularies() {
-    // BPE пока не поддержан — ошибка должна это сказать
+fn rejects_broken_vocabularies() {
+    // gpt2 без массива токенов — это Missing, а не «тип не поддержан»
     let path = GgufBuilder::new()
         .meta("tokenizer.ggml.model", MetaVal::Str("gpt2".into()))
         .write("tok-bpe");
     let g = GgufFile::open(&path).unwrap();
+    assert!(matches!(Tokenizer::from_gguf(&g), Err(Error::Missing(_))));
+
+    // а вот BERT-овский wordpiece мы не умеем — говорим честно
+    let path = GgufBuilder::new()
+        .meta("tokenizer.ggml.model", MetaVal::Str("bert".into()))
+        .meta("tokenizer.ggml.tokens", MetaVal::Str("x".into()))
+        .write("tok-bert");
+    let g = GgufFile::open(&path).unwrap();
     match Tokenizer::from_gguf(&g) {
-        Err(Error::Unsupported(msg)) => assert!(msg.contains("gpt2"), "{msg}"),
+        Err(Error::Unsupported(msg)) => assert!(msg.contains("bert"), "{msg}"),
         other => panic!("ожидали Unsupported, получили {other:?}"),
     }
 
