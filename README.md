@@ -478,6 +478,8 @@ fulcrum inspect model.gguf --check --json # missing_params для скрипто
 `:ro`), для gated-моделей нужен токен: `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN` в
 окружении или `hf auth login` в контейнере (`~/.cache/huggingface/token`).
 Токен передаётся `curl` через временный конфиг с правами `0600`, в argv его нет.
+`curl` и `ca-certificates` есть во всех официальных образах (`runtime`, `tiny`,
+`gfx906`); если собираете `ext` на своей базе — поставьте их туда сами.
 
 Модель в образ не входит — её монтируют: без `FULCRUM_MODEL` контейнер остаётся
 монитором, с ним поднимается и HTTP-API.

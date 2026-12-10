@@ -306,8 +306,12 @@ impl Manager {
         if which_curl().is_none() {
             return Err((
                 503,
-                "нет `curl` — скачивание недоступно. Поставьте curl в образ/систему \
-                 (в образе fulcrum он уже есть) или скачайте файл вручную"
+                "на сервере нет `curl` — скачивание недоступно. Поставьте `curl` и \
+                 `ca-certificates` в образ (`apt-get install -y curl ca-certificates` в \
+                 Debian/Ubuntu, `apk add curl ca-certificates` в Alpine) и перезапустите \
+                 контейнер. Официальные образы fulcrum (runtime, tiny, gfx906) ставят его \
+                 сами — значит база своя (цель `ext`) и в ней нет ни curl, ни пакетного \
+                 менеджера. Пока curl нет: положите файл в каталог моделей на хосте."
                     .to_string(),
             ));
         }
@@ -876,9 +880,17 @@ pub fn which_curl() -> Option<PathBuf> {
     if p.components().count() > 1 {
         return if p.is_file() { Some(p) } else { None };
     }
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let cand = dir.join(&bin);
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join(&bin);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    // PATH бывает урезан (systemd, `docker exec` без профиля) — смотрим и так.
+    for dir in ["/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin", "/sbin"] {
+        let cand = Path::new(dir).join(&bin);
         if cand.is_file() {
             return Some(cand);
         }
