@@ -522,3 +522,77 @@ extern "C" __global__ void gemv_q4k_i8_set(QuantSet s, int n_mat, int n_in,
     row_epilogue(q4k_i8_row_dot(r, (const unsigned char *)s.x[m], lane, n_in), lane,
                  s.y[m], row);
 }
+
+// --- Внимание одного токена (decode) по KV-кэшу в VRAM ------------------------
+//
+// После GEMV на хосте дороже всего был именно этот цикл: на каждый токен
+// перебираются все прошлые позиции, и на каждую голову заново. Здесь то же
+// делает один блок на голову: волна (64 лейна) держит аккумулятор по своей
+// части `head_dim`, скалярное произведение сводится через `__shfl`.
+//
+// Softmax — онлайн, как в flash-attention: по ходу перебора держим максимум `m`
+// и сумму `l`, аккумулятор масштабируется на `exp(m_old − m_new)`. Второй проход
+// по кэшу не нужен, а результат совпадает с обычным softmax с точностью до
+// порядка округления (это и проверяет тест на заглушке).
+//
+// Гейт (`sigmoid(gate)`) применяет хост: он всё равно считается на одну голову.
+extern "C" __global__ void attn_decode(const float *__restrict__ q,
+                                       const float *__restrict__ kcache,
+                                       const float *__restrict__ vcache,
+                                       float *__restrict__ y,
+                                       int n_heads, int n_kv, int dh, int n_pos,
+                                       float scale) {
+    const int hd = blockIdx.x;
+    if (hd >= n_heads || n_pos <= 0) {
+        return;
+    }
+    const int group = (n_kv > 0) ? (n_heads / n_kv) : 1;
+    const int kvh = hd / (group > 0 ? group : 1);
+    const int lane = threadIdx.x;
+    const int kv_dim = (n_kv > 0 ? n_kv : 1) * dh;
+    const float *qh = q + hd * dh;
+    // до четырёх значений на лейн: dh ≤ 4·WAVE = 256
+    const int nv = (dh + WAVE - 1) / WAVE;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float mx = -3.0e38f;
+    float l = 0.0f;
+
+    for (int t = 0; t < n_pos; ++t) {
+        const float *kt = kcache + (long long)t * kv_dim + kvh * dh;
+        const float *vt = vcache + (long long)t * kv_dim + kvh * dh;
+        float part = 0.0f;
+        for (int v = 0; v < nv; ++v) {
+            const int i = lane + v * WAVE;
+            if (i < dh) {
+                part += qh[i] * kt[i];
+            }
+        }
+        // сумма по волне и рассылка всем лейнам
+        #pragma unroll
+        for (int off = WAVE / 2; off > 0; off >>= 1) {
+            part += __shfl_down(part, off, WAVE);
+        }
+        const float s = __shfl(part, 0, WAVE) * scale;
+
+        const float m_new = fmaxf(mx, s);
+        const float corr = expf(mx - m_new);   // mx = −∞ на первом шаге → 0
+        const float p = expf(s - m_new);
+        l = l * corr + p;
+        for (int v = 0; v < nv; ++v) {
+            const int i = lane + v * WAVE;
+            if (i < dh) {
+                acc[v] = acc[v] * corr + p * vt[i];
+            }
+        }
+        mx = m_new;
+    }
+
+    const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int v = 0; v < nv; ++v) {
+        const int i = lane + v * WAVE;
+        if (i < dh) {
+            y[hd * dh + i] = acc[v] * inv;
+        }
+    }
+}

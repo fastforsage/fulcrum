@@ -10,6 +10,7 @@
 //! выбирает того эксперта, чей строке мы дали больший вес.
 
 use fulcrum_runtime::backend::CpuBackend;
+use fulcrum_runtime::hip::HipBackend;
 use fulcrum_runtime::hybrid::HybridModel;
 use fulcrum_testkit::{GgufBuilder, MetaVal};
 
@@ -335,4 +336,53 @@ fn contract_and_any_model_accept_the_hybrid_file() {
     assert_eq!(m.n_layers(), N_LAYERS);
     assert_eq!(m.vocab(), VOCAB);
     assert_eq!(m.heads().1, N_KV, "kv-головы для KV-кэша");
+}
+
+/// Внимание на карте: KV-кэш в VRAM, одна строка за токен, softmax в ядре.
+///
+/// Проверяется главное: числа те же, что у хостового цикла (разница — только
+/// порядок суммирования и онлайн-softmax), хост-копия KV при этом не нужна, а
+/// без ядра `attn_decode` модель честно остаётся на хосте.
+#[test]
+fn gpu_attention_matches_host_math() {
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let path = build("hybrid-gpu-attn");
+
+    let mut cpu = HybridModel::load(&path, Box::new(CpuBackend::default())).unwrap();
+    assert!(!cpu.gpu_attn, "CPU-бэкенд не может считать внимание на карте");
+    assert!(!cpu.state.k.is_empty(), "на хосте KV-кэш должен быть");
+
+    let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
+    let mut gpu = HybridModel::load(&path, Box::new(backend)).unwrap();
+    assert!(gpu.gpu_attn, "ядро есть — внимание должно уйти на карту");
+    assert!(
+        gpu.state.k.is_empty() && gpu.state.v.is_empty(),
+        "при KV в VRAM держать копию на хосте незачем"
+    );
+
+    // последовательность длиннее одного токена: у полного внимания ctx > 1
+    let mut worst = 0f32;
+    for (pos, tok) in [3u32, 5, 2, 7, 1, 4].iter().enumerate() {
+        let a = cpu.forward(*tok, pos);
+        let b = gpu.forward(*tok, pos);
+        assert!(b.iter().all(|v| v.is_finite()), "логиты с карты: {b:?}");
+        for (x, y) in a.iter().zip(b.iter()) {
+            worst = worst.max((x - y).abs() / x.abs().max(1.0));
+        }
+    }
+    assert!(
+        worst < 1e-4,
+        "внимание на карте разошлось с хостовым циклом: {worst:e}"
+    );
+
+    // профиль говорит правду: вызовы внимания на карте посчитаны
+    let line = gpu.backend_stats().unwrap_or_default();
+    assert!(
+        line.contains("внимание на карте"),
+        "в профиле нет внимания на карте: {line}"
+    );
 }

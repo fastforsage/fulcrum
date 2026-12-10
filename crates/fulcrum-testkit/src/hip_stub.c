@@ -9,6 +9,7 @@
  * а hipModuleLaunchKernel для ядра `gemv_f32` честно считает y = W·x на хосте.
  * Так паритетный тест HIP-пути против CPU становится настоящим.
  */
+#include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -193,6 +194,10 @@ hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t module, const cha
     }
     if (strcmp(name, "gemv_q4k_i8_set") == 0) {
         *fn = (hipFunction_t)7;
+        return HIP_SUCCESS;
+    }
+    if (strcmp(name, "attn_decode") == 0) {
+        *fn = (hipFunction_t)8;
         return HIP_SUCCESS;
     }
     if (strcmp(name, "gemv_quant_lds") == 0) {
@@ -446,6 +451,55 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
             }
         }
         free(row);
+        return HIP_SUCCESS;
+    }
+
+    if ((long)fn == 8) {
+        /* attn_decode(q, kcache, vcache, y, n_heads, n_kv, dh, n_pos, scale).
+         * Считаем обычным softmax (онлайн-версия ядра даёт то же с точностью до
+         * порядка округления), чтобы тест сравнивал именно математику. */
+        const float *q = *(const float **)params[0];
+        const float *kc = *(const float **)params[1];
+        const float *vc = *(const float **)params[2];
+        float *y = *(float **)params[3];
+        const int n_heads = *(const int *)params[4];
+        const int n_kv = *(const int *)params[5];
+        const int dh = *(const int *)params[6];
+        const int n_pos = *(const int *)params[7];
+        const float scale = *(const float *)params[8];
+        if (n_pos < 0 || n_heads <= 0 || dh <= 0) return 6;
+        const int group = n_kv > 0 ? n_heads / n_kv : 1;
+        const int kv_dim = (n_kv > 0 ? n_kv : 1) * dh;
+        float *sc = (float *)malloc(sizeof(float) * (size_t)(n_pos > 0 ? n_pos : 1));
+        if (!sc) return 4;
+        fulcrum_stub_launch_count++;
+        fulcrum_stub_last_grid = (int)gx;
+        for (int h = 0; h < n_heads; h++) {
+            const int kvh = h / (group > 0 ? group : 1);
+            const float *qh = q + (size_t)h * dh;
+            float mx = -3.0e38f;
+            for (int t = 0; t < n_pos; t++) {
+                const float *kt = kc + (size_t)t * kv_dim + (size_t)kvh * dh;
+                float acc = 0.0f;
+                for (int i = 0; i < dh; i++) acc += qh[i] * kt[i];
+                acc *= scale;
+                sc[t] = acc;
+                if (acc > mx) mx = acc;
+            }
+            float sum = 0.0f;
+            for (int t = 0; t < n_pos; t++) {
+                sc[t] = expf(sc[t] - mx);
+                sum += sc[t];
+            }
+            const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+            for (int i = 0; i < dh; i++) {
+                const float *vt = vc + (size_t)kvh * dh + i;
+                float acc = 0.0f;
+                for (int t = 0; t < n_pos; t++) acc += sc[t] * vt[(size_t)t * kv_dim];
+                y[(size_t)h * dh + i] = acc * inv;
+            }
+        }
+        free(sc);
         return HIP_SUCCESS;
     }
 

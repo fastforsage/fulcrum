@@ -46,6 +46,10 @@ pub const KERNEL_QUANT_SET_G: &str = "gemv_quant_set_g";
 pub const KERNEL_Q4K_I8: &str = "gemv_q4k_i8";
 /// То же, пачкой матриц.
 pub const KERNEL_Q4K_I8_SET: &str = "gemv_q4k_i8_set";
+/// Внимание одного токена по KV-кэшу в VRAM.
+pub const KERNEL_ATTN: &str = "attn_decode";
+/// Сколько значений на лейн держит `attn_decode` (dh ≤ 4·волна = 256).
+pub const ATTN_MAX_HEAD_DIM: usize = 256;
 /// Сколько матриц влезает в один запуск (совпадает с `MAX_SET` в ядре).
 pub const MAX_SET: usize = 16;
 
@@ -100,6 +104,24 @@ struct Entry {
 /// * веса грузятся кусками через закреплённый буфер `w`;
 /// * всё это в одном потоке: `копия x → ядро → копия y` и **одна**
 ///   `hipStreamSynchronize` на GEMV.
+/// KV-кэш слоёв полного внимания в VRAM: `[ctx][kv_dim]` f32 на слой, плюс
+/// буферы под `q` и `y` одного шага внимания.
+///
+/// f32, а не q8_0: сюда приезжает ровно одна строка за токен (килобайты), а
+/// читается кэш на скорости HBM — при ctx 4К это десятки микросекунд. Сначала
+/// надо убедиться замерами, что внимание вообще ушло с хоста, и только потом
+/// сжимать кэш: ошибка в раскладке q8_0 испортила бы текст тихо.
+struct KvDev {
+    k: Vec<Buffer>,
+    v: Vec<Buffer>,
+    kv_dim: usize,
+    ctx: usize,
+    qslot: Slot,
+    yslot: Slot,
+    /// Сколько байт кэш занимает в VRAM (это вычтено из бюджета кэша весов).
+    bytes: usize,
+}
+
 struct Transport {
     stream: HipStream,
     /// Закреплённый буфер под `x` (растёт по мере надобности).
@@ -385,6 +407,11 @@ pub struct Stats {
     pub launches_saved: u64,
     /// Сколько GEMV посчитано целочисленным ядром (Q4_K × q8_1, `dp4a`).
     pub int8_gemv: u64,
+    /// Внимание одного токена на карте: сколько раз и сколько миллисекунд.
+    pub attn_calls: u64,
+    pub ms_attn: f64,
+    /// KV-кэш в VRAM (байты).
+    pub kv_bytes: usize,
 }
 
 impl Stats {
@@ -414,6 +441,18 @@ impl Stats {
             out.push_str(&format!(
                 " · пакетов {} (−{} запусков)",
                 self.set_calls, self.launches_saved
+            ));
+        }
+        if self.kv_bytes > 0 {
+            out.push_str(&format!(
+                " · KV в VRAM {:.0} МБ",
+                self.kv_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        if self.attn_calls > 0 {
+            out.push_str(&format!(
+                " · внимание на карте {} вызовов ({:.1} мс)",
+                self.attn_calls, self.ms_attn
             ));
         }
         if self.int8_gemv > 0 {
@@ -473,6 +512,10 @@ pub struct HipBackend {
     kernel_q4k_i8_set: Option<Kernel>,
     /// Включён ли int8-путь активаций (`FULCRUM_GEMV_INT8`, по умолчанию да).
     int8: bool,
+    /// Ядро внимания одного токена.
+    kernel_attn: Option<Kernel>,
+    /// KV-кэш слоёв полного внимания в VRAM (`kv_init`).
+    kv: Mutex<Option<KvDev>>,
     /// Брать ли LDS-вариант, когда он есть и `x` влезает в LDS.
     lds: bool,
     cache: Mutex<Cache>,
@@ -513,6 +556,7 @@ impl HipBackend {
         let kernel_quant_set_g = module.kernel(KERNEL_QUANT_SET_G).ok();
         let kernel_q4k_i8 = module.kernel(KERNEL_Q4K_I8).ok();
         let kernel_q4k_i8_set = module.kernel(KERNEL_Q4K_I8_SET).ok();
+        let kernel_attn = module.kernel(KERNEL_ATTN).ok();
         // Выключатель для A/B на железе: FULCRUM_GEMV_LDS=0 → вариант через
         // глобальную память. Остальные значения — авто (LDS, если влезает).
         let lds = std::env::var("FULCRUM_GEMV_LDS")
@@ -553,6 +597,8 @@ impl HipBackend {
             kernel_quant_set_g,
             kernel_q4k_i8,
             kernel_q4k_i8_set,
+            kernel_attn,
+            kv: Mutex::new(None),
             int8,
             lds,
             cache: Mutex::new(cache),
@@ -1160,6 +1206,211 @@ impl Backend for HipBackend {
 
     /// Активации для Q4_K считаются в int8 (`q8_1`), а не в f32: это меняет
     /// точность, и об этом надо говорить вслух (`fulcrum bench` печатает).
+    /// KV-кэш слоёв полного внимания в VRAM.
+    ///
+    /// Требует быстрого транспорта: строка `k`/`v` дописывается в поток, в
+    /// котором потом идёт ядро внимания (одна синхронизация на слой). Без
+    /// закреплённой памяти копии стали бы постраничными с синхронизацией на
+    /// каждом слое — это не быстрее хоста, поэтому тогда честно отказываемся.
+    fn kv_init(&self, layers: usize, kv_dim: usize, ctx: usize) -> Result<(), String> {
+        // Нужен и выключатель: на карте 16 ГиБ KV под 128K контекста может не
+        // поместиться вместе с весами, а иногда просто надо сравнить с хостом.
+        if std::env::var("FULCRUM_KV_HOST").is_ok_and(|v| v != "0" && v != "false" && v != "no") {
+            return Err("FULCRUM_KV_HOST: внимание оставлено на хосте".into());
+        }
+        if self.kernel_attn.is_none() {
+            return Err(format!("в .hsaco нет ядра {KERNEL_ATTN} (пересоберите образ)"));
+        }
+        if layers == 0 || kv_dim == 0 || ctx == 0 {
+            return Err("KV: пустые размеры".into());
+        }
+        let bytes = kv_dim
+            .checked_mul(ctx)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "KV: слишком большой кэш".to_string())?;
+        {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| "кэш буферов отравлен".to_string())?;
+            if cache.tp.is_none() {
+                return Err("KV: нужен закреплённый транспорт (hipHostMalloc/hipMemcpyAsync)".into());
+            }
+        }
+        let mut k = Vec::with_capacity(layers);
+        let mut v = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            k.push(self.hip.alloc(bytes).map_err(|e| e.to_string())?);
+            v.push(self.hip.alloc(bytes).map_err(|e| e.to_string())?);
+        }
+        let total = bytes * layers * 2;
+        let mut guard = self.kv.lock().map_err(|_| "KV: отравлен мьютекс".to_string())?;
+        // VRAM у карты одна: что занял KV, того не хватит весам. Возвращаем в
+        // бюджет старый кэш и вычитаем новый — иначе веса молча полезут в
+        // стейджинг и каждый токен начнёт перекачиваться по PCIe.
+        if let Ok(mut cache) = self.cache.lock() {
+            if let Some(old) = guard.as_ref() {
+                cache.budget = cache.budget.saturating_add(old.bytes);
+            }
+            cache.budget = cache.budget.saturating_sub(total);
+        }
+        *guard = Some(KvDev {
+            k,
+            v,
+            kv_dim,
+            ctx,
+            qslot: Slot::default(),
+            yslot: Slot::default(),
+            bytes: total,
+        });
+        if let Ok(mut st) = self.stats.lock() {
+            st.kv_bytes = total;
+        }
+        Ok(())
+    }
+
+    fn kv_append(&self, layer: usize, pos: usize, k: &[f32], v: &[f32]) -> Result<(), String> {
+        let mut guard = self
+            .kv
+            .lock()
+            .map_err(|_| "KV: отравлен мьютекс".to_string())?;
+        let dev = guard.as_mut().ok_or_else(|| "KV не заведён".to_string())?;
+        if k.len() != dev.kv_dim || v.len() != dev.kv_dim {
+            return Err(format!(
+                "KV: строка {} значений, а кэш ждёт {}",
+                k.len(),
+                dev.kv_dim
+            ));
+        }
+        if pos >= dev.ctx {
+            return Err(format!("KV: позиция {pos} за пределами ctx={}", dev.ctx));
+        }
+        let bytes = dev.kv_dim * 4;
+        let off = pos * bytes;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "кэш буферов отравлен".to_string())?;
+        let tp = cache
+            .tp
+            .as_mut()
+            .ok_or_else(|| "KV: транспорт пропал".to_string())?;
+        // Строка k, затем строка v: оба копирования — в поток ядра, поэтому
+        // отдельная синхронизация тут не нужна (её сделает attn_decode).
+        for (dst, src) in [(&dev.k[layer], k), (&dev.v[layer], v)] {
+            Transport::ensure(&mut tp.x, bytes, &self.hip)?;
+            tp.x.as_mut_slice()[..bytes].copy_from_slice(as_bytes(src));
+            self.hip
+                .copy_h2d_at(dst, off, &tp.x.as_slice()[..bytes], &tp.stream)
+                .map_err(|e| format!("KV: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn attn_decode(
+        &self,
+        layer: usize,
+        q: &[f32],
+        n_heads: usize,
+        n_kv: usize,
+        dh: usize,
+        n_pos: usize,
+        scale: f32,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let kern = self
+            .kernel_attn
+            .as_ref()
+            .ok_or_else(|| format!("в .hsaco нет ядра {KERNEL_ATTN}"))?;
+        if dh > ATTN_MAX_HEAD_DIM {
+            return Err(format!("внимание на карте: head_dim {dh} > {ATTN_MAX_HEAD_DIM}"));
+        }
+        let need = n_heads * dh;
+        if q.len() < need || out.len() < need {
+            return Err("внимание: q/out короче n_heads·dh".into());
+        }
+        let mut guard = self
+            .kv
+            .lock()
+            .map_err(|_| "KV: отравлен мьютекс".to_string())?;
+        let dev = guard.as_mut().ok_or_else(|| "KV не заведён".to_string())?;
+        if layer >= dev.k.len() {
+            return Err(format!("внимание: слоя {layer} нет в KV ({})", dev.k.len()));
+        }
+        let n_pos = n_pos.min(dev.ctx);
+        if n_pos == 0 {
+            out[..need].iter_mut().for_each(|v| *v = 0.0);
+            return Ok(());
+        }
+
+        let qb = need * 4;
+        let t0 = Instant::now();
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "кэш буферов отравлен".to_string())?;
+        let qbuf = dev.qslot.take(qb, &self.hip)?;
+        let ybuf = dev.yslot.take(qb, &self.hip)?;
+        let tp = cache
+            .tp
+            .as_mut()
+            .ok_or_else(|| "KV: транспорт пропал".to_string())?;
+        Transport::ensure(&mut tp.x, qb, &self.hip)?;
+        tp.x.as_mut_slice()[..qb].copy_from_slice(as_bytes(&q[..need]));
+        self.hip
+            .copy_h2d_at(&qbuf, 0, &tp.x.as_slice()[..qb], &tp.stream)
+            .map_err(|e| format!("внимание: q → {e}"))?;
+
+        let mut p_q = qbuf.device_ptr();
+        let mut p_k = dev.k[layer].device_ptr();
+        let mut p_v = dev.v[layer].device_ptr();
+        let mut p_y = ybuf.device_ptr();
+        let mut p_heads = n_heads as i32;
+        let mut p_nkv = n_kv as i32;
+        let mut p_dh = dh as i32;
+        let mut p_pos = n_pos as i32;
+        let mut p_scale = scale;
+        let mut params: [*mut std::ffi::c_void; 9] = [
+            &mut p_q as *mut _ as *mut _,
+            &mut p_k as *mut _ as *mut _,
+            &mut p_v as *mut _ as *mut _,
+            &mut p_y as *mut _ as *mut _,
+            &mut p_heads as *mut _ as *mut _,
+            &mut p_nkv as *mut _ as *mut _,
+            &mut p_dh as *mut _ as *mut _,
+            &mut p_pos as *mut _ as *mut _,
+            &mut p_scale as *mut _ as *mut _,
+        ];
+        // Один блок (волна) на голову: головы независимы, а карта на 35B и так
+        // занята GEMV-пакетами.
+        kern.launch_on(
+            Some(&tp.stream),
+            (n_heads as u32, 1, 1),
+            (WAVE, 1, 1),
+            0,
+            &mut params,
+        )
+        .map_err(|e| format!("внимание: {e}"))?;
+
+        Transport::ensure(&mut tp.y, qb, &self.hip)?;
+        self.hip
+            .copy_d2h_async(&mut tp.y.as_mut_slice()[..qb], &ybuf, &tp.stream)
+            .map_err(|e| format!("внимание: y → {e}"))?;
+        tp.stream.sync().map_err(|e| e.to_string())?;
+        out[..need].copy_from_slice(unsafe {
+            std::slice::from_raw_parts(tp.y.as_slice()[..qb].as_ptr() as *const f32, need)
+        });
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        dev.qslot.put(qbuf);
+        dev.yslot.put(ybuf);
+        drop(cache);
+        if let Ok(mut st) = self.stats.lock() {
+            st.attn_calls += 1;
+            st.ms_attn += ms;
+        }
+        Ok(())
+    }
+
     fn activation_format(&self) -> &'static str {
         if self.int8 && self.kernel_q4k_i8.is_some() {
             "q8_1"
