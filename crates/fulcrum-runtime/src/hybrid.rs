@@ -264,6 +264,8 @@ pub struct HybridModel {
     pub tok_embd: Weight,
     pub output: Weight,
     pub output_norm: Vec<f32>,
+    /// Полный размер тензоров модели в байтах (для плана VRAM).
+    pub model_bytes: u64,
     pub state: HybridState,
     /// Внимание и KV-кэш живут на устройстве (`kv_init` вернул `Ok`). Тогда
     /// `state.k`/`state.v` пустые: держать ту же копию на хосте незачем.
@@ -713,6 +715,10 @@ impl HybridModel {
             .map(|_| DeltaState::new(&cfg.delta))
             .collect();
 
+        // Размер модели нужен для честного плана VRAM: «23.7 ГиБ в 16 ГиБ»
+        // должно быть видно сразу, а не по f=0.8 в профиле после прогона.
+        let model_bytes: u64 = g.tensors.iter().map(|t| t.nbytes().unwrap_or(0)).sum();
+
         Ok(Self {
             cfg,
             layers,
@@ -720,6 +726,7 @@ impl HybridModel {
             tok_embd,
             output,
             output_norm,
+            model_bytes,
             state: HybridState {
                 k: vec![0.0; kv_len],
                 v: vec![0.0; kv_len],
@@ -730,6 +737,31 @@ impl HybridModel {
             data,
             backend,
         })
+    }
+
+    /// План VRAM строкой: сколько модели, сколько под кэш весов, какой отсюда
+    /// `f`. Печатать **после** `set_ctx`: контекст отнимает память у весов, и
+    /// до него числа другие.
+    pub fn vram_plan(&self) -> Option<String> {
+        let budget = self.backend.vram_budget();
+        if budget == 0 || self.model_bytes == 0 {
+            return None;
+        }
+        let in_cache = self.model_bytes.min(budget as u64);
+        let f = 1.0 - in_cache as f64 / self.model_bytes as f64;
+        let mut line = format!(
+            "VRAM: модель {:.1} ГиБ, под кэш весов {:.1} ГиБ ⇒ вложится {:.0}%, ожидаемый f ≈ {f:.2}",
+            self.model_bytes as f64 / (1u64 << 30) as f64,
+            budget as f64 / (1u64 << 30) as f64,
+            100.0 * in_cache as f64 / self.model_bytes as f64,
+        );
+        if f > 0.3 {
+            line.push_str(
+                " — веса не влезают: каждый токен потянет их часть по PCIe; \
+                 поможет квант поменьше или --ctx меньше",
+            );
+        }
+        Some(line)
     }
 
     pub fn vocab(&self) -> usize {
@@ -765,6 +797,24 @@ impl HybridModel {
         } else {
             self.n_kv_slots().max(1) * ctx * kv_dim
         };
+        // Сколько VRAM забирает KV — второе по величине слагаемое после весов,
+        // и именно оно решает, останется ли весам место (f). Печатаем только
+        // заметные размеры, чтобы не шуметь на 4К-контексте.
+        let kv_bytes = self.n_kv_slots().max(1) as u64 * ctx as u64 * kv_dim as u64 * 4 * 2;
+        if kv_bytes > (256 << 20) as u64 {
+            eprintln!(
+                "KV: {} слотов × ctx {} → {:.2} ГиБ {}{}",
+                self.n_kv_slots().max(1),
+                ctx,
+                kv_bytes as f64 / (1u64 << 30) as f64,
+                if self.gpu_attn { "в VRAM" } else { "в RAM (карта не взяла)" },
+                if self.gpu_attn {
+                    " — эти байты вычтены из кэша весов, при короткой генерации поможет --ctx меньше"
+                } else {
+                    ""
+                }
+            );
+        }
         self.state.k = vec![0.0; len];
         self.state.v = vec![0.0; len];
         self.reset();

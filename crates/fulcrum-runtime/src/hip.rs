@@ -104,6 +104,15 @@ struct Entry {
     /// бюджете меньше рабочего набора каждый токен выбивает всех подряд
     /// (классическое прокручивание цикла), и попадания падают до нуля.
     freq: u32,
+    /// Матрица читается **каждый** токен (плотная часть графа: внимание,
+    /// роутеры, общий эксперт, голова, эмбеддинги) — её нельзя вытеснять.
+    ///
+    /// Без этого флага LFU честно вытесняет «редчайшую» матрицу, а ею
+    /// оказывается та, что понадобится в следующем же слое: при рабочем
+    /// наборе больше бюджета попадания падают до нуля, `f` → 0.8, и токен
+    /// стоит 200 мс вместо 12. Плотная часть — это ~0.9 ГБ из 23.7 ГБ, она
+    /// влезает в любой бюджет, а на токен даёт 65% активных байт.
+    pinned: bool,
 }
 
 /// Быстрый транспорт «хост ↔ устройство».
@@ -207,6 +216,8 @@ struct Cache {
     clock: u64,
     used: usize,
     budget: usize,
+    /// Сколько байт занято закреплёнными (невытесняемыми) матрицами.
+    pinned_bytes: usize,
     /// Матрицы, не влезшие в бюджет: один переиспользуемый буфер.
     staging: Option<(usize, Arc<Buffer>)>,
     /// Слоты `x` и `y` (размеры меняются только при смене слоя).
@@ -261,6 +272,7 @@ impl Cache {
             clock: 0,
             used: 0,
             budget,
+            pinned_bytes: 0,
             staging: None,
             x: Slot::default(),
             y: Slot::default(),
@@ -333,7 +345,9 @@ impl Cache {
         let mut left = self.used.saturating_add(bytes).saturating_sub(self.budget);
         while left > 0 {
             let victims = worst_batch(
-                self.weights.iter().map(|(k, e)| (e.freq, e.tick, *k, e.bytes)),
+                self.weights
+                    .iter()
+                    .map(|(k, e)| (e.freq, e.tick, *k, e.bytes, e.pinned)),
                 BATCH,
             );
             if victims.is_empty() {
@@ -342,6 +356,9 @@ impl Cache {
             for (key, size) in victims {
                 if let Some(e) = self.weights.remove(&key) {
                     self.used -= e.bytes;
+                    if e.pinned {
+                        self.pinned_bytes = self.pinned_bytes.saturating_sub(e.bytes);
+                    }
                     let _ = size;
                     left = left.saturating_sub(e.bytes);
                     if let Ok(buf) = Arc::try_unwrap(e.buf) {
@@ -352,28 +369,58 @@ impl Cache {
         }
     }
 
-    /// Положить плотную f32-матрицу в VRAM: в кэш, если влезает, иначе в
-    /// стейджинг-буфер (считать будет можно, но следующий токен снова пошлёт
-    /// данные по PCIe).
+    /// Сколько байт можно закрепить под «горячие» матрицы.
+    ///
+    /// Половина бюджета: плотная часть графа (0.9 ГБ у 35B-модели) всегда
+    /// сильно меньше, а вторая половина должна остаться экспертам — иначе
+    /// закрепление превращается в «вытеснять нечего» и освобождать место
+    /// становится не из чего.
+    fn pin_limit(&self) -> usize {
+        self.budget / 2
+    }
+
+    /// Положить матрицу в VRAM: в кэш, если влезает, иначе в стейджинг-буфер
+    /// (считать будет можно, но следующий токен снова пошлёт данные по PCIe).
+    ///
+    /// `hot` — матрица читается каждый токен, её нельзя вытеснять (см.
+    /// [`is_hot`]). Если места под закреплённое уже нет, закрепление уступает:
+    /// вытесняемая копия всё равно лучше потока по PCIe на каждом токене.
     fn place(
         &mut self,
         key: Key,
         bytes: usize,
         hip: &Hip,
         data: &[u8],
+        hot: bool,
     ) -> Result<(Arc<Buffer>, bool), String> {
         debug_assert_eq!(bytes, data.len());
         if bytes <= self.budget {
-            self.evict_for(bytes);
-            if self.used + bytes <= self.budget {
-                let buf = self.take_buf(bytes, hip)?;
-                self.upload(&buf, data, hip)?;
-                let buf = Arc::new(buf);
-                self.used += bytes;
-                self.clock = self.clock.wrapping_add(1);
-                let tick = self.clock;
-                self.weights.insert(key, Entry { buf: Arc::clone(&buf), bytes, tick, freq: 1 });
-                return Ok((buf, true));
+            // Закрепляем, пока помещается в свою долю бюджета.
+            let mut pin = hot && self.pinned_bytes.saturating_add(bytes) <= self.pin_limit();
+            for _ in 0..2 {
+                self.evict_for(bytes);
+                if self.used + bytes <= self.budget {
+                    let buf = self.take_buf(bytes, hip)?;
+                    self.upload(&buf, data, hip)?;
+                    let buf = Arc::new(buf);
+                    self.used += bytes;
+                    if pin {
+                        self.pinned_bytes += bytes;
+                    }
+                    self.clock = self.clock.wrapping_add(1);
+                    let tick = self.clock;
+                    self.weights.insert(
+                        key,
+                        Entry { buf: Arc::clone(&buf), bytes, tick, freq: 1, pinned: pin },
+                    );
+                    return Ok((buf, true));
+                }
+                if !pin {
+                    break;
+                }
+                // Место занято другими закреплёнными — уступаем: лучше
+                // вытесняемая копия, чем поток по PCIe на каждом токене.
+                pin = false;
             }
         }
         // Не влезло: счётчик покажет, что каждый токен снова платит за PCIe.
@@ -412,12 +459,17 @@ const BATCH: usize = 8;
 /// кандидатов и сортировала его на каждом вытеснении: на 16 тысячах матриц это
 /// 1–2 мс, а вытеснений на токен — сотни.
 fn worst_batch(
-    entries: impl Iterator<Item = (u32, u64, Key, usize)>,
+    entries: impl Iterator<Item = (u32, u64, Key, usize, bool)>,
     limit: usize,
 ) -> Vec<(Key, usize)> {
     let limit = limit.max(1);
-    let mut worst: Vec<(u32, u64, Key, usize)> = Vec::with_capacity(limit);
+    let mut worst: Vec<(u32, u64, Key, usize, bool)> = Vec::with_capacity(limit);
     for cand in entries {
+        // Закреплённое не вытесняется ни при каких обстоятельствах: именно
+        // этого не хватало, когда `f` держался на 0.8 при запасе VRAM.
+        if cand.4 {
+            continue;
+        }
         if worst.len() == limit {
             let last = worst[limit - 1];
             if (last.0, last.1) <= (cand.0, cand.1) {
@@ -434,7 +486,22 @@ fn worst_batch(
             worst.pop();
         }
     }
-    worst.into_iter().map(|(_, _, key, bytes)| (key, bytes)).collect()
+    worst.into_iter().map(|(_, _, key, bytes, _)| (key, bytes)).collect()
+}
+
+/// Читается ли матрица **каждый** токен.
+///
+/// Эксперты — «масса»: за слой роутер берёт 8 из 256, поэтому их и должен
+/// вытеснять LFU (там же и попадания ищутся). Всё остальное в графе
+/// qwen35moe читается на каждом токене: проекции внимания (`attn_*`,
+/// `ssm_*`), роутеры (`ffn_gate_inp*`), общий эксперт (`ffn_*_shexp`),
+/// голова (`output`), эмбеддинги (`token_embd`), MTP (`nextn.*`).
+///
+/// У плотных графов `_exps` не бывает вовсе — там закрепляется всё, что
+/// вообще влезло, и это правильно: если модель помещается в VRAM целиком,
+/// вытеснять нечего и `f` = 0.
+fn is_hot(name: &str) -> bool {
+    !name.ends_with("_exps.weight")
 }
 
 /// Что происходит на горячем пути: без этих чисел «1.9 ток/с» — загадка.
@@ -488,6 +555,10 @@ pub struct Stats {
     pub ms_attn: f64,
     /// KV-кэш в VRAM (байты).
     pub kv_bytes: usize,
+    /// Сколько весов закреплено в VRAM (не вытесняется никогда) и сколько
+    /// всего разрешено закрепить.
+    pub pinned_bytes: usize,
+    pub pin_limit: usize,
 }
 
 impl Stats {
@@ -515,6 +586,13 @@ impl Stats {
                 " · попаданий {hit:.0}% · с хоста {:.2} ГБ из {:.2} ГБ (f={f:.2})",
                 self.upload_bytes as f64 / (1u64 << 30) as f64,
                 self.read_bytes as f64 / (1u64 << 30) as f64
+            ));
+        }
+        if self.pinned_bytes > 0 {
+            out.push_str(&format!(
+                " · закреплено {:.0} МБ из {:.0} МБ под горячее (не вытесняется)",
+                self.pinned_bytes as f64 / (1024.0 * 1024.0),
+                self.pin_limit as f64 / (1024.0 * 1024.0)
             ));
         }
         if self.quant_gemv > 0 {
@@ -959,15 +1037,16 @@ impl HipBackend {
         let (wbuf, cached, fresh) = match cache.get(&key) {
             Some(buf) => (buf, true, false),
             None => {
+                let hot = is_hot(g.name);
                 let placed = if quant {
-                    cache.place(key, g.rows.len(), &self.hip, g.rows)
+                    cache.place(key, g.rows.len(), &self.hip, g.rows, hot)
                 } else {
                     let mut scratch = std::mem::take(&mut cache.scratch);
                     let placed = match HipBackend::dense_prepare(g, in_dim, &mut scratch) {
-                        Ok(None) => cache.place(key, g.rows.len(), &self.hip, g.rows),
+                        Ok(None) => cache.place(key, g.rows.len(), &self.hip, g.rows, hot),
                         Ok(Some(n)) => {
                             let nb = n * 4;
-                            cache.place(key, nb, &self.hip, as_bytes(&scratch[..n]))
+                            cache.place(key, nb, &self.hip, as_bytes(&scratch[..n]), hot)
                         }
                         Err(e) => {
                             cache.scratch = scratch;
@@ -1207,7 +1286,8 @@ impl HipBackend {
                 }
                 None => {
                     let t_h2d = Instant::now();
-                    let (buf, cached) = cache.place(key, g.rows.len(), &self.hip, g.rows)?;
+                    let (buf, cached) =
+                        cache.place(key, g.rows.len(), &self.hip, g.rows, is_hot(g.name))?;
                     ms_h2d += t_h2d.elapsed().as_secs_f64() * 1000.0;
                     fresh += 1;
                     if !cached {
@@ -1532,6 +1612,10 @@ impl Backend for HipBackend {
         self.cached_bytes()
     }
 
+    fn vram_budget(&self) -> usize {
+        HipBackend::vram_budget(self)
+    }
+
     /// Сколько потоков CPU считает то, что осталось на хосте (внимание, нормы,
     /// сэмплинг). Ноль здесь выглядел как «ничего не работает» — пишем правду.
     fn threads(&self) -> usize {
@@ -1548,7 +1632,17 @@ impl Backend for HipBackend {
     }
 
     fn stats_line(&self) -> Option<String> {
-        Some(self.stats.lock().map(|s| s.line()).unwrap_or_default())
+        // Порядок блокировок фиксирован: сначала кэш, потом счётчики. Иначе
+        // профиль мог бы встать против горячего пути.
+        let (pinned, limit) = self
+            .cache
+            .lock()
+            .map(|c| (c.pinned_bytes, c.pin_limit()))
+            .unwrap_or((0, 0));
+        let mut st = self.stats.lock().ok()?;
+        st.pinned_bytes = pinned;
+        st.pin_limit = limit;
+        Some(st.line())
     }
 
     /// Активации для Q4_K считаются в int8 (`q8_1`), а не в f32: это меняет
@@ -1933,9 +2027,55 @@ mod tests {
         }
     }
 
-    /// Вход для `worst_batch`: `(частота, давность, ключ, байты)`.
-    fn cand(freq: u32, tick: u64, key: Key, bytes: usize) -> (u32, u64, Key, usize) {
-        (freq, tick, key, bytes)
+    /// Вход для `worst_batch`: `(частота, давность, ключ, байты, закреплено)`.
+    fn cand(freq: u32, tick: u64, key: Key, bytes: usize) -> (u32, u64, Key, usize, bool) {
+        (freq, tick, key, bytes, false)
+    }
+
+    /// Плотные матрицы закрепляются, эксперты — нет: их и должен вытеснять LFU.
+    #[test]
+    fn hot_set_is_dense_only() {
+        for name in [
+            "blk.0.attn_qkv.weight",
+            "blk.3.attn_q.weight",
+            "blk.0.ssm_out.weight",
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate_inp_shexp.weight",
+            "blk.0.ffn_up_shexp.weight",
+            "token_embd.weight",
+            "output.weight",
+            "blk.40.nextn.eh_proj.weight",
+        ] {
+            assert!(is_hot(name), "{name} читается каждый токен");
+        }
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.7.ffn_up_exps.weight",
+            "blk.39.ffn_down_exps.weight",
+        ] {
+            assert!(!is_hot(name), "{name} — 8 из 256, его вытеснять можно");
+        }
+    }
+
+    /// Закреплённая матрица не вытесняется даже когда она «самая редкая»:
+    /// иначе плотная часть уходит по PCIe на каждом токене (f → 0.8).
+    #[test]
+    fn pinned_weights_are_never_evicted() {
+        // плотная: частота 1 (её не зовут между слоями), но закреплена
+        let cache = [
+            (1u32, 0u64, (0usize, 1usize, 0u32), 10usize, true),
+            cand(5, 1, (1, 2, 0), 20),
+            cand(5, 2, (2, 3, 0), 20),
+        ];
+        let victims = worst_batch(cache.iter().copied(), 8);
+        assert_eq!(
+            victims,
+            vec![((1, 2, 0), 20), ((2, 3, 0), 20)],
+            "закреплённая (0) осталась, вытеснены только эксперты"
+        );
+        // всё закреплено — освобождать нечего, а не паника
+        let all_pinned = [(1u32, 0u64, (0usize, 1usize, 0u32), 10usize, true)];
+        assert!(worst_batch(all_pinned.iter().copied(), 4).is_empty());
     }
 
     #[test]
@@ -1980,8 +2120,8 @@ mod tests {
     fn victim_pick_is_cheaper_than_sorting_the_whole_cache() {
         use std::time::Instant;
         let n = 16_000usize;
-        let entries: Vec<(u32, u64, Key, usize)> = (0..n)
-            .map(|i| ((i % 7) as u32, i as u64, (i, 4096, 14), 8192))
+        let entries: Vec<(u32, u64, Key, usize, bool)> = (0..n)
+            .map(|i| ((i % 7) as u32, i as u64, (i, 4096, 14), 8192, i % 64 == 0))
             .collect();
 
         let rounds = 30;

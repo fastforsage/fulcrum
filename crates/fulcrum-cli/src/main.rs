@@ -1236,8 +1236,32 @@ fn generate(path: &str, args: Vec<String>) {
         }
     }
 
-    if o.ctx > 0 {
-        model.set_ctx(o.ctx.min(model.ctx()));
+    // Контекст по умолчанию: не «сколько влезло в шапку», а сколько нужно
+    // генерации. У Ornith в шапке 262144 — это KV на ~5.9 ГиБ VRAM, и он
+    // молча отнимается у кэша весов: на 16 ГиБ карте веса уходят в PCIe
+    // (`f` → 0.8), и токен стоит 200 мс вместо 12. Модель от этого не
+    // ломается, поэтому забыть `--ctx` легко, а найти — тяжело.
+    let default_ctx = 8192;
+    let want_ctx = if o.ctx > 0 {
+        o.ctx.min(model.ctx())
+    } else {
+        default_ctx.min(model.ctx())
+    };
+    if o.ctx == 0 && model.ctx() > default_ctx {
+        eprintln!(
+            "ctx не задан: беру {want_ctx} вместо {} из шапки — KV на {} токенов съел бы \
+             VRAM у весов; для длинного контекста передайте --ctx N",
+            model.ctx(),
+            model.ctx()
+        );
+    }
+    if want_ctx != model.ctx() {
+        model.set_ctx(want_ctx);
+    }
+    // План VRAM — после выбора контекста: именно ctx решает, сколько VRAM
+    // останется весам (и, значит, какой будет f).
+    if let Some(line) = model.vram_plan() {
+        eprintln!("{line}");
     }
     let ctx_left = model.ctx().saturating_sub(o.n + 2);
     let mut prompt = o.prompt.clone();
