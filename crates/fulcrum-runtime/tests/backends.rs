@@ -1041,3 +1041,33 @@ fn hip_dense_f32_without_rocblas_uses_our_kernel() {
     assert!(max_rel_diff(&want, &got) < 1e-6);
     assert!(!backend.stats_line().unwrap().contains("rocBLAS"));
 }
+
+/// Квантованная модель: rocBLAS загружен, но звать его не с чем. Профиль
+/// говорит это прямо — иначе выглядит, будто библиотеку положили рядом зря.
+#[test]
+fn quantized_model_reports_rocblas_has_nothing_to_do() {
+    let (Some(hip_lib), Some(rb_lib)) = (
+        fulcrum_testkit::build_hip_stub(),
+        fulcrum_testkit::build_rocblas_stub(),
+    ) else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(hip_lib.to_str().unwrap()).expect("заглушка HIP");
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
+        .unwrap()
+        .with_rocblas_lib(rb_lib.to_str().unwrap());
+
+    let vals: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.19).sin() * 7.0).collect();
+    let q4 = q4_k_row(&vals);
+    let x: Vec<f32> = (0..256).map(|i| ((i as f32 + 1.0) * 0.05).cos()).collect();
+    let g = Gemv { name: "q4k", dtype: DType::Q4_K, rows: &q4, row_bytes: 144, n_out: 1, x: &x };
+    let mut y = vec![0f32; 1];
+    backend.gemv(&g, &mut y).unwrap();
+
+    let line = backend.stats_line().unwrap();
+    assert!(
+        line.contains("rocBLAS загружен, но GEMV через него 0"),
+        "профиль молчит про неиспользованный rocBLAS: {line}"
+    );
+}

@@ -477,6 +477,10 @@ pub struct Stats {
     /// Сколько плотных f32-GEMV отдано rocBLAS. Квантованные сюда не попадают
     /// никогда: у rocBLAS нет построчных шкал.
     pub rocblas_gemv: u64,
+    /// rocBLAS вообще загружен. Отдельно от счётчика: «загружен и ни разу не
+    /// позван» — это нормальное состояние квантованной модели, и о нём надо
+    /// сказать в профиле, иначе выглядит, будто библиотека лежит рядом зря.
+    pub rocblas_on: bool,
     /// Внимание одного токена на карте: сколько раз и сколько миллисекунд.
     pub attn_calls: u64,
     pub ms_attn: f64,
@@ -550,6 +554,14 @@ impl Stats {
                 " · rocBLAS {} GEMV (плотные f32; FULCRUM_ROCBLAS=0 — обратно на своё ядро)",
                 self.rocblas_gemv
             ));
+        } else if self.rocblas_on {
+            // Библиотека есть, но звать её не с чем: квантованные веса она не
+            // умеет. Молчать об этом — значит оставлять вопрос «а rocBLAS-то
+            // работает?» без ответа.
+            out.push_str(
+                " · rocBLAS загружен, но GEMV через него 0: все веса квантованы, \
+                 таких ядер у rocBLAS нет",
+            );
         }
         out.push_str(if self.fast {
             " · транспорт: pinned+stream (одна синхронизация на GEMV)"
@@ -702,6 +714,7 @@ impl HipBackend {
                 Err(e) => (None, Some(e)),
             }
         };
+        let rocblas_on_flag = rocblas.is_some();
         let mut cache = Cache::new(budget);
         cache.tp = transport;
         Ok(HipBackend {
@@ -722,7 +735,11 @@ impl HipBackend {
             rocblas_note,
             lds,
             cache: Mutex::new(cache),
-            stats: Mutex::new(Stats { fast, ..Stats::default() }),
+            stats: Mutex::new(Stats {
+                fast,
+                rocblas_on: rocblas_on_flag,
+                ..Stats::default()
+            }),
         })
     }
 
@@ -763,6 +780,18 @@ impl HipBackend {
             self.rocblas = None;
             self.rocblas_note = Some("выключен для A/B".to_string());
         }
+        self.sync_rocblas_flag()
+    }
+
+    /// Флаг «rocBLAS загружен» в профиле должен совпадать с полем `rocblas`:
+    /// иначе профиль говорит «ни разу не звали», а библиотеки нет вовсе.
+    fn sync_rocblas_flag(mut self) -> HipBackend {
+        if let Ok(mut st) = self.stats.lock() {
+            st.rocblas_on = self.rocblas.is_some();
+            if st.rocblas_on {
+                st.rocblas_gemv = 0;
+            }
+        }
         self
     }
 
@@ -784,7 +813,7 @@ impl HipBackend {
                 self.rocblas_note = Some(e);
             }
         }
-        self
+        self.sync_rocblas_flag()
     }
 
     /// Что с rocBLAS: `Some("rocBLAS 4.0.0 (librocblas.so.4)")` или причина отказа.
@@ -2005,6 +2034,33 @@ mod tests {
         // ничего не читали — не делим на ноль и не врём про попадания
         let empty = Stats::default();
         assert!(!empty.line().contains("f="), "{}", empty.line());
+    }
+
+    /// Квантованная модель — это не «rocBLAS сломался», а «ему нечего считать».
+    /// Профиль обязан сказать это вслух: иначе библиотека выглядит как деталь,
+    /// положенная рядом и забытая.
+    #[test]
+    fn stats_line_says_when_rocblas_has_nothing_to_do() {
+        let loaded_unused = Stats {
+            rocblas_on: true,
+            rocblas_gemv: 0,
+            gemv: 1000,
+            hits: 1000,
+            read_bytes: 1 << 20,
+            ..Stats::default()
+        };
+        let line = loaded_unused.line();
+        assert!(line.contains("rocBLAS загружен, но GEMV через него 0"), "{line}");
+        assert!(!line.contains("rocBLAS 0 GEMV"), "{line}");
+
+        let used = Stats { rocblas_on: true, rocblas_gemv: 3, ..Stats::default() };
+        let line = used.line();
+        assert!(line.contains("rocBLAS 3 GEMV"), "{line}");
+        assert!(!line.contains("ничего"), "{line}");
+
+        // библиотеки нет — про неё и не вспоминаем
+        let off = Stats { rocblas_on: false, ..Stats::default() };
+        assert!(!off.line().contains("rocBLAS"), "{}", off.line());
     }
 
     #[test]
