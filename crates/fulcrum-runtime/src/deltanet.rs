@@ -131,6 +131,38 @@ fn l2_norm_heads(x: &mut [f32], heads: usize, head_dim: usize, eps: f32) {
     }
 }
 
+/// Свёртка по времени (`ggml_ssm_conv`) + `silu`.
+///
+/// Ядро `conv1d` лежит **по тапу**: `conv1d[k*conv_dim + c]`. В GGUF тензор
+/// `ssm_conv1d.weight` лежит наоборот — по каналу (`c[tap + channel*d_conv]`,
+/// см. `ggml_compute_forward_ssm_conv_f32`), поэтому `load_layer` разворачивает
+/// его при загрузке. Перепутать местами нельзя: длины совпадают, и проверки
+/// формы такую ошибку не ловят — свёртка просто начинает брать веса соседних
+/// каналов, а выход остаётся правдоподобным по величине.
+pub fn conv_step(cfg: &DeltaCfg, conv1d: &[f32], qkv: &[f32], state: &mut DeltaState) -> Vec<f32> {
+    let conv_dim = cfg.conv_dim();
+    let hist = cfg.d_conv.saturating_sub(1);
+    let mut conv_out = vec![0f32; conv_dim];
+    for k in 0..cfg.d_conv {
+        // окно: сначала история (самые старые), последний тап — текущий токен
+        let src: &[f32] = match k.cmp(&hist) {
+            std::cmp::Ordering::Less => &state.conv[k * conv_dim..(k + 1) * conv_dim],
+            _ => qkv,
+        };
+        let taps = &conv1d[k * conv_dim..(k + 1) * conv_dim];
+        for c in 0..conv_dim {
+            conv_out[c] += taps[c] * src[c];
+        }
+    }
+    if hist > 0 {
+        state.conv.copy_within(conv_dim.., 0);
+        state.conv[(hist - 1) * conv_dim..].copy_from_slice(qkv);
+    }
+    state.seen += 1;
+    conv_out.iter_mut().for_each(|v| *v = silu(*v));
+    conv_out
+}
+
 /// Один токен через линейный слой: `y = delta_net(qkv, z, β, α, state)`.
 ///
 /// * `qkv` — сырая проекция `attn_qkv` (длина `conv_dim`), в порядке `[q|k|v]`;
@@ -157,25 +189,7 @@ pub fn step(
     debug_assert_eq!(state.s.len(), cfg.n_v * cfg.head_v * cfg.head_k);
 
     // --- 1. свёртка по времени и silu ---
-    let hist = cfg.d_conv.saturating_sub(1);
-    let mut conv_out = vec![0f32; conv_dim];
-    for k in 0..cfg.d_conv {
-        // окно: сначала история (самые старые), последний тап — текущий токен
-        let src: &[f32] = match k.cmp(&hist) {
-            std::cmp::Ordering::Less => &state.conv[k * conv_dim..(k + 1) * conv_dim],
-            _ => qkv,
-        };
-        let taps = &w.conv1d[k * conv_dim..(k + 1) * conv_dim];
-        for c in 0..conv_dim {
-            conv_out[c] += taps[c] * src[c];
-        }
-    }
-    if hist > 0 {
-        state.conv.copy_within(conv_dim.., 0);
-        state.conv[(hist - 1) * conv_dim..].copy_from_slice(qkv);
-    }
-    state.seen += 1;
-    conv_out.iter_mut().for_each(|v| *v = silu(*v));
+    let conv_out = conv_step(cfg, &w.conv1d, qkv, state);
 
     // --- 2. q/k/v из свёртки, L2 по головам ---
     let kdim = cfg.key_dim();
@@ -253,6 +267,23 @@ mod tests {
 
     fn cfg(d_conv: usize, n_k: usize, n_v: usize, head_k: usize, head_v: usize) -> DeltaCfg {
         DeltaCfg { d_conv, n_k, n_v, head_k, head_v }
+    }
+
+    /// Свёртка берёт тап `k` **того же канала** и окно «от старых к новым».
+    /// Ядро 2, тап 0 = [2, 3], тап 1 = [1, 0.5]. Токен 1 (qkv = [1, 2, 0])
+    /// видит только тап 1 (истории ещё нет) → [1, 1]; токен 2 (qkv = [0, 0, 0])
+    /// видит тап 0 от токена 1 → [2, 6].
+    #[test]
+    fn conv_uses_same_channel_taps() {
+        let c = cfg(2, 1, 1, 1, 1); // conv_dim = 2*1 + 1 = 3
+        let w = [2.0, 3.0, 0.0, 1.0, 0.5, 0.0];
+        let mut st = DeltaState::new(&c);
+        let first = conv_step(&c, &w, &[1.0, 2.0, 0.0], &mut st);
+        assert!((first[0] - silu(1.0)).abs() < 1e-6, "{first:?}");
+        assert!((first[1] - silu(1.0)).abs() < 1e-6, "{first:?}");
+        let second = conv_step(&c, &w, &[0.0, 0.0, 0.0], &mut st);
+        assert!((second[0] - silu(2.0)).abs() < 1e-6, "{second:?}");
+        assert!((second[1] - silu(6.0)).abs() < 1e-6, "{second:?}");
     }
 
     /// Игрушечный слой 1×1×1×1: руками считается вся цепочка (silu → L2 →

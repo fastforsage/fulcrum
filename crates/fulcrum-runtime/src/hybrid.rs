@@ -1042,6 +1042,59 @@ fn f32_of(
     Err(format!("нет тензора: {}", cands.join(" или ")))
 }
 
+/// `ssm_conv1d.weight` в GGUF — `[d_conv, conv_dim]`: у каждого канала подряд
+/// все тапы (`ggml_ssm_conv` читает `c[tap + channel*d_conv]`). `DeltaWeights`
+/// ждёт `[тап][канал]` (`conv1d[k*conv_dim + c]`), поэтому разворачиваем.
+///
+/// Ошибка тут невидима для проверок формы: число элементов то же, и свёртка
+/// продолжает выдавать правдоподобные числа — просто берёт веса **соседних
+/// каналов**. На 30 линейных слоях это ровно «амплитуды нормальные, а ответ
+/// мусор».
+fn conv1d_of(
+    g: &fulcrum_gguf::GgufFile,
+    data: &[u8],
+    cands: &[String],
+    d_conv: usize,
+) -> Result<Vec<f32>, String> {
+    for c in cands {
+        if let Some(t) = g.tensors.iter().find(|t| &t.name == c) {
+            let raw = llama::load_f32(g, data, c)?;
+            return conv1d_taps(&t.dims, raw, d_conv).map_err(|e| format!("{c}: {e}"));
+        }
+    }
+    Err(format!("нет тензора: {}", cands.join(" или ")))
+}
+
+/// Разворот ядра свёртки в `[тап][канал]`. `dims` — как в GGUF (`ne[0]` первым).
+fn conv1d_taps(dims: &[u64], raw: Vec<f32>, d_conv: usize) -> Result<Vec<f32>, String> {
+    if d_conv == 0 || raw.len() % d_conv != 0 {
+        return Err(format!(
+            "ядро свёртки: {} значений не делится на d_conv={d_conv}",
+            raw.len()
+        ));
+    }
+    let conv_dim = raw.len() / d_conv;
+    match dims.first().copied() {
+        // по каналу: c*d_conv + tap → k*conv_dim + c
+        Some(n) if n as usize == d_conv => {
+            let mut out = vec![0f32; raw.len()];
+            for c in 0..conv_dim {
+                for k in 0..d_conv {
+                    out[k * conv_dim + c] = raw[c * d_conv + k];
+                }
+            }
+            Ok(out)
+        }
+        // уже по тапам
+        _ if dims.get(1).copied() == Some(d_conv as u64) => Ok(raw),
+        Some(n) => Err(format!(
+            "ядро свёртки: ne[0]={n}, ne[1]={:?}, а d_conv={d_conv}",
+            dims.get(1)
+        )),
+        None => Err("ядро свёртки: пустые dims".to_string()),
+    }
+}
+
 /// Загрузить один слой — ствола или MTP, раскладка у них одна и та же.
 fn load_layer(
     g: &fulcrum_gguf::GgufFile,
@@ -1063,7 +1116,7 @@ fn load_layer(
         let wbeta = llama::load_weight(g, &p("ssm_beta.weight"))?;
         let walpha = llama::load_weight(g, &p("ssm_alpha.weight"))?;
         let wout = llama::load_weight(g, &p("ssm_out.weight"))?;
-        let conv1d = f32_of(g, data, &[p("ssm_conv1d.weight"), p("ssm_conv1d")])?;
+        let conv1d = conv1d_of(g, data, &[p("ssm_conv1d.weight"), p("ssm_conv1d")], dc.d_conv)?;
         let dt_bias = f32_of(g, data, &[p("ssm_dt.bias")])?;
         let a = f32_of(g, data, &[p("ssm_a.weight"), p("ssm_a")])?;
         let norm = f32_of(g, data, &[p("ssm_norm.weight"), p("ssm_norm")])?;
@@ -1222,6 +1275,25 @@ mod tests {
         let p = vec![0.0f32; 4];
         let (_, w) = top_k_weights(&p, 2, 1.0);
         assert!(w.iter().all(|v| v.is_finite()), "{w:?}");
+    }
+
+    /// Ядро свёртки из GGUF (`[d_conv, channels]`, по каналу подряд) обязано
+    /// превратиться в `[тап][канал]`: иначе свёртка берёт веса соседних
+    /// каналов, а длины и формы при этом сходятся.
+    #[test]
+    fn conv1d_is_unpacked_from_channel_major() {
+        // 2 канала, ядро 4: сначала все тапы канала 0, потом канала 1
+        let raw = vec![10., 11., 12., 13., 20., 21., 22., 23.];
+        let got = conv1d_taps(&[4, 2], raw, 4).expect("разворот");
+        assert_eq!(got, vec![10., 20., 11., 21., 12., 22., 13., 23.]);
+
+        // уже по тапам — не трогаем
+        let raw = vec![10., 20., 11., 21., 12., 22., 13., 23.];
+        let got = conv1d_taps(&[2, 4], raw.clone(), 4).expect("как есть");
+        assert_eq!(got, raw);
+
+        // ни одна ось не равна ядру — это не свёртка, молчать нельзя
+        assert!(conv1d_taps(&[8, 1], vec![0.; 8], 4).is_err());
     }
 
     /// Без массива в шапке тип слоя берётся из формулы: «каждый N-й полный»,
