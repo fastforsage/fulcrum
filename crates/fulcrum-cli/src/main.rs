@@ -122,7 +122,8 @@ fn usage() {
     out!("                        [--threads N] [--vram-mb N]");
     out!("       fulcrum devices      (что видит HIP: устройства, VRAM, версия)");
     out!("       fulcrum ppl <file.gguf> <текст|@файл> [--backend …]");
-    out!("                            (perplexity: контроль качества после оптимизаций)");
+    out!("                            (perplexity: контроль качества; FULCRUM_TRACE=1 —");
+    out!("                             ‖attn‖/‖ffn‖/‖x‖ по слоям, видно, где граф уезжает)");
     out!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N] [--iters N] [--threads N]");
     out!("                            (замер GEMV: Гфлоп/с на выбранном устройстве)");
     out!("       fulcrum bench --quant q4k|q5k|q6k|iq4xs|q8|all [--size N]");
@@ -1145,6 +1146,9 @@ fn ppl(path: &str, args: Vec<String>) {
     model.reset();
     let mut nll = 0f64;
     let mut worst: (f32, u32) = (0.0, 0);
+    // Первый же прогноз — самый быстрый признак «граф жив»: у исправной модели
+    // после первого токена уже видно осмысленное продолжение.
+    let mut first_pred: Option<(u32, f32)> = None;
     for i in 1..ids.len() {
         let lg = model.forward(ids[i - 1], i - 1);
         let t = ids[i] as usize;
@@ -1154,6 +1158,14 @@ fn ppl(path: &str, args: Vec<String>) {
         nll += n;
         if n as f32 > worst.0 {
             worst = (n as f32, ids[i]);
+        }
+        if i == 1 {
+            let (best, best_lg) = lg
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |acc, (j, &x)| if x > acc.1 { (j, x) } else { acc });
+            let p = ((best_lg - max) as f64).exp() / sum;
+            first_pred = Some((best as u32, p as f32));
         }
     }
     let n = (ids.len() - 1) as f64;
@@ -1172,6 +1184,10 @@ fn ppl(path: &str, args: Vec<String>) {
     out!("NLL:        {per_tok:.4} нат/токен, {bits:.4} бит/токен");
     out!("perplexity: {:.4}", per_tok.exp());
     out!("худший токен: id {} — {:.2} нат", worst.1, worst.0);
+    if let Some((id, p)) = first_pred {
+        let s = tok.token_str(id).unwrap_or("?");
+        out!("прогноз после 1-го токена: id {id} «{s}» p={p:.4}");
+    }
     if model.vram_used() > 0 {
         out!("в VRAM:     {:.1} МиБ под веса", model.vram_used() as f64 / (1u64 << 20) as f64);
     }

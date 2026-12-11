@@ -115,7 +115,8 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-/// L2-норма по каждой голове: `x / sqrt(Σx² + eps)`.
+/// L2-норма по каждой голове: `x / max(‖x‖, eps)` — ровно как `ggml_l2_norm`
+/// (`1.0f/fmaxf(sqrtf(sum), eps)`), а не `1/sqrt(Σx²+eps)`.
 fn l2_norm_heads(x: &mut [f32], heads: usize, head_dim: usize, eps: f32) {
     for h in 0..heads {
         let off = h * head_dim;
@@ -123,7 +124,7 @@ fn l2_norm_heads(x: &mut [f32], heads: usize, head_dim: usize, eps: f32) {
         for i in 0..head_dim {
             ss += x[off + i] * x[off + i];
         }
-        let inv = 1.0 / (ss + eps).sqrt();
+        let inv = 1.0 / ss.sqrt().max(eps);
         for i in 0..head_dim {
             x[off + i] *= inv;
         }

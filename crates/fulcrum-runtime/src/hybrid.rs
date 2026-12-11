@@ -6,8 +6,11 @@
 //! * 40 блоков ствола: 30 с **линейным вниманием** (gated delta net, состояние
 //!   вместо KV) и 10 с полным, каждый 4-й; плюс 1 блок MTP в хвосте файла;
 //! * у полного внимания проекция Q выдаёт сразу **q и гейт** (`[2·n_head·head]`),
-//!   per-head RMS-нормы q и k, IMRoPE по 64 из 256 измерений и
-//!   `attn ⊙ sigmoid(gate)` на выходе;
+//!   per-head RMS-нормы q и k, IMRoPE по `rope.dimension_count`
+//!   (32 из 128: `partial_rotary_factor 0.25`) и `attn ⊙ sigmoid(gate)` на
+//!   выходе. Для текста IMRoPE сводится к NeoX: секции `[11,11,10,0]` задают
+//!   только ось позиции, а она у текста одна (`ggml_mrope_cache_init` считает
+//!   одинаковую `theta` для всех секций, пары — те же `(i, i+n/2)`);
 //! * у линейного — `attn_qkv` (q + k + v одним куском), отдельный `attn_gate`
 //!   (это z), несвёрнутые `ssm_alpha`/`ssm_beta`, свёртка ядром 4, L2-нормы,
 //!   delta-правило и gated RMS-норма (математика — `crate::deltanet`);
@@ -44,6 +47,9 @@ pub struct HybridConfig {
     pub n_used: usize,
     pub d_ff_exp: usize,
     pub d_ff_shexp: usize,
+    /// `expert_weights_scale` из шапки (llama.cpp умножает на него веса top-k
+    /// **после** нормировки). У qwen3.5 там 1.0, но читаем, а не предполагаем.
+    pub expert_weights_scale: f32,
     /// «Полное внимание каждый N-й слой».
     pub interval: usize,
     pub delta: DeltaCfg,
@@ -114,6 +120,7 @@ impl HybridConfig {
             n_used: num("expert_used_count").unwrap_or(0) as usize,
             d_ff_exp: num("expert_feed_forward_length").unwrap_or(0) as usize,
             d_ff_shexp: num("expert_shared_feed_forward_length").unwrap_or(0) as usize,
+            expert_weights_scale: f32m("expert_weights_scale").unwrap_or(1.0),
             interval: num("full_attention_interval").unwrap_or(4) as usize,
             arch,
         })
@@ -291,6 +298,11 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// Длина вектора — только для `FULCRUM_TRACE`.
+fn l2(v: &[f32]) -> f32 {
+    v.iter().map(|a| a * a).sum::<f32>().sqrt()
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -319,6 +331,24 @@ fn top_k(p: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
     idx.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap_or(std::cmp::Ordering::Equal));
     idx.truncate(k.min(p.len()));
     let w: Vec<f32> = idx.iter().map(|&i| p[i]).collect();
+    (idx, w)
+}
+
+/// Веса выбранных экспертов — как в `llm_graph_context::build_moe_ffn`
+/// (`norm_w=true`): softmax по всем экспертам → top-k → **деление на сумму
+/// top-k** (кламп `6.103515625e-5`, чтобы не делить на ноль) → `expert_weights_scale`.
+///
+/// Без этого шага MoE-ветка тише ровно в `1/Σp` раз в каждом слое: сумма
+/// вероятностей top-8 из 256 — это не единица, а доли. Модель тогда «работает»,
+/// но отвечает мусором (по `ppl` — как будто предсказывает случайный токен).
+fn top_k_weights(p: &[f32], k: usize, scale: f32) -> (Vec<usize>, Vec<f32>) {
+    let (idx, mut w) = top_k(p, k);
+    let sum = w.iter().sum::<f32>().max(6.103_515_625e-5);
+    // 0.0 в шапке у llama.cpp значит «масштаба нет» (`w_scale != 0 && != 1`).
+    let ws = if scale == 0.0 { 1.0 } else { scale };
+    for v in w.iter_mut() {
+        *v = *v / sum * ws;
+    }
     (idx, w)
 }
 
@@ -472,7 +502,7 @@ fn moe_ffn(cfg: &HybridConfig, ctx: &Ctx<'_>, m: &MoeWeights, h: &[f32]) -> Vec<
         let mut probs = vec![0f32; cfg.n_expert];
         ctx.gemv(&m.gate_inp, h, &mut probs);
         softmax(&mut probs);
-        let (idx, wts) = top_k(&probs, cfg.n_used);
+        let (idx, wts) = top_k_weights(&probs, cfg.n_used, cfg.expert_weights_scale);
         let dfe = cfg.d_ff_exp;
         let k = idx.len();
         // Свой буфер на эксперта: gate/up и down всех экспертов — по одному
@@ -518,11 +548,15 @@ fn moe_ffn(cfg: &HybridConfig, ctx: &Ctx<'_>, m: &MoeWeights, h: &[f32]) -> Vec<
         &m.shexp_up,
         &m.shexp_down,
     ) {
-        let mut gs = vec![0f32; cfg.d_ff_shexp];
-        let mut us = vec![0f32; cfg.d_ff_shexp];
+        // Ширина общего эксперта — из самого тензора: в шапке
+        // `expert_shared_feed_forward_length` есть не у всех квантов, а нулевая
+        // ширина означала бы «молча выкинуть общего эксперта».
+        let nf = wg.out_dim.max(1);
+        let mut gs = vec![0f32; nf];
+        let mut us = vec![0f32; nf];
         ctx.gemv_batch(vec![ctx.job(wg, h, &mut gs), ctx.job(wu, h, &mut us)]);
-        let mut act = vec![0f32; cfg.d_ff_shexp];
-        for i in 0..cfg.d_ff_shexp {
+        let mut act = vec![0f32; nf];
+        for i in 0..nf {
             act[i] = silu(gs[i]) * us[i];
         }
         let mut ds = vec![0f32; d];
@@ -760,6 +794,9 @@ impl HybridModel {
         let mut kv_slot = 0usize;
         let kv_dim = cfg.kv_dim();
         let mut linear_slot = 0usize;
+        // FULCRUM_TRACE=1 — печать ‖attn‖/‖ffn‖/‖x‖ по слоям: по ней видно,
+        // на каком слое граф уезжает, без пошагового дампа тензоров.
+        let trace = std::env::var_os("FULCRUM_TRACE").is_some();
         for li in 0..cfg.n_layers {
             let layer = &self.layers[li];
             let mut h = vec![0f32; d];
@@ -790,6 +827,7 @@ impl HybridModel {
                     out
                 }
             };
+            let a_norm = if trace { l2(&attn_out) } else { 0.0 };
             for i in 0..d {
                 x[i] += attn_out[i];
             }
@@ -797,8 +835,20 @@ impl HybridModel {
             let mut h2 = vec![0f32; d];
             rms(&x, &layer.post_attn_norm, eps, &mut h2);
             let ffn = moe_ffn(cfg, &ctx, &layer.moe, &h2);
+            let f_norm = if trace { l2(&ffn) } else { 0.0 };
             for i in 0..d {
                 x[i] += ffn[i];
+            }
+            if trace {
+                eprintln!(
+                    "[trace] blk {:>2} {}: ‖attn‖={a_norm:.3} ‖ffn‖={f_norm:.3} ‖x‖={:.3}",
+                    li,
+                    match &layer.attn {
+                        Attn::Linear(_) => "лин  ",
+                        Attn::Full(_) => "полн.",
+                    },
+                    l2(&x)
+                );
             }
         }
 
@@ -923,61 +973,170 @@ fn load_layer(
     let linear = cfg.is_linear(il) && has("attn_qkv.weight");
 
     let attn = if linear {
+        let dc = &cfg.delta;
+        let wqkv = llama::load_weight(g, &p("attn_qkv.weight"))?;
+        let wgate = llama::load_weight(g, &p("attn_gate.weight"))?;
+        let wbeta = llama::load_weight(g, &p("ssm_beta.weight"))?;
+        let walpha = llama::load_weight(g, &p("ssm_alpha.weight"))?;
+        let wout = llama::load_weight(g, &p("ssm_out.weight"))?;
+        let conv1d = f32_of(g, data, &[p("ssm_conv1d.weight"), p("ssm_conv1d")])?;
+        let dt_bias = f32_of(g, data, &[p("ssm_dt.bias")])?;
+        let a = f32_of(g, data, &[p("ssm_a.weight"), p("ssm_a")])?;
+        let norm = f32_of(g, data, &[p("ssm_norm.weight"), p("ssm_norm")])?;
+
+        // Раскладку не угадываем: `attn_qkv` — это ровно `[q|k|v]`
+        // (`key_dim*2 + value_dim`), `ssm_beta`/`ssm_alpha` — отдельные
+        // проекции по `n_v`, `ssm_a`/`ssm_dt` — тоже по `n_v`.
+        want(&wqkv, cfg.d, dc.conv_dim(), il, "attn_qkv (q|k|v)")?;
+        want(&wgate, cfg.d, dc.value_dim(), il, "attn_gate (z)")?;
+        want(&wbeta, cfg.d, dc.n_v, il, "ssm_beta")?;
+        want(&walpha, cfg.d, dc.n_v, il, "ssm_alpha")?;
+        want(&wout, dc.value_dim(), cfg.d, il, "ssm_out")?;
+        want_len(&conv1d, dc.d_conv * dc.conv_dim(), il, "ssm_conv1d")?;
+        want_len(&dt_bias, dc.n_v, il, "ssm_dt")?;
+        want_len(&a, dc.n_v, il, "ssm_a")?;
+        want_len(&norm, dc.head_v, il, "ssm_norm")?;
+
         Attn::Linear(LinearAttn {
-            wqkv: llama::load_weight(g, &p("attn_qkv.weight"))?,
-            wgate: llama::load_weight(g, &p("attn_gate.weight"))?,
-            wbeta: llama::load_weight(g, &p("ssm_beta.weight"))?,
-            walpha: llama::load_weight(g, &p("ssm_alpha.weight"))?,
-            wout: llama::load_weight(g, &p("ssm_out.weight"))?,
-            w: DeltaWeights {
-                conv1d: f32_of(g, data, &[p("ssm_conv1d.weight"), p("ssm_conv1d")])?,
-                dt_bias: f32_of(g, data, &[p("ssm_dt.bias")])?,
-                a: f32_of(g, data, &[p("ssm_a.weight"), p("ssm_a")])?,
-                norm: f32_of(g, data, &[p("ssm_norm.weight"), p("ssm_norm")])?,
-            },
+            wqkv,
+            wgate,
+            wbeta,
+            walpha,
+            wout,
+            w: DeltaWeights { conv1d, dt_bias, a, norm },
         })
     } else {
-        Attn::Full(FullAttn {
-            wq: llama::load_weight(g, &p("attn_q.weight"))?,
-            wk: llama::load_weight(g, &p("attn_k.weight"))?,
-            wv: llama::load_weight(g, &p("attn_v.weight"))?,
-            wout: llama::load_weight(g, &p("attn_output.weight"))?,
-            q_norm: llama::load_f32(g, data, &p("attn_q_norm.weight"))?,
-            k_norm: llama::load_f32(g, data, &p("attn_k_norm.weight"))?,
-        })
+        let wq = llama::load_weight(g, &p("attn_q.weight"))?;
+        let wk = llama::load_weight(g, &p("attn_k.weight"))?;
+        let wv = llama::load_weight(g, &p("attn_v.weight"))?;
+        let wout = llama::load_weight(g, &p("attn_output.weight"))?;
+        let q_norm = llama::load_f32(g, data, &p("attn_q_norm.weight"))?;
+        let k_norm = llama::load_f32(g, data, &p("attn_k_norm.weight"))?;
+
+        // `attn_q` — это q и гейт **одним** тензором: `[d, 2·n_head·head]`
+        // (llama.cpp: `build_qkv(..., n_embd_head*2, n_head, ...)`).
+        want(&wq, cfg.d, 2 * cfg.q_dim(), il, "attn_q (q|gate)")?;
+        want(&wk, cfg.d, cfg.kv_dim(), il, "attn_k")?;
+        want(&wv, cfg.d, cfg.kv_dim(), il, "attn_v")?;
+        want(&wout, cfg.q_dim(), cfg.d, il, "attn_output")?;
+        want_len(&q_norm, cfg.head_dim, il, "attn_q_norm")?;
+        want_len(&k_norm, cfg.head_dim, il, "attn_k_norm")?;
+
+        Attn::Full(FullAttn { wq, wk, wv, wout, q_norm, k_norm })
     };
 
+    let attn_norm = llama::load_f32(g, data, &p("attn_norm.weight"))?;
+    // у гибрида нет ffn_norm: FFN считается от post_attention_norm
+    let post_attn_norm = llama::load_f32(g, data, &p("post_attention_norm.weight"))?;
+    want_len(&attn_norm, cfg.d, il, "attn_norm")?;
+    want_len(&post_attn_norm, cfg.d, il, "post_attention_norm")?;
+
+    let gate_inp = llama::load_weight(g, &p("ffn_gate_inp.weight"))?;
+    let gate = llama::load_weight(g, &p("ffn_gate_exps.weight"))?;
+    let up = llama::load_weight(g, &p("ffn_up_exps.weight"))?;
+    let down = llama::load_weight(g, &p("ffn_down_exps.weight"))?;
+    want(&gate_inp, cfg.d, cfg.n_expert, il, "ffn_gate_inp")?;
+    if cfg.n_expert > 0 && cfg.d_ff_exp > 0 {
+        let n_ff = cfg.d_ff_exp * cfg.n_expert;
+        want(&gate, cfg.d, n_ff, il, "ffn_gate_exps")?;
+        want(&up, cfg.d, n_ff, il, "ffn_up_exps")?;
+        want(&down, cfg.d_ff_exp, cfg.d * cfg.n_expert, il, "ffn_down_exps")?;
+    }
+
     let shexp = has("ffn_up_shexp.weight");
+    let shexp_gate_inp = if has("ffn_gate_inp_shexp.weight") {
+        let v = f32_of(g, data, &[p("ffn_gate_inp_shexp.weight")])?;
+        want_len(&v, cfg.d, il, "ffn_gate_inp_shexp")?;
+        Some(v)
+    } else {
+        None
+    };
+    let (shexp_gate, shexp_up, shexp_down) = if shexp {
+        let wg = llama::load_weight(g, &p("ffn_gate_shexp.weight"))?;
+        let wu = llama::load_weight(g, &p("ffn_up_shexp.weight"))?;
+        let wd = llama::load_weight(g, &p("ffn_down_shexp.weight"))?;
+        // Ширину общего эксперта берём из самих тензоров: в шапке
+        // `expert_shared_feed_forward_length` бывает не у всех квантов.
+        let n_ff = wg.out_dim;
+        want(&wg, cfg.d, n_ff, il, "ffn_gate_shexp")?;
+        want(&wu, cfg.d, n_ff, il, "ffn_up_shexp")?;
+        want(&wd, n_ff, cfg.d, il, "ffn_down_shexp")?;
+        (Some(wg), Some(wu), Some(wd))
+    } else {
+        (None, None, None)
+    };
+
     Ok(Layer {
-        attn_norm: llama::load_f32(g, data, &p("attn_norm.weight"))?,
-        // у гибрида нет ffn_norm: FFN считается от post_attention_norm
-        post_attn_norm: llama::load_f32(g, data, &p("post_attention_norm.weight"))?,
+        attn_norm,
+        post_attn_norm,
         attn,
-        moe: MoeWeights {
-            gate_inp: llama::load_weight(g, &p("ffn_gate_inp.weight"))?,
-            gate: llama::load_weight(g, &p("ffn_gate_exps.weight"))?,
-            up: llama::load_weight(g, &p("ffn_up_exps.weight"))?,
-            down: llama::load_weight(g, &p("ffn_down_exps.weight"))?,
-            shexp_gate_inp: if has("ffn_gate_inp_shexp.weight") {
-                Some(f32_of(g, data, &[p("ffn_gate_inp_shexp.weight")])?)
-            } else {
-                None
-            },
-            shexp_gate: if shexp {
-                Some(llama::load_weight(g, &p("ffn_gate_shexp.weight"))?)
-            } else {
-                None
-            },
-            shexp_up: if shexp {
-                Some(llama::load_weight(g, &p("ffn_up_shexp.weight"))?)
-            } else {
-                None
-            },
-            shexp_down: if shexp {
-                Some(llama::load_weight(g, &p("ffn_down_shexp.weight"))?)
-            } else {
-                None
-            },
-        },
+        moe: MoeWeights { gate_inp, gate, up, down, shexp_gate_inp, shexp_gate, shexp_up, shexp_down },
     })
+}
+
+/// Формы тензора против ожидаемых.
+///
+/// Молчаливое расхождение раскладки (например, `attn_q` без второй половины
+/// гейта, слитые `ssm_beta`+`ssm_alpha`, другой `conv_dim`) загрузку не ломает —
+/// ломается вывод, и это видно только по `ppl`. Поэтому сверяем числа на старте.
+fn want(w: &llama::Weight, in_dim: usize, out_dim: usize, il: usize, what: &str) -> Result<(), String> {
+    if w.in_dim == in_dim && w.out_dim == out_dim {
+        return Ok(());
+    }
+    Err(format!(
+        "blk.{il}: {what} ({}): ждали [{in_dim}×{out_dim}], в файле [{}×{}]",
+        w.name, w.in_dim, w.out_dim
+    ))
+}
+
+fn want_len(v: &[f32], n: usize, il: usize, what: &str) -> Result<(), String> {
+    if v.len() == n {
+        return Ok(());
+    }
+    Err(format!("blk.{il}: {what}: ждали {n} значений, в файле {}", v.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Сумма вероятностей top-8 из 256 — это доли, а не единица. Веса обязаны
+    /// нормироваться: сумма после `top_k_weights` ровно 1 (при `scale = 1`).
+    #[test]
+    fn moe_weights_are_renormalized_over_top_k() {
+        // 256 экспертов, у восьми логиты заметно выше остальных
+        let mut p = vec![0.0f32; 256];
+        for (i, v) in p.iter_mut().enumerate() {
+            *v = if i < 8 { 6.0 } else { 0.0 };
+        }
+        softmax(&mut p);
+        let raw: f32 = p.iter().take(8).sum();
+        let (idx, w) = top_k_weights(&p, 8, 1.0);
+        assert_eq!(idx.len(), 8);
+        let sum: f32 = w.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "сумма весов = {sum}");
+        // и это именно исходные веса, поделённые на их сумму
+        assert!(raw < 0.99, "без нормировки сумма была бы {raw}");
+        assert!((w[0] - p[idx[0]] / raw).abs() < 1e-6);
+    }
+
+    /// `expert_weights_scale` из шапки — множитель **после** нормировки;
+    /// 0.0 у llama.cpp значит «масштаба нет».
+    #[test]
+    fn moe_weights_apply_hparams_scale() {
+        let mut p = vec![1.0f32; 4];
+        softmax(&mut p);
+        let (_, w) = top_k_weights(&p, 2, 2.5);
+        assert!((w.iter().sum::<f32>() - 2.5).abs() < 1e-6);
+        let (_, w0) = top_k_weights(&p, 2, 0.0);
+        assert!((w0.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    /// Пустой/нулевой роутер не должен давать NaN (деление на клампнутую сумму).
+    #[test]
+    fn moe_weights_survive_zero_probs() {
+        let p = vec![0.0f32; 4];
+        let (_, w) = top_k_weights(&p, 2, 1.0);
+        assert!(w.iter().all(|v| v.is_finite()), "{w:?}");
+    }
 }
