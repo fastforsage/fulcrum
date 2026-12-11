@@ -303,6 +303,12 @@ fn l2(v: &[f32]) -> f32 {
     v.iter().map(|a| a * a).sum::<f32>().sqrt()
 }
 
+/// Сумма всех значений — то же число, что `llama-eval-callback` печатает
+/// строкой `sum = …` для каждого узла графа. По нему мы сверяем слой со слоем.
+fn sum(v: &[f32]) -> f32 {
+    v.iter().sum::<f32>()
+}
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -794,13 +800,17 @@ impl HybridModel {
         let mut kv_slot = 0usize;
         let kv_dim = cfg.kv_dim();
         let mut linear_slot = 0usize;
-        // FULCRUM_TRACE=1 — печать ‖attn‖/‖ffn‖/‖x‖ по слоям: по ней видно,
-        // на каком слое граф уезжает, без пошагового дампа тензоров.
+        // FULCRUM_TRACE=1 — по строке на узел графа, теми же именами и тем же
+        // числом (`sum`), что печатает `llama-eval-callback`. Один короткий
+        // промпт → те же суммы на обеих сторонах → видно первый разошедшийся слой.
         let trace = std::env::var_os("FULCRUM_TRACE").is_some();
         for li in 0..cfg.n_layers {
             let layer = &self.layers[li];
             let mut h = vec![0f32; d];
             rms(&x, &layer.attn_norm, eps, &mut h);
+            if trace {
+                eprintln!("[trace] attn_norm-{li} sum={:.6}", sum(&h));
+            }
 
             let attn_out = match &layer.attn {
                 Attn::Linear(l) => {
@@ -827,28 +837,37 @@ impl HybridModel {
                     out
                 }
             };
-            let a_norm = if trace { l2(&attn_out) } else { 0.0 };
+            if trace {
+                eprintln!("[trace] attn_output-{li} sum={:.6}", sum(&attn_out));
+            }
             for i in 0..d {
                 x[i] += attn_out[i];
+            }
+            if trace {
+                eprintln!("[trace] attn_residual-{li} sum={:.6}", sum(&x));
             }
 
             let mut h2 = vec![0f32; d];
             rms(&x, &layer.post_attn_norm, eps, &mut h2);
+            if trace {
+                eprintln!("[trace] attn_post_norm-{li} sum={:.6}", sum(&h2));
+            }
             let ffn = moe_ffn(cfg, &ctx, &layer.moe, &h2);
-            let f_norm = if trace { l2(&ffn) } else { 0.0 };
+            if trace {
+                eprintln!(
+                    "[trace] ffn_out-{li} sum={:.6} ({} слой)",
+                    sum(&ffn),
+                    match &layer.attn {
+                        Attn::Linear(_) => "линейный",
+                        Attn::Full(_) => "полный",
+                    },
+                );
+            }
             for i in 0..d {
                 x[i] += ffn[i];
             }
             if trace {
-                eprintln!(
-                    "[trace] blk {:>2} {}: ‖attn‖={a_norm:.3} ‖ffn‖={f_norm:.3} ‖x‖={:.3}",
-                    li,
-                    match &layer.attn {
-                        Attn::Linear(_) => "лин  ",
-                        Attn::Full(_) => "полн.",
-                    },
-                    l2(&x)
-                );
+                eprintln!("[trace] l_out-{li} sum={:.6} ‖x‖={:.4}", sum(&x), l2(&x));
             }
         }
 
