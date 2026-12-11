@@ -17,6 +17,8 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt;
 
+pub mod rocblas;
+
 // ------------------------------------------------------------------ dlopen
 
 const RTLD_NOW: i32 = 2;
@@ -308,7 +310,7 @@ fn candidates() -> Vec<String> {
 }
 
 /// Где вообще может лежать ROCm. Порядок — от «там, где обычно» к «на всякий случай».
-fn scan_roots() -> Vec<std::path::PathBuf> {
+pub(crate) fn scan_roots() -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push = |d: PathBuf| {
@@ -1049,6 +1051,12 @@ impl fmt::Debug for HipStream {
 }
 
 impl HipStream {
+    /// Сырой хэндл `hipStream_t`: нужен чужим библиотекам (rocBLAS), которые
+    /// тоже умеют считать в нашем потоке.
+    pub fn raw(&self) -> *mut c_void {
+        self.handle
+    }
+
     /// Дождаться, пока в потоке выполнятся все поставленные копии и ядра.
     pub fn sync(&self) -> Result<(), Error> {
         // SAFETY: хэндл получен из hipStreamCreate и ещё не уничтожен.

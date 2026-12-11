@@ -783,13 +783,22 @@ pub fn hip_stub_source() -> &'static str {
     include_str!("hip_stub.c")
 }
 
-/// Собрать заглушку в `.so` через `gcc`. `None` — gcc нет или сборка не удалась.
+/// Исходник поддельной `librocblas.so` (см. `rocblas_stub.c`).
+///
+/// Зачем: у rocBLAS своя библиотека и свой хэндл, и проверять их надо так же —
+/// без карты. Заглушка считает `y = op(A)·x` на той же памяти, что HIP-заглушка
+/// выдаёт за VRAM, поэтому паритет с CPU получается настоящим.
+pub fn rocblas_stub_source() -> &'static str {
+    include_str!("rocblas_stub.c")
+}
+
+/// Собрать `.so` из исходника через `gcc`. `None` — gcc нет или сборка не удалась.
 ///
 /// Тесты на этом не падают: без компилятора C они просто пропускаются.
-pub fn build_hip_stub() -> Option<std::path::PathBuf> {
+fn build_shared(tag: &str, source: &str) -> Option<std::path::PathBuf> {
     use std::io::Write as _;
     let tag = format!(
-        "{}-{}",
+        "{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -797,11 +806,11 @@ pub fn build_hip_stub() -> Option<std::path::PathBuf> {
             .unwrap_or(0)
     );
     let dir = std::env::temp_dir();
-    let src = dir.join(format!("fulcrum-hip-stub-{tag}.c"));
-    let out = dir.join(format!("fulcrum-hip-stub-{tag}.so"));
+    let src = dir.join(format!("fulcrum-{tag}.c"));
+    let out = dir.join(format!("fulcrum-{tag}.so"));
     {
         let mut f = std::fs::File::create(&src).ok()?;
-        f.write_all(hip_stub_source().as_bytes()).ok()?;
+        f.write_all(source.as_bytes()).ok()?;
     }
     let status = std::process::Command::new("gcc")
         .args(["-shared", "-fPIC", "-O2", "-o"])
@@ -814,6 +823,16 @@ pub fn build_hip_stub() -> Option<std::path::PathBuf> {
         return None;
     }
     Some(out)
+}
+
+/// Собрать заглушку HIP в `.so`.
+pub fn build_hip_stub() -> Option<std::path::PathBuf> {
+    build_shared("hip-stub", hip_stub_source())
+}
+
+/// Собрать заглушку rocBLAS в `.so`.
+pub fn build_rocblas_stub() -> Option<std::path::PathBuf> {
+    build_shared("rocblas-stub", rocblas_stub_source())
 }
 
 impl Synth {

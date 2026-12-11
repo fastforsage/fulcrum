@@ -70,6 +70,8 @@ fn bench_hw_reports_machine_without_gpu() {
     }
     // профиля модели может не быть — поле обязано присутствовать как null
     assert!(body.contains("\"f\":"), "{body}");
+    // rocBLAS: строка с версией или null — но поле есть всегда
+    assert!(body.contains("\"rocblas\":"), "нет поля rocBLAS: {body}");
 }
 
 #[test]
@@ -77,6 +79,10 @@ fn page_has_machine_check_button() {
     let (_, body) = request("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(body.contains("/api/bench/hw"), "нет эндпоинта проверки на странице");
     assert!(body.contains("id=\"hw-go\""), "нет кнопки проверки");
+    // карточка обязана говорить и про rocBLAS: на квантованной модели его нет,
+    // и это не должно выглядеть поломкой
+    assert!(body.contains("rocBLAS"), "на странице нет строки про rocBLAS");
+    assert!(body.contains("j.rocblas"), "страница не читает поле rocblas");
 }
 
 #[test]

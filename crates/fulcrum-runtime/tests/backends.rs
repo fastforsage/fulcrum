@@ -943,3 +943,101 @@ fn pack_q8_1_keeps_scales_and_sums() {
         }
     }
 }
+
+// --- rocBLAS: плотные f32 только ------------------------------------------
+
+/// `y = W·x` для плотных f32-весов умеет не только наше ядро: это ровно
+/// `sgemv`, и rocBLAS считает его лучше. Проверяем три вещи на заглушке:
+/// числа совпадают с эталоном, в профиле видно, что GEMV ушёл в rocBLAS, и
+/// квантованные веса туда **не** попадают (у rocBLAS нет построчных шкал).
+#[test]
+fn hip_dense_f32_gemv_goes_through_rocblas() {
+    let (Some(hip_lib), Some(rb_lib)) = (
+        fulcrum_testkit::build_hip_stub(),
+        fulcrum_testkit::build_rocblas_stub(),
+    ) else {
+        eprintln!("пропуск: нет gcc — заглушки не собрать");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(hip_lib.to_str().unwrap()).expect("заглушка HIP");
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
+        .expect("модуль+ядро")
+        .with_rocblas_lib(rb_lib.to_str().unwrap());
+    assert!(backend.describe().contains("rocBLAS"), "{}", backend.describe());
+
+    let (n_out, n_in) = (8usize, 64usize);
+    let mut rows: Vec<u8> = Vec::new();
+    for r in 0..n_out {
+        for i in 0..n_in {
+            let v = (((r * n_in + i) as f32) * 0.017).sin();
+            rows.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let x: Vec<f32> = (0..n_in).map(|i| ((i as f32 + 1.0) * 0.31).cos()).collect();
+    let g = Gemv {
+        name: "плотные f32",
+        dtype: DType::F32,
+        rows: &rows,
+        row_bytes: n_in * 4,
+        n_out,
+        x: &x,
+    };
+
+    let mut got = vec![0f32; n_out];
+    backend.gemv(&g, &mut got).unwrap();
+    let mut want = vec![0f32; n_out];
+    RefBackend.gemv(&g, &mut want).unwrap();
+    let diff = max_rel_diff(&want, &got);
+    assert!(diff < 1e-6, "rocBLAS и эталон разошлись: {diff:e}");
+
+    let line = backend.stats_line().unwrap();
+    assert!(line.contains("rocBLAS 1 GEMV"), "rocBLAS не участвовал: {line}");
+
+    // квантованный GEMV — мимо rocBLAS: он не умеет блочные шкалы
+    let vals: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.13).sin() * 9.0).collect();
+    let q4 = q4_k_row(&vals);
+    let xq: Vec<f32> = (0..256).map(|i| ((i as f32 + 2.0) * 0.07).cos()).collect();
+    let gq = Gemv {
+        name: "q4k",
+        dtype: DType::Q4_K,
+        rows: &q4,
+        row_bytes: 144,
+        n_out: 1,
+        x: &xq,
+    };
+    let mut yq = vec![0f32; 1];
+    backend.gemv(&gq, &mut yq).unwrap();
+    let line = backend.stats_line().unwrap();
+    assert!(
+        line.contains("rocBLAS 1 GEMV"),
+        "квантованный GEMV ушёл в rocBLAS, а не должен: {line}"
+    );
+}
+
+/// Без библиотеки rocBLAS плотный путь работает как раньше и молчит про неё:
+/// отсутствие необязательного ускорителя не должно менять числа или падать.
+#[test]
+fn hip_dense_f32_without_rocblas_uses_our_kernel() {
+    let Some(hip_lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(hip_lib.to_str().unwrap()).expect("заглушка HIP");
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
+
+    let (n_out, n_in) = (4usize, 32usize);
+    let mut rows: Vec<u8> = Vec::new();
+    for r in 0..n_out {
+        for i in 0..n_in {
+            rows.extend_from_slice(&((((r * n_in + i) as f32) * 0.05).sin()).to_le_bytes());
+        }
+    }
+    let x: Vec<f32> = (0..n_in).map(|i| ((i as f32 + 0.5) * 0.21).sin()).collect();
+    let g = Gemv { name: "f32", dtype: DType::F32, rows: &rows, row_bytes: n_in * 4, n_out, x: &x };
+    let mut got = vec![0f32; n_out];
+    backend.gemv(&g, &mut got).unwrap();
+    let mut want = vec![0f32; n_out];
+    RefBackend.gemv(&g, &mut want).unwrap();
+    assert!(max_rel_diff(&want, &got) < 1e-6);
+    assert!(!backend.stats_line().unwrap().contains("rocBLAS"));
+}

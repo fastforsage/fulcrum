@@ -276,6 +276,29 @@ pub fn hip_check() -> Check {
     }
 }
 
+/// rocBLAS — необязательный ускоритель **плотных f32** GEMV.
+///
+/// Поэтому «нет rocBLAS» — предупреждение, а не ошибка: квантованные веса
+/// (IQ4_XS/Q4_K/Q6_K) всё равно считают наши `dp4a`-ядра, у rocBLAS нет шкал на
+/// блок. Если же он есть, плотный путь идёт через него.
+pub fn rocblas_check() -> Check {
+    match fulcrum_hip::rocblas::Rocblas::load() {
+        Ok(rb) => Check::ok(
+            "rocBLAS",
+            format!(
+                "{} · {} (пойдёт на плотные f32; квантованные — мимо: нет шкал на блок)",
+                rb.lib(),
+                rb.version().unwrap_or_else(|| "версия не сообщается".into())
+            ),
+        ),
+        Err(e) => Check::warn(
+            "rocBLAS",
+            "не найден — плотные f32 считает наше ядро (медленнее), квантованные это не задевает",
+            format!("{}. Выключить принудительно: `FULCRUM_ROCBLAS=0`", e.trim_end_matches('.')),
+        ),
+    }
+}
+
 /// Ядро `gemv` для gfx906: есть ли `.hsaco` и та ли это архитектура.
 pub fn hsaco_check(path: &Path) -> Check {
     let bytes = match std::fs::read(path) {
@@ -502,6 +525,7 @@ pub fn run_checks() -> Vec<Check> {
         gpu_check(&cards),
         devices_check(Path::new("/dev/kfd"), Path::new("/dev/dri")),
         hip_check(),
+        rocblas_check(),
         hsaco_check(&hsaco_path()),
         mlock_check(limit, locked, err.as_deref()),
         ram_check(

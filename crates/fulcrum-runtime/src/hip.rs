@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fulcrum_gguf::DType;
+use fulcrum_hip::rocblas::Rocblas;
 use fulcrum_hip::{Buffer, DeviceInfo, Hip, HipStream, Kernel, Module, PinnedHost};
 
 use crate::backend::{dequant_row, dequant_supported, Backend, Gemv, GemvJob};
@@ -473,6 +474,9 @@ pub struct Stats {
     pub launches_saved: u64,
     /// Сколько GEMV посчитано целочисленным ядром (Q4_K × q8_1, `dp4a`).
     pub int8_gemv: u64,
+    /// Сколько плотных f32-GEMV отдано rocBLAS. Квантованные сюда не попадают
+    /// никогда: у rocBLAS нет построчных шкал.
+    pub rocblas_gemv: u64,
     /// Внимание одного токена на карте: сколько раз и сколько миллисекунд.
     pub attn_calls: u64,
     pub ms_attn: f64,
@@ -541,6 +545,12 @@ impl Stats {
                 self.int8_gemv
             ));
         }
+        if self.rocblas_gemv > 0 {
+            out.push_str(&format!(
+                " · rocBLAS {} GEMV (плотные f32; FULCRUM_ROCBLAS=0 — обратно на своё ядро)",
+                self.rocblas_gemv
+            ));
+        }
         out.push_str(if self.fast {
             " · транспорт: pinned+stream (одна синхронизация на GEMV)"
         } else {
@@ -592,6 +602,13 @@ pub struct HipBackend {
     kernel_i8_set: Option<Kernel>,
     /// Включён ли int8-путь активаций (`FULCRUM_GEMV_INT8`, по умолчанию да).
     int8: bool,
+    /// rocBLAS, если библиотека нашлась: считает плотные f32-GEMV. Блочно-
+    /// квантованные веса он не умеет — у него нет построчных шкал, поэтому
+    /// этот путь трогает только `!quant`.
+    rocblas: Option<Rocblas>,
+    /// Почему rocBLAS не используется (для профиля и `doctor`): «нет
+    /// библиотеки», «выключен FULCRUM_ROCBLAS=0».
+    rocblas_note: Option<String>,
     /// Ядро внимания одного токена.
     kernel_attn: Option<Kernel>,
     /// KV-кэш слоёв полного внимания в VRAM (`kv_init`).
@@ -664,6 +681,27 @@ impl HipBackend {
         // память и асинхронные копии; иначе — прежний постраничный путь.
         let transport = Transport::open(&hip);
         let fast = transport.is_some();
+        // rocBLAS — необязательный ускоритель плотных f32-умножений. Выключатель
+        // FULCRUM_ROCBLAS=0 нужен для A/B на железе: числа обязаны быть
+        // сравнимыми, а не «стало лучше».
+        let (rocblas, rocblas_note) = if std::env::var("FULCRUM_ROCBLAS")
+            .map(|v| v == "0" || v == "false" || v == "no")
+            .unwrap_or(false)
+        {
+            (None, Some("выключен FULCRUM_ROCBLAS=0".to_string()))
+        } else {
+            match Rocblas::load() {
+                Ok(rb) => {
+                    // Считать он должен в нашем потоке, иначе порядок
+                    // «ядро → копия y» перестаёт быть тем, что видит хост.
+                    if let Some(tp) = transport.as_ref() {
+                        let _ = rb.set_stream(tp.stream.raw());
+                    }
+                    (Some(rb), None)
+                }
+                Err(e) => (None, Some(e)),
+            }
+        };
         let mut cache = Cache::new(budget);
         cache.tp = transport;
         Ok(HipBackend {
@@ -680,6 +718,8 @@ impl HipBackend {
             kernel_attn,
             kv: Mutex::new(None),
             int8,
+            rocblas,
+            rocblas_note,
             lds,
             cache: Mutex::new(cache),
             stats: Mutex::new(Stats { fast, ..Stats::default() }),
@@ -701,6 +741,62 @@ impl HipBackend {
     pub fn with_gemv_int8(mut self, on: bool) -> HipBackend {
         self.int8 = on && self.kernel_i8.is_some();
         self
+    }
+
+    /// Включить/выключить rocBLAS для A/B (`FULCRUM_ROCBLAS=0` делает то же из
+    /// окружения). Выключение при отсутствии библиотеки — не ошибка.
+    pub fn with_rocblas(mut self, on: bool) -> HipBackend {
+        if on && self.rocblas.is_none() {
+            match Rocblas::load() {
+                Ok(rb) => {
+                    if let Ok(c) = self.cache.lock() {
+                        if let Some(tp) = c.tp.as_ref() {
+                            let _ = rb.set_stream(tp.stream.raw());
+                        }
+                    }
+                    self.rocblas = Some(rb);
+                    self.rocblas_note = None;
+                }
+                Err(e) => self.rocblas_note = Some(e),
+            }
+        } else if !on {
+            self.rocblas = None;
+            self.rocblas_note = Some("выключен для A/B".to_string());
+        }
+        self
+    }
+
+    /// Открыть конкретную библиотеку rocBLAS — тестам (заглушка) и сборкам,
+    /// где путь известен, а soname не находится.
+    pub fn with_rocblas_lib(mut self, path: &str) -> HipBackend {
+        match Rocblas::load_lib(path) {
+            Ok(rb) => {
+                if let Ok(c) = self.cache.lock() {
+                    if let Some(tp) = c.tp.as_ref() {
+                        let _ = rb.set_stream(tp.stream.raw());
+                    }
+                }
+                self.rocblas = Some(rb);
+                self.rocblas_note = None;
+            }
+            Err(e) => {
+                self.rocblas = None;
+                self.rocblas_note = Some(e);
+            }
+        }
+        self
+    }
+
+    /// Что с rocBLAS: `Some("rocBLAS 4.0.0 (librocblas.so.4)")` или причина отказа.
+    pub fn rocblas_status(&self) -> String {
+        match (&self.rocblas, &self.rocblas_note) {
+            (Some(rb), _) => {
+                let ver = rb.version().unwrap_or_else(|| "версия не сообщается".into());
+                format!("rocBLAS {ver} ({})", rb.lib())
+            }
+            (None, Some(note)) => format!("rocBLAS нет: {note}"),
+            (None, None) => "rocBLAS нет".to_string(),
+        }
     }
 
     /// Ограничить кэш весов (в МиБ). Веса сверх бюджета считаются через
@@ -739,8 +835,15 @@ impl HipBackend {
         } else {
             "CU не сообщаются".to_string()
         };
+        let rocblas = match self.rocblas.as_ref() {
+            Some(rb) => format!(
+                ", rocBLAS {} (плотные f32)",
+                rb.version().unwrap_or_else(|| "есть".into())
+            ),
+            None => String::new(),
+        };
         format!(
-            "{} ({}, {:.0} ГиБ VRAM, кэш весов {:.1} ГиБ), HIP {}",
+            "{} ({}, {:.0} ГиБ VRAM, кэш весов {:.1} ГиБ), HIP {}{rocblas}",
             self.device.name,
             specs,
             self.device.vram_total as f64 / (1u64 << 30) as f64,
@@ -853,52 +956,68 @@ impl HipBackend {
         let ybuf = cache.y.take(y_bytes, &self.hip)?;
         let ms_copy_in = t_copy.elapsed().as_secs_f64() * 1000.0;
 
-        let mut p_w = wbuf.device_ptr();
-        let mut p_x = xbuf.device_ptr();
-        let mut p_y = ybuf.device_ptr();
-        let mut p_in = in_dim as i32;
-        let mut p_out = g.n_out as i32;
-        let grid = (g.n_out as u32).div_ceil(ROWS_PER_BLOCK);
-
-        // У ядер по байтам файла (`gemv_quant`, `gemv_quant_lds`, `gemv_quant_i8`)
-        // семь аргументов: формат и ширина строки. Пять — только у `gemv_f32`,
-        // который ждёт плотные f32. Флаг `quant` решает, что делать с весами, и
-        // он же задаёт число аргументов.
-        if quant {
-            let mut p_dtype = g.dtype as u32 as i32;
-            let mut p_row = g.row_bytes as i32;
-            let mut params: [*mut std::ffi::c_void; 7] = [
-                &mut p_w as *mut _ as *mut _,
-                &mut p_x as *mut _ as *mut _,
-                &mut p_y as *mut _ as *mut _,
-                &mut p_in as *mut _ as *mut _,
-                &mut p_out as *mut _ as *mut _,
-                &mut p_dtype as *mut _ as *mut _,
-                &mut p_row as *mut _ as *mut _,
-            ];
-            match cache.tp.as_ref() {
-                Some(tp) => {
-                    kern.launch_on(Some(&tp.stream), (grid, 1, 1), (BLOCK, 1, 1), shared, &mut params)
-                }
-                None => kern.launch((grid, 1, 1), (BLOCK, 1, 1), shared, &mut params),
+        // Плотные f32-веса: `y = W·x` — это ровно `sgemv`, и rocBLAS считает
+        // его лучше нашего ядра (на 4096×4096 — 27.2 ГБ/с у нас против сотен у
+        // него). Квантованных весов это не касается: у rocBLAS нет построчных
+        // шкал, там остаются наши ядра.
+        let mut used_rocblas = false;
+        if !quant {
+            if let Some(rb) = self.rocblas.as_ref() {
+                rb.sgemv(g.n_out, in_dim, wbuf.device_ptr(), xbuf.device_ptr(), ybuf.device_ptr())
+                    .map_err(|e| format!("{}: {e}", g.name))?;
+                used_rocblas = true;
             }
-            .map_err(|e| format!("{}: {e}", g.name))?;
-        } else {
-            let mut params: [*mut std::ffi::c_void; 5] = [
-                &mut p_w as *mut _ as *mut _,
-                &mut p_x as *mut _ as *mut _,
-                &mut p_y as *mut _ as *mut _,
-                &mut p_in as *mut _ as *mut _,
-                &mut p_out as *mut _ as *mut _,
-            ];
-            match cache.tp.as_ref() {
-                Some(tp) => {
-                    kern.launch_on(Some(&tp.stream), (grid, 1, 1), (BLOCK, 1, 1), shared, &mut params)
-                }
-                None => kern.launch((grid, 1, 1), (BLOCK, 1, 1), shared, &mut params),
-            }
-            .map_err(|e| format!("{}: {e}", g.name))?;
         }
+
+        let grid = (g.n_out as u32).div_ceil(ROWS_PER_BLOCK);
+        if !used_rocblas {
+            let mut p_w = wbuf.device_ptr();
+            let mut p_x = xbuf.device_ptr();
+            let mut p_y = ybuf.device_ptr();
+            let mut p_in = in_dim as i32;
+            let mut p_out = g.n_out as i32;
+
+            // У ядер по байтам файла (`gemv_quant`, `gemv_quant_lds`, `gemv_quant_i8`)
+            // семь аргументов: формат и ширина строки. Пять — только у `gemv_f32`,
+            // который ждёт плотные f32. Флаг `quant` решает, что делать с весами, и
+            // он же задаёт число аргументов.
+            if quant {
+                let mut p_dtype = g.dtype as u32 as i32;
+                let mut p_row = g.row_bytes as i32;
+                let mut params: [*mut std::ffi::c_void; 7] = [
+                    &mut p_w as *mut _ as *mut _,
+                    &mut p_x as *mut _ as *mut _,
+                    &mut p_y as *mut _ as *mut _,
+                    &mut p_in as *mut _ as *mut _,
+                    &mut p_out as *mut _ as *mut _,
+                    &mut p_dtype as *mut _ as *mut _,
+                    &mut p_row as *mut _ as *mut _,
+                ];
+                match cache.tp.as_ref() {
+                    Some(tp) => {
+                        kern.launch_on(Some(&tp.stream), (grid, 1, 1), (BLOCK, 1, 1), shared, &mut params)
+                    }
+                    None => kern.launch((grid, 1, 1), (BLOCK, 1, 1), shared, &mut params),
+                }
+                .map_err(|e| format!("{}: {e}", g.name))?;
+            } else {
+                let mut params: [*mut std::ffi::c_void; 5] = [
+                    &mut p_w as *mut _ as *mut _,
+                    &mut p_x as *mut _ as *mut _,
+                    &mut p_y as *mut _ as *mut _,
+                    &mut p_in as *mut _ as *mut _,
+                    &mut p_out as *mut _ as *mut _,
+                ];
+                match cache.tp.as_ref() {
+                    Some(tp) => {
+                        kern.launch_on(Some(&tp.stream), (grid, 1, 1), (BLOCK, 1, 1), shared, &mut params)
+                    }
+                    None => kern.launch((grid, 1, 1), (BLOCK, 1, 1), shared, &mut params),
+                }
+                .map_err(|e| format!("{}: {e}", g.name))?;
+            }
+        }
+
         // В быстром пути `launch` только ставит ядро в очередь: настоящая работа
         // GPU ждёт в `stream.sync()` ниже. Поэтому «ядро» считаем от запуска до
         // синхронизации — иначе профиль показывал бы 0 мс там, где 40 мс.
@@ -969,6 +1088,9 @@ impl HipBackend {
                 st.int8_gemv += 1;
             } else if quant && shared > 0 {
                 st.lds_gemv += 1;
+            }
+            if used_rocblas {
+                st.rocblas_gemv += 1;
             }
         }
         Ok(())

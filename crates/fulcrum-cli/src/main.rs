@@ -129,6 +129,10 @@ fn usage() {
     out!("                            (замер квантованного ядра: мкс и ГБ/с по весам —");
     out!("                             это то, что определяет ток/с; FULCRUM_GEMV_LDS=0 —");
     out!("                             сравнить с чтением x из L2 вместо LDS)");
+    out!("       fulcrum bench --rocblas [--size N] [--hsaco FILE]");
+    out!("                            (плотный f32-GEMV: наше ядро против rocBLAS —");
+    out!("                             мкс, ГБ/с и сверка чисел; квантованные веса");
+    out!("                             rocBLAS не умеет — у него нет шкал на блок)");
     out!("       fulcrum bench --pcie [--size 64] [--iters 10]");
     out!("                            (сколько ГБ/с реально идёт хост ↔ карта: H2D и D2H,");
     out!("                             плюс мс на токен при f=0.8 и f=0.15; ядра не нужны)");
@@ -439,6 +443,18 @@ fn hsaco_path(flag: Option<&str>) -> Option<String> {
 /// Сначала библиотека, потом ядра: самая частая причина — «ROCm не стоит», и
 /// сообщение должно говорить именно об этом, а не про отсутствующий `.hsaco`.
 fn open_hip(hsaco: Option<&str>, vram_mb: Option<usize>) -> Result<HipBackend, String> {
+    let backend = open_hip_quiet(hsaco, vram_mb)?;
+    eprintln!(
+        "GPU: {} — под веса до {:.0} МиБ VRAM",
+        backend.describe(),
+        backend.vram_budget() as f64 / (1u64 << 20) as f64
+    );
+    Ok(backend)
+}
+
+/// То же, но без строки в stderr: нужно, когда в одном процессе поднимается
+/// два бэкенда (сравнение путей в `bench --rocblas`).
+fn open_hip_quiet(hsaco: Option<&str>, vram_mb: Option<usize>) -> Result<HipBackend, String> {
     let hip = fulcrum_hip::Hip::load().map_err(|e| e.to_string())?;
     let path = hsaco_path(hsaco).ok_or_else(|| {
         "не заданы ядра gfx906: укажите --hsaco FILE или FULCRUM_HIP_MODULE=... (см. docs/HIP.md)"
@@ -446,16 +462,10 @@ fn open_hip(hsaco: Option<&str>, vram_mb: Option<usize>) -> Result<HipBackend, S
     })?;
     let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let backend = HipBackend::open_with_hip(hip, &bytes)?;
-    let backend = match vram_mb {
+    Ok(match vram_mb {
         Some(mb) => backend.with_vram_budget(mb),
         None => backend,
-    };
-    eprintln!(
-        "GPU: {} — под веса до {:.0} МиБ VRAM",
-        backend.describe(),
-        backend.vram_budget() as f64 / (1u64 << 20) as f64
-    );
-    Ok(backend)
+    })
 }
 
 /// Бэкенд по флагу. `hip` без GPU — ошибка (пользователь попросил явно),
@@ -467,6 +477,117 @@ fn require_gpu() -> bool {
 
 fn wants_gpu(v: Option<&str>) -> bool {
     matches!(v.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("true") | Some("yes"))
+}
+
+/// Сравнение двух путей для **плотного f32** GEMV: наше ядро и rocBLAS.
+///
+/// Зачем отдельно от `bench --quant`: rocBLAS умеет только плотные матрицы. У
+/// IQ4_XS/Q4_K/Q6_K своя шкала на 32 значения — применить её rocBLAS нечем,
+/// поэтому квантованные GEMV остаются на `dp4a`-ядрах, и приписывать rocBLAS
+/// ускорение 35B-модели было бы неправдой. А вот плотные f32-тензоры (F32 из
+/// файла и путь «деквант на CPU → VRAM») он считает заметно лучше нашего ядра.
+///
+/// Печатает микросекунды, ГБ/с по весам и Гфлоп/с для обоих путей плюс сверку
+/// чисел: ускорение, полученное ценой других чисел, нам не нужно.
+fn bench_rocblas(size: usize, iters: Option<usize>, hsaco: Option<&str>) {
+    let mut ours = open_hip_quiet(hsaco, None).unwrap_or_else(|e| {
+        eprintln!("ошибка GPU: {e}");
+        std::process::exit(1);
+    });
+    ours = ours.with_rocblas(false);
+    let mut blas = open_hip_quiet(hsaco, None).unwrap_or_else(|e| {
+        eprintln!("ошибка GPU: {e}");
+        std::process::exit(1);
+    });
+    blas = blas.with_rocblas(true);
+    eprintln!("GPU: {} — {}", ours.describe(), blas.rocblas_status());
+    if blas.rocblas_status().starts_with("rocBLAS нет") {
+        eprintln!(
+            "rocBLAS не найден: он идёт в комплекте ROCm (/opt/rocm/lib/librocblas.so). \
+             Сравнивать нечего — плотные f32 считает наше ядро."
+        );
+        std::process::exit(1);
+    }
+
+    // Те же данные, что у `bench`: детерминированные, без зависимостей.
+    let n = size * size;
+    let mut st: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((st >> 40) as f32 / 8_388_608.0) - 0.5
+    };
+    let mut w_bytes: Vec<u8> = Vec::with_capacity(n * 4);
+    for _ in 0..n {
+        w_bytes.extend_from_slice(&next().to_le_bytes());
+    }
+    let x: Vec<f32> = (0..size).map(|_| next()).collect();
+    let g = Gemv {
+        name: "bench.rocblas",
+        dtype: fulcrum_gguf::DType::F32,
+        rows: &w_bytes,
+        row_bytes: size * 4,
+        n_out: size,
+        x: &x,
+    };
+
+    let time_one = |backend: &dyn Backend, y: &mut Vec<f32>| -> f64 {
+        // прогрев: для GPU это ещё и заливка весов в VRAM
+        if let Err(e) = backend.gemv(&g, y) {
+            eprintln!("ошибка GEMV: {e}");
+            std::process::exit(1);
+        }
+        let n_iter = iters.unwrap_or_else(|| {
+            let t = std::time::Instant::now();
+            let _ = backend.gemv(&g, y);
+            let warm = t.elapsed().as_secs_f64().max(1e-9);
+            ((0.3 / warm).ceil() as usize).clamp(1, 200)
+        });
+        let t0 = std::time::Instant::now();
+        for _ in 0..n_iter {
+            if let Err(e) = backend.gemv(&g, y) {
+                eprintln!("ошибка GEMV: {e}");
+                std::process::exit(1);
+            }
+        }
+        t0.elapsed().as_secs_f64() / n_iter as f64
+    };
+
+    let mut y_ours = vec![0f32; size];
+    let mut y_blas = vec![0f32; size];
+    let ours_s = time_one(&ours, &mut y_ours);
+    let blas_s = time_one(&blas, &mut y_blas);
+
+    let bytes = (n * 4) as f64;
+    let flops = 2.0 * (size as f64) * (size as f64);
+    out!(
+        "формат:     f32 · матрица {size}×{size} ({:.1} МиБ по весам)",
+        bytes / (1u64 << 20) as f64
+    );
+    out!("путь                 мкс/вызов   ГБ/с по весам   Гфлоп/с");
+    out!("-------------------------------------------------------");
+    for (name, secs) in [("наше ядро gemv_f32", ours_s), ("rocBLAS sgemv", blas_s)] {
+        out!(
+            "{name:<20} {:>8.1}   {:>12.1}   {:>7.1}",
+            secs * 1e6,
+            bytes / secs / 1e9,
+            flops / secs / 1e9
+        );
+    }
+    // Сверка: путь rocBLAS не имеет права считать другие числа.
+    let worst = y_ours
+        .iter()
+        .zip(&y_blas)
+        .fold(0f32, |m, (a, b)| m.max((a - b).abs()))
+        / y_ours.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-9);
+    out!(
+        "разница:    {:.1}× по времени · числа {} (отн. {worst:.1e})",
+        ours_s / blas_s,
+        if worst < 1e-3 { "сошлись" } else { "РАСХОДЯТСЯ" }
+    );
+    out!(
+        "квантованные форматы (Q4_K/Q5_K/Q6_K/IQ4_XS) в rocBLAS не уходят: \
+         у него нет шкал на блок — там работают dp4a-ядра (bench --quant)"
+    );
 }
 
 /// Замер **квантованного** GEMV: то, чем модель реально считает на GPU.
@@ -774,6 +895,7 @@ fn bench(args: Vec<String>) {
     let mut threads: Option<usize> = None;
     let mut quant: Option<String> = None;
     let mut pcie = false;
+    let mut rocblas = false;
     let mut device_given = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -788,6 +910,7 @@ fn bench(args: Vec<String>) {
             }
             "--hsaco" => hsaco = it.next(),
             "--pcie" | "--transfer" => pcie = true,
+            "--rocblas" | "--compare-rocblas" => rocblas = true,
             "--quant" | "-q" => quant = it.next(),
             "--size" | "-s" => size = it.next().and_then(|v| v.parse().ok()).unwrap_or(size),
             "--iters" => iters = it.next().and_then(|v| v.parse().ok()),
@@ -811,6 +934,11 @@ fn bench(args: Vec<String>) {
 
     if pcie {
         bench_pcie(size, iters);
+        return;
+    }
+
+    if rocblas {
+        bench_rocblas(size, iters, hsaco.as_deref());
         return;
     }
 

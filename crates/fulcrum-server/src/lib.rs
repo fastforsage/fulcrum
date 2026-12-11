@@ -635,6 +635,7 @@ $("hw-go").onclick=async()=>{
     ${row("потолок скорости", (1000/(11+j.f*1000/p.h2d_gbs)).toFixed(1)+" ток/с")}
     ${row("если f опустить до 0.15", (1000/(11+0.15*1000/p.h2d_gbs)).toFixed(1)+" ток/с")}
    </div>`:""}
+   ${row("rocBLAS", j.rocblas?esc(j.rocblas):"нет — плотные f32 считает своё ядро (квантованные и так мимо него)")}
    ${row("модель", esc(j.model||"—"))}
    ${j.hint?`<p class="hint">${esc(j.hint)}</p>`:""}
    ${j.profile?`<p class="hint mono">профиль: ${esc(j.profile)}</p>`:""}
@@ -949,6 +950,17 @@ fn bench_hw(stream: &mut TcpStream, engine: Option<&Engine>) -> io::Result<()> {
             profile = Some(line);
         }
     }
+    // rocBLAS: необязательный ускоритель плотных f32-GEMV. Строкой, потому что
+    // интересна и версия, и причина отсутствия.
+    let rocblas = match fulcrum_hip::rocblas::Rocblas::load() {
+        Ok(rb) => Some(format!(
+            "{} · {}",
+            rb.lib(),
+            rb.version().unwrap_or_else(|| "версия не сообщается".into())
+        )),
+        Err(_) => None,
+    };
+    fields.push(format!("\"rocblas\":{}", opt_json_str(rocblas.as_deref())));
     fields.push(format!("\"model\":{}", opt_json_str(model.as_deref())));
     fields.push(format!("\"f\":{}", opt_num(f)));
     fields.push(format!("\"hits_pct\":{}", opt_num(hits)));
