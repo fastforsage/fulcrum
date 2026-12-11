@@ -52,6 +52,12 @@ pub struct HybridConfig {
     pub expert_weights_scale: f32,
     /// «Полное внимание каждый N-й слой».
     pub interval: usize,
+    /// `<arch>.attention.recurrent_layers` из шапки: llama.cpp читает этот
+    /// массив **до** формулы «каждый N-й» (`load_arch_hparams` в
+    /// `qwen35moe.cpp`). У обычного Qwen3.5 он совпадает с формулой, но если
+    /// квант собран с другим `layer_types`, верить надо массиву: иначе
+    /// состояния линейных слоёв разъедутся по номерам.
+    pub recurrent: Option<Vec<bool>>,
     pub delta: DeltaCfg,
 }
 
@@ -76,6 +82,39 @@ impl HybridConfig {
                 Some(Value::F64(v)) => Some(*v as f32),
                 _ => None,
             }
+        };
+        // Числовой параметр, который в GGUF бывает и массивом на слой
+        // (`expert_feed_forward_length` у qwen3.5moe — `get_key_or_arr` в
+        // llama.cpp). Раньше массив молча читался как 0, и MoE считался с
+        // нулевой шириной.
+        let num_any = |k: &str| -> Option<u64> {
+            match g.metadata.get(&format!("{arch}.{k}")) {
+                Some(Value::Array(a)) => a.iter().find_map(|v| match v {
+                    Value::U32(v) => Some(*v as u64),
+                    Value::U64(v) => Some(*v),
+                    Value::I32(v) if *v > 0 => Some(*v as u64),
+                    _ => None,
+                }),
+                _ => num(k),
+            }
+        };
+        // `attention.recurrent_layers`: массив bool на слой.
+        let recurrent = match g.metadata.get(&format!("{arch}.attention.recurrent_layers")) {
+            Some(Value::Array(a)) => Some(
+                a.iter()
+                    .map(|v| match v {
+                        Value::Bool(b) => *b,
+                        Value::U8(v) => *v != 0,
+                        Value::I8(v) => *v != 0,
+                        Value::U16(v) => *v != 0,
+                        Value::I16(v) => *v != 0,
+                        Value::U32(v) => *v != 0,
+                        Value::I32(v) => *v != 0,
+                        _ => false,
+                    })
+                    .collect::<Vec<bool>>(),
+            ),
+            _ => None,
         };
         let need = |k: &str| -> Result<usize, String> {
             num(k)
@@ -118,17 +157,21 @@ impl HybridConfig {
             vocab: num("vocab_size").unwrap_or(0) as usize,
             n_expert: num("expert_count").unwrap_or(0) as usize,
             n_used: num("expert_used_count").unwrap_or(0) as usize,
-            d_ff_exp: num("expert_feed_forward_length").unwrap_or(0) as usize,
-            d_ff_shexp: num("expert_shared_feed_forward_length").unwrap_or(0) as usize,
+            d_ff_exp: num_any("expert_feed_forward_length").unwrap_or(0) as usize,
+            d_ff_shexp: num_any("expert_shared_feed_forward_length").unwrap_or(0) as usize,
             expert_weights_scale: f32m("expert_weights_scale").unwrap_or(1.0),
             interval: num("full_attention_interval").unwrap_or(4) as usize,
+            recurrent,
             arch,
         })
     }
 
     /// Слой с линейным вниманием? MTP-блоки сюда не входят: они всегда полные.
+    ///
+    /// Порядок как в llama.cpp: сначала массив `attention.recurrent_layers` из
+    /// шапки, и только если его нет — формула `(il + 1) % interval != 0`.
     pub fn is_linear(&self, il: usize) -> bool {
-        il < self.n_layers && (il + 1) % self.interval.max(1) != 0
+        is_linear_at(self.recurrent.as_deref(), self.interval, self.n_layers, il)
     }
 
     pub fn q_dim(&self) -> usize {
@@ -137,6 +180,18 @@ impl HybridConfig {
 
     pub fn kv_dim(&self) -> usize {
         self.n_kv * self.head_dim
+    }
+}
+
+/// Выбор типа слоя — ровно как `llama_model_qwen35moe::load_arch_hparams`:
+/// массив `attention.recurrent_layers` (если он есть) главнее формулы.
+fn is_linear_at(recurrent: Option<&[bool]>, interval: usize, n_layers: usize, il: usize) -> bool {
+    if il >= n_layers {
+        return false;
+    }
+    match recurrent {
+        Some(v) if il < v.len() => v[il],
+        _ => (il + 1) % interval.max(1) != 0,
     }
 }
 
@@ -636,7 +691,13 @@ impl HybridModel {
             cfg.vocab = output.out_dim;
         }
 
-        let n_full = (0..cfg.n_layers).filter(|&il| !cfg.is_linear(il)).count()
+        // Считаем по **загруженным** слоям, а не по формуле: `load_layer` уже
+        // решил тип по наличию тензоров в файле, и состояния обязаны идти в
+        // том же порядке, иначе слоты разъезжаются.
+        let n_full = layers
+            .iter()
+            .filter(|l| matches!(l.attn, Attn::Full(_)))
+            .count()
             + usize::from(mtp.is_some());
         // Внимание на карте: KV-кэш в VRAM. Не получилось — считаем на хосте,
         // как раньше (никакой тихой подмены: `gpu_attn` — это правда).
@@ -646,8 +707,9 @@ impl HybridModel {
         } else {
             n_full.max(1) * cfg.ctx * cfg.kv_dim()
         };
-        let delta = (0..cfg.n_layers)
-            .filter(|&il| cfg.is_linear(il))
+        let delta = layers
+            .iter()
+            .filter(|l| matches!(l.attn, Attn::Linear(_)))
             .map(|_| DeltaState::new(&cfg.delta))
             .collect();
 
@@ -676,7 +738,10 @@ impl HybridModel {
 
     /// Сколько KV-слотов (слоёв с полным вниманием + MTP-блок).
     pub fn n_kv_slots(&self) -> usize {
-        (0..self.cfg.n_layers).filter(|&il| !self.cfg.is_linear(il)).count()
+        self.layers
+            .iter()
+            .filter(|l| matches!(l.attn, Attn::Full(_)))
+            .count()
             + usize::from(self.mtp.is_some())
     }
 
@@ -1157,5 +1222,35 @@ mod tests {
         let p = vec![0.0f32; 4];
         let (_, w) = top_k_weights(&p, 2, 1.0);
         assert!(w.iter().all(|v| v.is_finite()), "{w:?}");
+    }
+
+    /// Без массива в шапке тип слоя берётся из формулы: «каждый N-й полный»,
+    /// MTP-блоки (il >= n_layers) всегда полные.
+    #[test]
+    fn layer_kind_falls_back_to_interval() {
+        let lin = |il| is_linear_at(None, 4, 40, il);
+        assert!(lin(0) && lin(1) && lin(2));
+        assert!(!lin(3), "слой 3 — первый полный");
+        assert!(lin(4));
+        assert!(!lin(40), "MTP-блок всегда полный");
+        assert!(!lin(999));
+    }
+
+    /// Массив `attention.recurrent_layers` из шапки главнее формулы — так
+    /// делает llama.cpp (`get_key_or_arr` до расчёта по интервалу). Модель с
+    /// другим раскладом слоёв не должна разъезжаться по номерам состояний.
+    #[test]
+    fn layer_kind_prefers_recurrent_layers_array() {
+        let mut rec = vec![true; 41];
+        rec[0] = false; // слой 0 полный — формула этого не предскажет
+        let r = Some(rec.as_slice());
+        assert!(!is_linear_at(r, 4, 40, 0));
+        assert!(is_linear_at(r, 4, 40, 1));
+        assert!(is_linear_at(r, 4, 40, 3), "формула тут дала бы полный");
+        assert!(!is_linear_at(r, 4, 40, 40), "MTP за пределами n_layers");
+        // массив короче числа слоёв — добираем формулой
+        let short = Some([true, true, true].as_slice());
+        assert!(is_linear_at(short, 4, 40, 2));
+        assert!(!is_linear_at(short, 4, 40, 3));
     }
 }
