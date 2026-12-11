@@ -79,6 +79,22 @@ MODELS_DIR=/home/admin/models docker compose up -d --force-recreate
 docker exec fulcrum fulcrum devices
 ```
 
+Одна команда на всё (работает из любого каталога): собирает образ, пересоздаёт
+контейнер и прогоняет `doctor`, `bench --rocblas`, `bench --quant all`,
+`bench --pcie`, а если передать путь к модели — ещё и профиль с проверкой
+`rocBLAS`:
+
+```bash
+./scripts/gpu-check.sh                                    # сборка + замеры
+./scripts/gpu-check.sh /home/admin/models/model.gguf       # плюс профиль на модели
+```
+
+**Пути.** Проект и модели лежат на хосте (`/home/admin/projects/fulcrum`,
+`/home/admin/models`), но всё, что запущено **в контейнере**, видит модели только
+как `/models`: `fulcrum generate /home/admin/models/x.gguf` внутри контейнера
+упадёт — правильный путь `/models/x.gguf`. `gpu-check.sh` переводит одно в
+другое сам.
+
 Дальше — сборка и установка одной командой из корня репозитория:
 
 ```bash
