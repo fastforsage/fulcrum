@@ -113,12 +113,18 @@ fn mib(bytes: u64) -> String {
     format!("{:.0} МиБ", bytes as f64 / (1024.0 * 1024.0))
 }
 
-/// Размер в удобных единицах: модель на 20 ГБ не должна выглядеть «0.0 ГиБ».
+/// Размер в удобных единицах: модель на 20 ГБ не должна выглядеть «0.0 ГиБ»,
+/// а 34-килобайтное ядро — «0 МиБ» (именно так `doctor` и показывал `.hsaco`).
 fn size(bytes: u64) -> String {
+    const KIB: u64 = 1 << 10;
     if bytes >= 1 << 30 {
         gib(bytes)
-    } else {
+    } else if bytes >= 1 << 20 {
         mib(bytes)
+    } else if bytes >= KIB {
+        format!("{:.0} КиБ", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} Б")
     }
 }
 
@@ -322,7 +328,7 @@ pub fn hsaco_check(path: &Path) -> Check {
         "архитектура не распознана"
     };
     if arch == "gfx906" {
-        Check::ok("hsaco", format!("{} · {} · {arch}", path.display(), mib(bytes.len() as u64)))
+        Check::ok("hsaco", format!("{} · {} · {arch}", path.display(), size(bytes.len() as u64)))
     } else {
         Check::warn(
             "hsaco",
@@ -685,6 +691,15 @@ mod tests {
         let bad = hsaco_check(&d.join("bad.hsaco"));
         assert_eq!(bad.level, Level::Warn);
         assert!(bad.detail.contains("gfx1030"), "{}", bad.detail);
+    }
+
+    #[test]
+    fn size_of_a_kernel_is_not_zero() {
+        // `.hsaco` — десятки килобайт; в МиБ с одним знаком он печатался «0 МиБ».
+        assert_eq!(size(34 * 1024), "34 КиБ");
+        assert_eq!(size(512), "512 Б");
+        assert_eq!(size(3 << 20), "3 МиБ");
+        assert_eq!(size(2 << 30), "2.0 ГиБ");
     }
 
     #[test]

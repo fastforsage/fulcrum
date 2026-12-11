@@ -1285,9 +1285,11 @@ fn generate_loop(
     // «считает» не отличить. Заодно видно, осели веса в VRAM или стримятся.
     let prefill_s = t_prefill.elapsed().as_secs_f32();
     if let Some(st) = model.backend_stats() {
-        eprintln!("префилл: {} токенов за {prefill_s:.1} c · {st}", ids.len());
+        // `\n` — потому что промпт выше печатается в stdout без перевода строки:
+        // без него в терминале выходило «Расскажи про Венерупрефилл: …».
+        eprintln!("\nпрефилл: {} токенов за {prefill_s:.1} c · {st}", ids.len());
     } else {
-        eprintln!("префилл: {} токенов за {prefill_s:.1} c", ids.len());
+        eprintln!("\nпрефилл: {} токенов за {prefill_s:.1} c", ids.len());
     }
     let mut slow = 0usize;
 

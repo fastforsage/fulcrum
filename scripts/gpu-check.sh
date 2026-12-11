@@ -100,9 +100,6 @@ if [ "$BUILD" = 1 ]; then
 else
     echo "  пропуск сборки (--no-build)"
 fi
-STAMP="$($D exec "$CONTAINER" printenv FULCRUM_BUILD 2>/dev/null || true)"
-[ -n "$STAMP" ] && echo "  FULCRUM_BUILD в контейнере: $STAMP"
-
 step "2. перезапуск контейнера"
 try "compose up -d --force-recreate" \
     bash -c "cd '$PROJ' && MODELS_DIR='$MODELS' $DC up -d --force-recreate"
@@ -121,6 +118,19 @@ case "$health" in
     missing) bad "контейнера $CONTAINER нет — смотрите compose up выше" ;;
     *) bad "контейнер в состоянии $health (docker logs $CONTAINER)" ;;
 esac
+
+# Отметку сборки читаем ПОСЛЕ пересоздания: раньше проверка стояла до
+# `compose up` и показывала FULCRUM_BUILD прошлого контейнера («local» при
+# только что собранном образе).
+STAMP="$($D exec "$CONTAINER" printenv FULCRUM_BUILD 2>/dev/null || true)"
+SHA="$(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+if [ -z "$STAMP" ]; then
+    bad "в контейнере нет FULCRUM_BUILD — образ собран не через build-image.sh"
+elif [ "$STAMP" = "$SHA" ]; then
+    ok "образ из этого коммита: FULCRUM_BUILD=$STAMP"
+else
+    bad "образ от $STAMP, а репозиторий на $SHA — контейнер гоняет старый бинарь"
+fi
 
 # ---------- 3. железо ----------
 step "3. doctor: карта, rocBLAS, hsaco"
@@ -145,7 +155,9 @@ fi
 step "5. квант: int8 против float (то, чем модель считает)"
 try "bench --quant all" \
     $D exec "$CONTAINER" fulcrum bench --quant all --size 4096
-grep -E 'Q4_K|Кв|мкс' /tmp/fulcrum-check.log 2>/dev/null | head -6 | sed 's/^/  /'
+# Печатаем лог целиком: фильтр по 'Q4_K' отбрасывал строки Q5_K/Q6_K/IQ4_XS,
+# и «все форматы» выглядели как один.
+sed 's/^/  /' /tmp/fulcrum-check.log 2>/dev/null
 
 step "6. PCIe"
 try "bench --pcie --size 128" \
