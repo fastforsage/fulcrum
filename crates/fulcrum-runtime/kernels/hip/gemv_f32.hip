@@ -616,19 +616,24 @@ __device__ __forceinline__ float q6k_i8_row_dot(const unsigned char *__restrict_
         for (int h = 0; h < 2; ++h) {
             const unsigned char *ql = blk + h * 64 + ql_off + 4 * t;
             const unsigned char *qh = blk + 128 + h * 32 + 4 * t;
-            int codes = 0;
+            // Накопитель — `unsigned`: `q - 32` бывает отрицательным, и
+            // `((q-32) & 0xFF) << 24` как знаковый `int` — переполнение, то есть
+            // UB. На g++ (тест `hip-kernel-i8.sh`) это работало, на clang под
+            // gfx906 — нет: ровно Q6_K и IQ4_XS (единственные два формата с
+            // отрицательными кодами) расходились с float-путём на карте.
+            unsigned int codes = 0;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int nib = high ? (int)(ql[i] >> 4) : (int)(ql[i] & 0x0F);
                 const int q = nib | (((int)(qh[i] >> shift) & 3) << 4);
-                codes |= ((q - 32) & 0xFF) << (8 * i);
+                codes |= ((unsigned int)(q - 32) & 0xFFu) << (8 * i);
             }
             const int idx = b * QK_K + h * 128 + c * 32 + 4 * t;
             const int qq = *(const int *)(qa + idx);
             // шкала веса — на 16 значений, то есть две на кусок
             const int sci = h * 8 + 2 * c + (t >> 2);
             const int ai = b * 8 + h * 4 + c;
-            acc += d * (float)sc[sci] * xd[ai] * (float)dot4_i8(codes, qq, 0);
+            acc += d * (float)sc[sci] * xd[ai] * (float)dot4_i8((int)codes, qq, 0);
         }
     }
     return acc;
@@ -664,16 +669,20 @@ __device__ __forceinline__ float iq4xs_i8_row_dot(const unsigned char *__restric
         const int hi = (int)((sh >> (2 * sb)) & 3);
         const float dl = d * (float)((lo | (hi << 4)) - 32);
 
-        int cl = 0, ch = 0;
+        // Таблица IQ4_NL уходит в отрицательные значения (−127…113), поэтому
+        // байты собираются в `unsigned`: `<< 24` у байта со старшим битом — это
+        // переполнение знакового `int`, то есть UB (см. комментарий в Q6_K).
+        unsigned int cl = 0, ch = 0;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            cl |= (((int)KV[p[i] & 0x0F]) & 0xFF) << (8 * i);
-            ch |= (((int)KV[p[i] >> 4]) & 0xFF) << (8 * i);
+            cl |= ((unsigned int)(int)KV[p[i] & 0x0F] & 0xFFu) << (8 * i);
+            ch |= ((unsigned int)(int)KV[p[i] >> 4] & 0xFFu) << (8 * i);
         }
         const int base = b * QK_K + sb * 32 + 4 * t;
         const int qlo = *(const int *)(qa + base);
         const int qhi = *(const int *)(qa + base + 16);
-        acc += dl * xd[b * 8 + sb] * (float)(dot4_i8(cl, qlo, 0) + dot4_i8(ch, qhi, 0));
+        acc += dl * xd[b * 8 + sb] *
+               (float)(dot4_i8((int)cl, qlo, 0) + dot4_i8((int)ch, qhi, 0));
     }
     return acc;
 }

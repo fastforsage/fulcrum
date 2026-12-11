@@ -893,7 +893,10 @@ fn hip_int8_matches_float_for_every_format() {
             let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
             let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
                 .unwrap()
-                .with_gemv_int8(int8);
+                .with_gemv_int8(int8)
+                // на заглушке `dp4a` считается переносимым кодом и сходится на
+                // всех четырёх форматах; на карте Q6_K/IQ4_XS пока выключены
+                .with_gemv_int8_all_formats(int8);
             let mut y = vec![0f32; n_out];
             backend.gemv(&g, &mut y).unwrap();
             y

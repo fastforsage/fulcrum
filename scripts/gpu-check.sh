@@ -128,8 +128,11 @@ if [ -z "$STAMP" ]; then
     bad "в контейнере нет FULCRUM_BUILD — образ собран не через build-image.sh"
 elif [ "$STAMP" = "$SHA" ]; then
     ok "образ из этого коммита: FULCRUM_BUILD=$STAMP"
-else
+elif [ "$BUILD" = 1 ]; then
     bad "образ от $STAMP, а репозиторий на $SHA — контейнер гоняет старый бинарь"
+else
+    # с --no-build образ и не должен обновиться: это не ошибка, а факт
+    echo "  ⚠️  образ от $STAMP, репозиторий на $SHA (--no-build: пересборки не было)"
 fi
 
 # ---------- 3. железо ----------
@@ -158,6 +161,12 @@ try "bench --quant all" \
 # Печатаем лог целиком: фильтр по 'Q4_K' отбрасывал строки Q5_K/Q6_K/IQ4_XS,
 # и «все форматы» выглядели как один.
 sed 's/^/  /' /tmp/fulcrum-check.log 2>/dev/null
+# Код возврата bench не отражает «числа сошлись», а расхождение — это именно
+# то, ради чего замер и делается: на живой карте Q6_K и IQ4_XS разошлись на
+# 7.0 и 4.5, а шаг при этом зеленел.
+if grep -q 'расходятся' /tmp/fulcrum-check.log 2>/dev/null; then
+    bad "bench --quant: числа расходятся с CPU (см. строки выше)"
+fi
 
 step "6. PCIe"
 try "bench --pcie --size 128" \

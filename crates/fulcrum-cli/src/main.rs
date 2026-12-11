@@ -747,6 +747,20 @@ fn bench_quant(
                         "ok".to_string()
                     }
                 } else {
+                    // Первые разошедшиеся строки — в stderr: по индексам видно,
+                    // где кончается «правильная» часть (периодичность блока,
+                    // строки или куска), и не нужно гадать по одному числу.
+                    let mut rows: Vec<String> = Vec::new();
+                    for i in 0..n_out {
+                        if rows.len() >= 5 {
+                            break;
+                        }
+                        let rel = (yc[i] - y[i]).abs() / yc[i].abs().max(1.0);
+                        if rel > tol {
+                            rows.push(format!("{i}: gpu {:.5} · cpu {:.5} · {rel:.1e}", y[i], yc[i]));
+                        }
+                    }
+                    eprintln!("  {name}: расходятся строки — {}", rows.join(" · "));
                     format!("{bad} строк расходятся (макс. откл. {worst:.1e})")
                 }
             }

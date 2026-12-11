@@ -616,6 +616,9 @@ pub struct HipBackend {
     kernel_i8_set: Option<Kernel>,
     /// Включён ли int8-путь активаций (`FULCRUM_GEMV_INT8`, по умолчанию да).
     int8: bool,
+    /// Разрешить int8 и для форматов, которые на карте расходятся с float
+    /// (`FULCRUM_GEMV_INT8_FORCE=1`): Q6_K и IQ4_XS.
+    i8_force: bool,
     /// rocBLAS, если библиотека нашлась: считает плотные f32-GEMV. Блочно-
     /// квантованные веса он не умеет — у него нет построчных шкал, поэтому
     /// этот путь трогает только `!quant`.
@@ -680,6 +683,15 @@ impl HipBackend {
             .map(|v| v != "0" && v != "false" && v != "no")
             .unwrap_or(true)
             && kernel_i8.is_some();
+        // Q6_K и IQ4_XS в int8-ядро по умолчанию **не** идут: на живой
+        // Radeon Pro VII `bench --quant all` показал у них 321 и 261 строку из
+        // 4096 с расхождением до 7× и 4.5×, хотя на заглушке (g++) те же ядра
+        // сходятся. Пока причина не найдена, честнее считать их float-ядром
+        // (оно сверено с CPU), чем быстро и неверно. Этот флаг — чтобы
+        // воспроизвести расхождение и чтобы тесты на заглушке видели int8.
+        let i8_force = std::env::var("FULCRUM_GEMV_INT8_FORCE")
+            .map(|v| v != "0" && v != "false" && v != "no")
+            .unwrap_or(false);
         let budget = match std::env::var("FULCRUM_VRAM_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -733,6 +745,7 @@ impl HipBackend {
             kernel_attn,
             kv: Mutex::new(None),
             int8,
+            i8_force,
             rocblas,
             rocblas_note,
             lds,
@@ -760,6 +773,19 @@ impl HipBackend {
     pub fn with_gemv_int8(mut self, on: bool) -> HipBackend {
         self.int8 = on && self.kernel_i8.is_some();
         self
+    }
+
+    /// Разрешить int8 и для Q6_K/IQ4_XS. Нужен тестам на заглушке (`dp4a`
+    /// там считается переносимым кодом и сходится) — на карте эти два формата
+    /// пока выключены, см. [`i8_formats`].
+    pub fn with_gemv_int8_all_formats(mut self, on: bool) -> HipBackend {
+        self.i8_force = on;
+        self
+    }
+
+    /// Идёт ли этот формат в целочисленное ядро у этого бэкенда.
+    fn i8_for(&self, dtype: DType) -> bool {
+        self.int8 && i8_formats(dtype, self.i8_force)
     }
 
     /// Включить/выключить rocBLAS для A/B (`FULCRUM_ROCBLAS=0` делает то же из
@@ -1449,10 +1475,28 @@ pub fn pack_q8_1(x: &[f32]) -> Vec<u8> {
 /// сюда не входит: у него шкала на 32 значения и 8-битный код, то есть int8
 /// ничего не экономит — он уже int8.
 pub fn i8_supported(dtype: DType) -> bool {
-    matches!(
-        dtype,
-        DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::IQ4_XS
-    )
+    let force = std::env::var("FULCRUM_GEMV_INT8_FORCE")
+        .map(|v| v != "0" && v != "false" && v != "no")
+        .unwrap_or(false);
+    i8_formats(dtype, force)
+}
+
+/// Какие форматы доверены int8-ядру (`dp4a`).
+///
+/// `force` — из `FULCRUM_GEMV_INT8_FORCE=1`. Q6_K и IQ4_XS выключены по
+/// умолчанию, потому что **на карте** они расходятся с float-путём:
+/// `bench --quant all` на Radeon Pro VII (rocBLAS 5.7, HIP 7.16) дал
+/// `Q6_K 321 строк расходятся (макс. откл. 7.0)` и
+/// `IQ4_XS 261 строк расходятся (макс. откл. 4.5)`, тогда как Q4_K и Q5_K
+/// держатся 6.5e-4 и 5.3e-4. На заглушке и в `scripts/tests/hip-kernel-i8.sh`
+/// (g++) все четыре формата сходятся, то есть дело не в раскладке, а в чём-то,
+/// что проявляется только в коде, собранном hipcc.
+pub fn i8_formats(dtype: DType, force: bool) -> bool {
+    match dtype {
+        DType::Q4_K | DType::Q5_K => true,
+        DType::Q6_K | DType::IQ4_XS => force,
+        _ => false,
+    }
 }
 
 /// Сколько значений в блоке у форматов, которые разбирает `gemv_quant`.
@@ -1758,7 +1802,7 @@ impl Backend for HipBackend {
         // пакет — тоже (ядро различает формат по `dtype`, поэтому один запуск
         // может обслужить только матрицы одного формата — это уже проверено
         // выше через `uniform`).
-        if self.int8 && i8_supported(first.dtype) && in_dim % 256 == 0 {
+        if self.i8_for(first.dtype) && in_dim % 256 == 0 {
             if let Some(kern) = &self.kernel_i8_set {
                 for chunk in jobs.chunks_mut(MAX_SET) {
                     self.run_set(kern, chunk, in_dim, false, true)?;
@@ -1800,7 +1844,7 @@ impl Backend for HipBackend {
         // 4–6-битные, поэтому самое дорогое в этом ядре — поток x; в int8 его
         // вчетверо меньше, а умножение со сложением считает одна инструкция на
         // четыре значения.
-        if self.int8 && i8_supported(g.dtype) && g.in_dim() % 256 == 0 {
+        if self.i8_for(g.dtype) && g.in_dim() % 256 == 0 {
             if let Some(kern) = &self.kernel_i8 {
                 return self.run_gemv(kern, 0, g, y, true, true);
             }
@@ -2063,6 +2107,22 @@ mod tests {
         // библиотеки нет — про неё и не вспоминаем
         let off = Stats { rocblas_on: false, ..Stats::default() };
         assert!(!off.line().contains("rocBLAS"), "{}", off.line());
+    }
+
+    #[test]
+    fn int8_is_only_for_formats_that_agree_on_hardware() {
+        // Q4_K и Q5_K сверены на карте (`bench --quant all`): 6.5e-4 и 5.3e-4.
+        assert!(i8_formats(DType::Q4_K, false));
+        assert!(i8_formats(DType::Q5_K, false));
+        // Q6_K и IQ4_XS расходятся — до выяснения идут float-ядром.
+        assert!(!i8_formats(DType::Q6_K, false));
+        assert!(!i8_formats(DType::IQ4_XS, false));
+        // FULCRUM_GEMV_INT8_FORCE=1 — способ воспроизвести расхождение.
+        assert!(i8_formats(DType::Q6_K, true));
+        assert!(i8_formats(DType::IQ4_XS, true));
+        // Чужие форматы в int8-ядро не попадали и не попадают.
+        assert!(!i8_formats(DType::F32, true));
+        assert!(!i8_formats(DType::Q8_0, true));
     }
 
     #[test]
