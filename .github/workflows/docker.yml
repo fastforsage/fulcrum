@@ -53,9 +53,26 @@ jobs:
 
       # Собирается — не значит запускается: контейнер стартует, отвечает /health,
       # отдаёт страницу и корректно ругается на отсутствующий GGUF.
+      #
+      # Стадия собрана на debian:12-slim, ROCm в ней нет по замыслу, а образ
+      # объявляет FULCRUM_REQUIRE_GPU=1. Поэтому первый запуск — проверка того,
+      # что защита срабатывает (сервер обязан отказаться стартовать, а не тихо
+      # считать на CPU), а обвязку контейнера проверяем со снятым требованием.
       - name: "smoke: контейнер стартует и отвечает"
         run: |
-          docker run -d --name fulcrum-smoke -p 8090:8090 fulcrum:gfx906-ci serve 0.0.0.0:8090
+          if docker run --rm fulcrum:gfx906-ci serve > /tmp/nogpu.log 2>&1; then
+            echo "без ROCm сервер стартовал — FULCRUM_REQUIRE_GPU не работает" >&2
+            cat /tmp/nogpu.log >&2; exit 1
+          fi
+          cat /tmp/nogpu.log
+          grep -q 'GPU обязателен' /tmp/nogpu.log \
+            || { echo "ожидали отказ с причиной «GPU обязателен»" >&2; exit 1; }
+          grep -q 'FULCRUM_HIP_LIB' /tmp/nogpu.log \
+            || { echo "в отказе нет подсказки FULCRUM_HIP_LIB" >&2; exit 1; }
+
+          docker run -d --name fulcrum-smoke -p 8090:8090 \
+            -e FULCRUM_REQUIRE_GPU=0 -e FULCRUM_BACKEND=cpu \
+            fulcrum:gfx906-ci serve 0.0.0.0:8090
           trap 'docker logs fulcrum-smoke || true; docker rm -f fulcrum-smoke || true' EXIT
 
           for i in $(seq 1 30); do
@@ -69,6 +86,11 @@ jobs:
           curl -fsS http://127.0.0.1:8090/api/stats | grep -q '"cpu"'
           curl -fsS http://127.0.0.1:8090/ | grep -q '<!doctype html>'
           docker exec fulcrum-smoke fulcrum --help | grep -q 'usage: fulcrum inspect'
+
+          # «Пересобрался ли образ» — не догадка: хеш из --build-arg GIT_SHA=ci
+          # печатается в логе старта.
+          docker logs fulcrum-smoke 2>&1 | grep -q '0\.1\.0+ci' \
+            || { echo "в логе нет отпечатка сборки (+ci)" >&2; exit 1; }
 
           if docker run --rm fulcrum:gfx906-ci inspect /nonexistent.gguf; then
             echo "inspect на отсутствующем файле должен возвращать 1" >&2

@@ -113,12 +113,18 @@ fn mib(bytes: u64) -> String {
     format!("{:.0} МиБ", bytes as f64 / (1024.0 * 1024.0))
 }
 
-/// Размер в удобных единицах: модель на 20 ГБ не должна выглядеть «0.0 ГиБ».
+/// Размер в удобных единицах: модель на 20 ГБ не должна выглядеть «0.0 ГиБ»,
+/// а 34-килобайтное ядро — «0 МиБ» (именно так `doctor` и показывал `.hsaco`).
 fn size(bytes: u64) -> String {
+    const KIB: u64 = 1 << 10;
     if bytes >= 1 << 30 {
         gib(bytes)
-    } else {
+    } else if bytes >= 1 << 20 {
         mib(bytes)
+    } else if bytes >= KIB {
+        format!("{:.0} КиБ", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} Б")
     }
 }
 
@@ -276,6 +282,29 @@ pub fn hip_check() -> Check {
     }
 }
 
+/// rocBLAS — необязательный ускоритель **плотных f32** GEMV.
+///
+/// Поэтому «нет rocBLAS» — предупреждение, а не ошибка: квантованные веса
+/// (IQ4_XS/Q4_K/Q6_K) всё равно считают наши `dp4a`-ядра, у rocBLAS нет шкал на
+/// блок. Если же он есть, плотный путь идёт через него.
+pub fn rocblas_check() -> Check {
+    match fulcrum_hip::rocblas::Rocblas::load() {
+        Ok(rb) => Check::ok(
+            "rocBLAS",
+            format!(
+                "{} · {} (пойдёт на плотные f32; квантованные — мимо: нет шкал на блок)",
+                rb.lib(),
+                rb.version().unwrap_or_else(|| "версия не сообщается".into())
+            ),
+        ),
+        Err(e) => Check::warn(
+            "rocBLAS",
+            "не найден — плотные f32 считает наше ядро (медленнее), квантованные это не задевает",
+            format!("{}. Выключить принудительно: `FULCRUM_ROCBLAS=0`", e.trim_end_matches('.')),
+        ),
+    }
+}
+
 /// Ядро `gemv` для gfx906: есть ли `.hsaco` и та ли это архитектура.
 pub fn hsaco_check(path: &Path) -> Check {
     let bytes = match std::fs::read(path) {
@@ -299,7 +328,7 @@ pub fn hsaco_check(path: &Path) -> Check {
         "архитектура не распознана"
     };
     if arch == "gfx906" {
-        Check::ok("hsaco", format!("{} · {} · {arch}", path.display(), mib(bytes.len() as u64)))
+        Check::ok("hsaco", format!("{} · {} · {arch}", path.display(), size(bytes.len() as u64)))
     } else {
         Check::warn(
             "hsaco",
@@ -502,6 +531,7 @@ pub fn run_checks() -> Vec<Check> {
         gpu_check(&cards),
         devices_check(Path::new("/dev/kfd"), Path::new("/dev/dri")),
         hip_check(),
+        rocblas_check(),
         hsaco_check(&hsaco_path()),
         mlock_check(limit, locked, err.as_deref()),
         ram_check(
@@ -661,6 +691,15 @@ mod tests {
         let bad = hsaco_check(&d.join("bad.hsaco"));
         assert_eq!(bad.level, Level::Warn);
         assert!(bad.detail.contains("gfx1030"), "{}", bad.detail);
+    }
+
+    #[test]
+    fn size_of_a_kernel_is_not_zero() {
+        // `.hsaco` — десятки килобайт; в МиБ с одним знаком он печатался «0 МиБ».
+        assert_eq!(size(34 * 1024), "34 КиБ");
+        assert_eq!(size(512), "512 Б");
+        assert_eq!(size(3 << 20), "3 МиБ");
+        assert_eq!(size(2 << 30), "2.0 ГиБ");
     }
 
     #[test]

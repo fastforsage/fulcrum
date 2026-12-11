@@ -106,6 +106,12 @@ pub trait Backend: Send + Sync {
         0
     }
 
+    /// Сколько байт вообще разрешено занять кэшу весов (CPU — 0, «без лимита
+    /// не бывает»: у GPU это VRAM минус KV).
+    fn vram_budget(&self) -> usize {
+        0
+    }
+
     /// Сколько потоков/ядер занято (CPU) или 0 (у GPU свой планировщик).
     fn threads(&self) -> usize {
         0

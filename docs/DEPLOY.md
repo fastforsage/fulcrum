@@ -159,6 +159,8 @@ docker exec fulcrum fulcrum inspect /models/model.gguf --check
 | `Permission denied` на `/dev/kfd` | нет прав на устройство | `--group-add video --group-add render`; проверить `ls -l /dev/kfd` |
 | OOM-killer убивает контейнер | модель не влезает в RAM (файл в mmap, но страницы всё равно занимают кэш) | взять квант поменьше (`IQ4_XS`/`Q4_K`), увеличить память хоста |
 | `read_only` + ROCm: «cannot create cache» | ROCm пишет в `$HOME` | `-e HOME=/tmp` и `--tmpfs /tmp` |
+| `fulcrum generate /home/admin/models/x.gguf` → «файла нет по этому пути» | путь **хоста** внутри контейнера не существует: смонтированный каталог виден как `/models` | `docker exec fulcrum fulcrum generate /models/x.gguf …`; либо `./scripts/gpu-check.sh /home/admin/models/x.gguf` — переведёт путь сам |
+| «команды из инструкции не работают: `cd ~/fulcrum` — нет такого каталога» | клон лежит не в `~`, а, например, в `/home/admin/projects/fulcrum` | `cd /home/admin/projects/fulcrum`; а лучше `./scripts/gpu-check.sh` — он считает корень от собственного расположения и `.env` рядом с `docker-compose.yml` |
 | очень медленно | веса не влезли в VRAM и едут по PCIe каждый токен | поднять `VRAM_MB` до свободной минус ~1 ГиБ; в `generate` это видно по `staging` и строке «токен N: … мс» |
 
 Если ничего не помогло — приложите к issue вывод `docker logs`, `fulcrum devices`
