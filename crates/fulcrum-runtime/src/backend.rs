@@ -282,7 +282,10 @@ impl Backend for CpuBackend {
             first += n;
         }
         crate::pool::global().run(batch);
-        match errs.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        // Ошибку забираем отдельным оператором: `match` на временной защите
+        // мьютекса продлевал бы заимствование до конца блока (E0597).
+        let failed = errs.lock().unwrap_or_else(|p| p.into_inner()).take();
+        match failed {
             Some((_, e)) => Err(format!("{}: {e}", g.name)),
             None => Ok(()),
         }
@@ -387,7 +390,8 @@ impl Backend for CpuBackend {
             start = end;
         }
         crate::pool::global().run(batch);
-        match errs.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let failed = errs.lock().unwrap_or_else(|p| p.into_inner()).take();
+        match failed {
             Some((idx, e)) => Err(format!("{}: {e}", jobs[idx].g.name)),
             None => Ok(()),
         }
