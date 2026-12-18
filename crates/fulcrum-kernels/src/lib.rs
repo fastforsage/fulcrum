@@ -5,6 +5,7 @@
 //! сверяются с аналитическими значениями и независимым ijk-пересчётом.
 
 pub mod quant;
+pub mod simd;
 mod iq2xxs_tables;
 #[cfg(test)]
 mod tables_tests;

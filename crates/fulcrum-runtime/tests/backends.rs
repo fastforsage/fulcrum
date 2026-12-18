@@ -1074,3 +1074,88 @@ fn quantized_model_reports_rocblas_has_nothing_to_do() {
         "профиль молчит про неиспользованный rocBLAS: {line}"
     );
 }
+
+/// Векторное ядро (`dot_row`) против независимого эталона: строки пишут те же
+/// упаковщики, что в ggml-тестах, а сумма считается в f64 по `dequant`-значениям.
+/// Так ловится не «вектор согласился со скаляром», а ошибка чтения раскладки.
+#[test]
+fn simd_dot_matches_independent_f64_reference() {
+    let vals: Vec<f32> = (0..256)
+        .map(|i| (((i as f32) * 0.37).sin().abs() * 20.0).round())
+        .collect();
+    let x: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.031).cos()).collect();
+    let cases = [
+        (DType::Q4_K, q4_k_row(&vals)),
+        (DType::Q5_K, q5_k_row(&vals)),
+        (DType::Q6_K, q6_k_row(&vals)),
+        (DType::Q8_0, q8_0_row(&vals)),
+    ];
+    for (dtype, row) in cases {
+        let mut deq = vec![0f32; 256];
+        fulcrum_kernels::quant::dequant_row_by_id(dtype as u32, &row, &mut deq).unwrap();
+        let want: f64 = deq.iter().zip(&x).map(|(w, xi)| *w as f64 * *xi as f64).sum();
+        let got = fulcrum_kernels::simd::dot_row(dtype, &row, &x).unwrap();
+        let diff = (got as f64 - want).abs() / want.abs().max(1e-9);
+        assert!(diff < 1e-5, "{dtype:?}: {got} против {want} (отн. {diff})");
+    }
+}
+
+/// Пакет GEMV на CPU делит **задания** между потоками пула, а не сумму внутри
+/// строки. Числа обязаны совпасть с поштучным запуском бит-в-бит.
+#[test]
+fn cpu_gemv_many_matches_one_by_one_bitwise() {
+    use fulcrum_runtime::backend::GemvJob;
+
+    let in_dim = 256usize;
+    let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32 + 1.0) * 0.19).sin()).collect();
+    let mats: Vec<Vec<u8>> = (0..12usize)
+        .map(|m| {
+            let mut buf = Vec::new();
+            for r in 0..1 + m % 5 {
+                let vals: Vec<f32> = (0..in_dim)
+                    .map(|i| (((i + r * 7 + m * 3) as f32) * 0.23).sin().abs() * 15.0)
+                    .collect();
+                buf.extend_from_slice(&q4_k_row(&vals));
+            }
+            buf
+        })
+        .collect();
+    let heights: Vec<usize> = (0..mats.len()).map(|m| 1 + m % 5).collect();
+
+    let single = CpuBackend::with_threads(1);
+    let mut one: Vec<Vec<f32>> = heights.iter().map(|&n| vec![0f32; n]).collect();
+    for (i, y) in one.iter_mut().enumerate() {
+        let g = Gemv {
+            name: "w",
+            dtype: DType::Q4_K,
+            rows: &mats[i],
+            row_bytes: 144,
+            n_out: heights[i],
+            x: &x,
+        };
+        single.gemv(&g, y).unwrap();
+    }
+
+    let mut batched: Vec<Vec<f32>> = heights.iter().map(|&n| vec![0f32; n]).collect();
+    {
+        let mut jobs: Vec<GemvJob<'_>> = batched
+            .iter_mut()
+            .enumerate()
+            .map(|(i, y)| {
+                GemvJob::new(
+                    Gemv {
+                        name: "w",
+                        dtype: DType::Q4_K,
+                        rows: &mats[i],
+                        row_bytes: 144,
+                        n_out: heights[i],
+                        x: &x,
+                    },
+                    y,
+                )
+            })
+            .collect();
+        CpuBackend::with_threads(8).gemv_many(&mut jobs).unwrap();
+    }
+    assert_eq!(one, batched, "пакет на пуле разошёлся с поштучным запуском");
+}

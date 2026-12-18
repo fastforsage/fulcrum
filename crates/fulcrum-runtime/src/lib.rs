@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod contract;
 pub mod mlock;
+pub mod pool;
 pub mod sysinfo;
 pub mod plan;
 pub mod hip;
