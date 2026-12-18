@@ -152,18 +152,23 @@ mod x86 {
         acc
     }
 
-    /// Старший бит кванта Q5_K: у пары под-блоков `t` он лежит в бите `2t`
-    /// каждого байта `qh`. Шифт 16-битными словами «загрязняет» старшие биты
-    /// байта — маска `1` это снимает, ровно как в ggml.
+    /// Старший бит кванта Q5_K: у пары под-блоков `t` младший из пары берёт
+    /// бит `2t` каждого байта `qh`, старший — бит `2t+1` (так же двигаются
+    /// `u1`/`u2` в `dequant_q5_k`). Шифт 16-битными словами «загрязняет»
+    /// старшие биты байта — маска `1` это снимает, ровно как в ggml.
     #[target_feature(enable = "avx2")]
     #[target_feature(enable = "fma")]
-    unsafe fn q5_hi_bits(qh: __m128i, t: usize) -> __m128i {
+    unsafe fn q5_hi_bits(qh: __m128i, bit: usize) -> __m128i {
         let one = _mm_set1_epi8(1);
-        let sh = match t {
+        let sh = match bit {
             0 => qh,
-            1 => _mm_srli_epi16::<2>(qh),
-            2 => _mm_srli_epi16::<4>(qh),
-            _ => _mm_srli_epi16::<6>(qh),
+            1 => _mm_srli_epi16::<1>(qh),
+            2 => _mm_srli_epi16::<2>(qh),
+            3 => _mm_srli_epi16::<3>(qh),
+            4 => _mm_srli_epi16::<4>(qh),
+            5 => _mm_srli_epi16::<5>(qh),
+            6 => _mm_srli_epi16::<6>(qh),
+            _ => _mm_srli_epi16::<7>(qh),
         };
         _mm_slli_epi16::<4>(_mm_and_si128(sh, one))
     }
@@ -240,8 +245,10 @@ mod x86 {
                 let d1 = _mm256_set1_ps(d * sc);
                 let m1 = _mm256_set1_ps(dmin * m);
                 let t = i / 2;
-                let hi_lo = q5_hi_bits(qh_lo, t);
-                let hi_hi = q5_hi_bits(qh_hi, t);
+                // Чётный под-блок берёт бит `2t`, нечётный — `2t+1`.
+                let bit = if i % 2 == 1 { 2 * t + 1 } else { 2 * t };
+                let hi_lo = q5_hi_bits(qh_lo, bit);
+                let hi_hi = q5_hi_bits(qh_hi, bit);
                 let src = ql.as_ptr().add(t * 32);
                 for half in 0..2usize {
                     let hi = if half == 0 { hi_lo } else { hi_hi };
