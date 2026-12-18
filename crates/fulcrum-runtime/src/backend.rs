@@ -11,7 +11,6 @@
 
 use fulcrum_gguf::DType;
 
-use fulcrum_kernels::quant::QK_K;
 
 /// Один вызов GEMV: `y[r] = dot(rows[r], x)` для `r = 0..n_out`.
 ///
@@ -106,6 +105,12 @@ pub trait Backend: Send + Sync {
         0
     }
 
+    /// Сколько байт вообще разрешено занять кэшу весов (CPU — 0, «без лимита
+    /// не бывает»: у GPU это VRAM минус KV).
+    fn vram_budget(&self) -> usize {
+        0
+    }
+
     /// Сколько потоков/ядер занято (CPU) или 0 (у GPU свой планировщик).
     fn threads(&self) -> usize {
         0
@@ -179,13 +184,14 @@ pub fn resolve_threads(requested: Option<usize>) -> usize {
         .unwrap_or_else(default_threads)
 }
 
-/// CPU-эталон: скалярный деквант строки + dot, ровно тот же порядок операций,
-/// что был до появления `trait Backend` (это важно: числа не должны меняться).
+/// CPU-бэкенд: деквант строки + dot. Числа задаёт `fulcrum_kernels::simd`
+/// (AVX2, если процессор умеет; иначе — прежний скалярный цикл).
 ///
-/// `threads > 1` делит **строки** матрицы между потоками. Каждая строка
-/// по-прежнему считается одним и тем же скалярным циклом `i = 0..n`, поэтому
-/// результат **бит-в-бит** совпадает с однопоточным — в отличие от SIMD, где
-/// меняется порядок суммирования.
+/// `threads > 1` делит **строки** матрицы между потоками, а не сумму внутри
+/// строки. Каждая строка считается одним и тем же ядром с одним и тем же
+/// порядком операций, поэтому результат **бит-в-бит** совпадает с
+/// однопоточным (тест `threads_do_not_change_numbers`). Потоки берутся из
+/// общего пула (`crate::pool`), а не создаются на вызов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuBackend {
     /// Сколько потоков использовать в GEMV (1 — последовательно).
@@ -234,62 +240,229 @@ impl Backend for CpuBackend {
         }
 
         let workers = self.workers(g.n_out);
-        if workers == 1 {
+        if workers == 1 || g.n_out * g.row_bytes < PARALLEL_MIN_BYTES {
             return rows_dot(g, &mut y[..g.n_out], 0);
         }
 
         // Делим строки, а не сумму внутри строки: арифметика каждой строки
         // остаётся прежней, поэтому результат бит-в-бит равен однопоточному
-        // (тест `threads_do_not_change_numbers`).
+        // (тест `threads_do_not_change_numbers`). Потоки берём из общего пула:
+        // `thread::spawn` на каждый вызов на MoE-модели стоил бы дороже работы.
         let per = g.n_out.div_ceil(workers);
-        std::thread::scope(|scope| -> Result<(), String> {
-            let mut handles = Vec::with_capacity(workers);
-            for (chunk_i, chunk) in y[..g.n_out].chunks_mut(per).enumerate() {
-                let first = chunk_i * per;
-                handles.push(scope.spawn(move || rows_dot(g, chunk, first)));
-            }
-            let mut first_err: Option<String> = None;
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        first_err.get_or_insert(e);
-                    }
-                    Err(_) => {
-                        first_err.get_or_insert_with(|| "поток GEMV упал (panic)".to_string());
-                    }
+        let rows = g.rows.as_ptr() as usize;
+        let x = g.x.as_ptr() as usize;
+        let x_len = g.in_dim();
+        let y_addr = y.as_mut_ptr() as usize;
+        let (row_bytes, dtype) = (g.row_bytes, g.dtype);
+        let errs: ErrSlot = Default::default();
+        let mut batch: Vec<crate::pool::Job> = Vec::with_capacity(workers);
+        let mut first = 0usize;
+        while first < g.n_out {
+            let n = per.min(g.n_out - first);
+            let slot = std::sync::Arc::clone(&errs);
+            batch.push(Box::new(move || {
+                // SAFETY: задания берут непересекающиеся диапазоны строк `y`,
+                // `x` общий только на чтение, всё живёт до возврата пула.
+                let r = unsafe {
+                    rows_dot_ptr(
+                        rows as *const u8,
+                        row_bytes,
+                        dtype,
+                        x as *const f32,
+                        x_len,
+                        (y_addr as *mut f32).add(first),
+                        n,
+                        first,
+                    )
+                };
+                if let Err(e) = r {
+                    note_err(&slot, first, e);
                 }
-            }
-            match first_err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
-        })
+            }));
+            first += n;
+        }
+        crate::pool::global().run(batch);
+        // Ошибку забираем отдельным оператором: `match` на временной защите
+        // мьютекса продлевал бы заимствование до конца блока (E0597).
+        let failed = errs.lock().unwrap_or_else(|p| p.into_inner()).take();
+        match failed {
+            Some((_, e)) => Err(format!("{}: {e}", g.name)),
+            None => Ok(()),
+        }
     }
 
     fn threads(&self) -> usize {
         self.threads
     }
+
+    /// Пакет GEMV: делим **задания**, а не строки внутри задания.
+    ///
+    /// Зачем: на MoE-слое за токен ~960 матриц по 0.5–1 МБ (gate/up/down
+    /// каждого эксперта). Дефолтная реализация звала `gemv` по очереди, а тот
+    /// на каждый вызов создавал потоки — это десятки микросекунд на матрицу,
+    /// то есть десятки миллисекунд на токен чисто на `std::thread::spawn`.
+    /// Здесь одно задание пула на группу матриц: потоков столько же, а побудка
+    /// дешевле создания.
+    fn gemv_many(&self, jobs: &mut [GemvJob<'_>]) -> Result<(), String> {
+        for j in jobs.iter() {
+            j.g.validate()?;
+            if j.y.len() < j.g.n_out {
+                return Err(format!("{}: y короче, чем n_out", j.g.name));
+            }
+            if !self.supports(j.g.dtype) {
+                return Err(format!(
+                    "{}: формат {} не поддержан — читаем: {}",
+                    j.g.name,
+                    j.g.dtype.name(),
+                    fulcrum_kernels::quant::supported_list()
+                ));
+            }
+        }
+        let workers = self.workers(jobs.len());
+        let total: usize = jobs.iter().map(|j| j.g.n_out * j.g.row_bytes).sum();
+        if workers == 1 || total < PARALLEL_MIN_BYTES {
+            for j in jobs.iter_mut() {
+                let n = j.g.n_out;
+                rows_dot(&j.g, &mut j.y[..n], 0)?;
+            }
+            return Ok(());
+        }
+
+        // Описание работы — простые числа и адреса, чтобы задание пула было
+        // `'static`; сами срезы живут до возврата `run`.
+        #[derive(Clone, Copy)]
+        struct Task {
+            idx: usize,
+            rows: usize,
+            row_bytes: usize,
+            dtype: DType,
+            x: usize,
+            x_len: usize,
+            y: usize,
+            n_out: usize,
+        }
+        let tasks: Vec<Task> = jobs
+            .iter_mut()
+            .enumerate()
+            .map(|(idx, j)| Task {
+                idx,
+                rows: j.g.rows.as_ptr() as usize,
+                row_bytes: j.g.row_bytes,
+                dtype: j.g.dtype,
+                x: j.g.x.as_ptr() as usize,
+                x_len: j.g.in_dim(),
+                y: j.y.as_mut_ptr() as usize,
+                n_out: j.g.n_out,
+            })
+            .collect();
+        let tasks = std::sync::Arc::new(tasks);
+        let errs: ErrSlot = Default::default();
+        let per = tasks.len().div_ceil(workers);
+        let mut batch: Vec<crate::pool::Job> = Vec::with_capacity(workers);
+        let mut start = 0usize;
+        while start < tasks.len() {
+            let end = (start + per).min(tasks.len());
+            let t = std::sync::Arc::clone(&tasks);
+            let slot = std::sync::Arc::clone(&errs);
+            batch.push(Box::new(move || {
+                for k in start..end {
+                    let task = &t[k];
+                    // SAFETY: у каждого задания свой `y` (проверено выше), `x`
+                    // общий только на чтение.
+                    let r = unsafe {
+                        rows_dot_ptr(
+                            task.rows as *const u8,
+                            task.row_bytes,
+                            task.dtype,
+                            task.x as *const f32,
+                            task.x_len,
+                            task.y as *mut f32,
+                            task.n_out,
+                            0,
+                        )
+                    };
+                    if let Err(e) = r {
+                        note_err(&slot, task.idx, e);
+                        return;
+                    }
+                }
+            }));
+            start = end;
+        }
+        crate::pool::global().run(batch);
+        let failed = errs.lock().unwrap_or_else(|p| p.into_inner()).take();
+        match failed {
+            Some((idx, e)) => Err(format!("{}: {e}", jobs[idx].g.name)),
+            None => Ok(()),
+        }
+    }
 }
 
-/// Скалярный GEMV для строк `first..first+y.len()` — общее тело однопоточного и
+/// GEMV для строк `first..first+y.len()` — общее тело однопоточного и
 /// многопоточного пути, поэтому они не могут разойтись в числах.
+///
+/// Считает `fulcrum_kernels::simd`: на x86_64 с AVX2 ниббл-коды раскрываются
+/// прямо в регистры и идут в `vfmadd`, без промежуточного f32-буфера на строку.
+/// Выключается `FULCRUM_SIMD=0` (тогда — прежний скалярный путь, тот же ответ
+/// с точностью до порядка суммирования внутри строки).
 fn rows_dot(g: &Gemv<'_>, y: &mut [f32], first: usize) -> Result<(), String> {
-    let d = g.in_dim();
-    let mut buf = vec![0f32; d.max(QK_K)];
-    for (j, out) in y.iter_mut().enumerate() {
+    // SAFETY: `y` — свой диапазон строк, `g.rows` покрывает `n_out` строк
+    // (проверено `Gemv::validate`), `g.x` длиной `in_dim()`.
+    unsafe {
+        rows_dot_ptr(
+            g.rows.as_ptr(),
+            g.row_bytes,
+            g.dtype,
+            g.x.as_ptr(),
+            g.in_dim(),
+            y.as_mut_ptr(),
+            y.len(),
+            first,
+        )
+    }
+}
+
+/// То же тело, но по указателям: так задание пула остаётся `'static`, а
+/// непересечение диапазонов гарантирует вызывающий (см. `Pool::run`).
+///
+/// # Safety
+///
+/// `rows` покрывает `first + n` строк по `row_bytes`; `x` — `x_len` значений;
+/// `y` — `n` значений, не пересекающихся с другими заданиями того же вызова;
+/// всё это живёт до возврата `Pool::run`.
+unsafe fn rows_dot_ptr(
+    rows: *const u8,
+    row_bytes: usize,
+    dtype: DType,
+    x: *const f32,
+    x_len: usize,
+    y: *mut f32,
+    n: usize,
+    first: usize,
+) -> Result<(), String> {
+    let x = std::slice::from_raw_parts(x, x_len);
+    for j in 0..n {
         let r = first + j;
-        let start = r * g.row_bytes;
-        let row = &g.rows[start..start + g.row_bytes];
-        let vals = &mut buf[..d];
-        dequant_row(g.dtype, row, vals).map_err(|e| format!("{}: строка {r}: {e}", g.name))?;
-        let mut acc = 0f32;
-        for i in 0..d {
-            acc += vals[i] * g.x[i];
-        }
-        *out = acc;
+        let row = std::slice::from_raw_parts(rows.add(r * row_bytes), row_bytes);
+        let v = fulcrum_kernels::simd::dot_row(dtype, row, x)
+            .map_err(|e| format!("строка {r}: {e}"))?;
+        *y.add(j) = v;
     }
     Ok(())
+}
+
+/// Порог, ниже которого пул не будим: на матрицу в 8 строк накладные расходы
+/// на побудку потоков больше самой работы.
+const PARALLEL_MIN_BYTES: usize = 64 * 1024;
+
+/// Общий сбор ошибок из заданий пула: первая ошибка важнее остальных.
+type ErrSlot = std::sync::Arc<std::sync::Mutex<Option<(usize, String)>>>;
+
+fn note_err(slot: &ErrSlot, idx: usize, e: String) {
+    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.is_none() {
+        *guard = Some((idx, e));
+    }
 }
 
 /// Умеем ли деквантовать этот формат (одно место правды для всех бэкендов).

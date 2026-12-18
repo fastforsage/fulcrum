@@ -28,6 +28,21 @@
 
 #include <hip/hip_runtime.h>
 
+// Волна 64 — это свойство GFX9, а не настройка. У gfx906 (Vega 20: MI50/MI60,
+// Radeon Pro VII) волна всегда 64 лейна, wave32 появился только в GFX10 (RDNA),
+// и для gfx9 такой цели у компилятора нет вовсе.
+//
+// Ядро на 64 завязано в трёх местах: `lane >> 5` делит волну на два супер-блока
+// (int8-путь), `__shfl_down(..., WAVE)` шириной 64 сшивает сумму по всей волне,
+// а хост считает `wave = threadIdx.x / 64` (BLOCK / WAVE строк на блок). На
+// карте с волной 32 результат не «медленнее», а неверный: shuffle не выходит за
+// свою волну, поэтому вторая половина лейнов посчитает слагаемые и не отдаст их
+// никому — сумма по строке потеряет половину вкладов, без единого сообщения.
+// Поэтому отказ на сборке hsaco, а не тихая порча чисел.
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 64
+#error "gemv_f32.hip написан под волну 64 лейна (GFX9). Для GFX10+ нужен порт: WAVE=32, lane>>5 -> lane>>4, ширина shuffle 32, ROWS_PER_BLOCK в hip.rs."
+#endif
+
 #define WAVE 64
 
 // Редукция суммы по волне: у каждой строки — своя волна, пишет лейн 0.
@@ -407,6 +422,27 @@ __device__ __forceinline__ float quant_row_dot(const unsigned char *__restrict__
     return acc;
 }
 
+// --- Квантованные веса × q8_1: целочисленные ядра (dp4a) ---------------------
+//
+// Форматы: Q4_K (12), Q5_K (13), Q6_K (14), IQ4_XS (23). Все четыре
+// раскладываются так, что код значения помещается в int8, поэтому скалярное
+// произведение становится целочисленным и `v_dot4_i32_i8` (`dp4a`) считает
+// четыре умножения со сложением за одну инструкцию:
+//
+//   Q4_K    код 0..15                       × d·sc, минимум −dmin·m
+//   Q5_K    код 0..31 (5-й бит в qh)        × d·sc, минимум −dmin·m
+//   Q6_K    код q−32 ∈ −32..31              × d·sc (шкала на 16 значений)
+//   IQ4_XS  код — таблица IQ4_NL ∈ −127..113 × d·(sc−32), без минимума
+//
+// Раскладка лейнов у всех одна: 32 лейна ведут один супер-блок (256 значений),
+// лейн делает два `dp4a` (по 4 значения), вторая половина волны берёт
+// следующий супер-блок (шаг 2). Единообразие не косметика: пакетное ядро
+// выбирает функцию по `dtype` в рантайме, и любая своя раскладка ломала бы
+// общий цикл.
+//
+// Умножение на шкалы — в float: `(d·sc)·d_a·(int)dot`. Это не «полу-float»:
+// целочисленным остаётся то, что и было целым (коды × активация), а шкала
+// формата — единственное, что в GGUF не целое.
 // --- Q4_K × q8_1: целочисленное ядро (dp4a) ----------------------------------
 //
 // Зачем. У Q4_K веса уже 4-битные, а поток `x` в f32 — 4 байта на значение, то
@@ -497,26 +533,199 @@ __device__ __forceinline__ float q4k_i8_row_dot(const unsigned char *__restrict_
     return acc;
 }
 
-extern "C" __global__ void gemv_q4k_i8(const unsigned char *__restrict__ w,
-                                       const unsigned char *__restrict__ xq,
-                                       float *__restrict__ y,
-                                       int n_in,
-                                       int n_out) {
+// --- Q5_K: тот же скелет, что у Q4_K, плюс пятый бит из `qh[32]` ---------------
+// Пятый бит значения `v` лежит в `qh[v & 31]`, бит `v >> 5`: для группы `g`
+// (64 значения) это биты `2g` и `2g+1` — та же пара, что у шкал Q4_K.
+__device__ __forceinline__ float q5k_i8_row_dot(const unsigned char *__restrict__ r,
+                                                const unsigned char *__restrict__ xq,
+                                                int lane,
+                                                int n_in) {
+    const signed char *qa = (const signed char *)xq;
+    const float *xd = (const float *)(xq + n_in);
+    const float *xs = xd + n_in / 32;
+
+    const int half = lane >> 5;
+    const int g = (lane & 31) >> 3;
+    const int t = lane & 7;
+    const int bit = 2 * g;
+
+    float acc = 0.0f;
+    for (int b = half; b < n_in / QK_K; b += 2) {
+        const unsigned char *blk = r + b * 176;
+        const float d = h2f(*(const unsigned short *)blk);
+        const float dmin = h2f(*(const unsigned short *)(blk + 2));
+        const unsigned char *scales = blk + 4;
+        const unsigned char *qh = blk + 16 + 4 * t;
+        const unsigned char *p = blk + 48 + g * 32 + 4 * t;
+
+        int lo = 0, hi = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int b_lo = (int)(p[i] & 0x0F) | (((int)(qh[i] >> bit) & 1) << 4);
+            const int b_hi = (int)(p[i] >> 4) | (((int)(qh[i] >> (bit + 1)) & 1) << 4);
+            lo |= b_lo << (8 * i);
+            hi |= b_hi << (8 * i);
+        }
+
+        const int base = b * QK_K + g * 64;
+        const int qlo = *(const int *)(qa + base + 4 * t);
+        const int qhi = *(const int *)(qa + base + 32 + 4 * t);
+
+        float s0, m0, s1, m1;
+        k_scale_min(2 * g, scales, &s0, &m0);
+        k_scale_min(2 * g + 1, scales, &s1, &m1);
+        const int sub0 = b * 8 + 2 * g;
+
+        acc += (d * s0) * xd[sub0] * (float)dot4_i8(lo, qlo, 0);
+        acc += (d * s1) * xd[sub0 + 1] * (float)dot4_i8(hi, qhi, 0);
+        if (t == 0) {
+            acc -= (dmin * m0) * xs[sub0];
+            acc -= (dmin * m1) * xs[sub0 + 1];
+        }
+    }
+    return acc;
+}
+
+// --- Q6_K: 210 байт на 256 значений, код `q−32`, шкала на 16 значений ----------
+// Блок — две половины по 128 значений, в каждой четыре 32-значных куска; кусок
+// `c` берёт байты `ql + (c&1)·32 + 4t`, старшие два бита — `qh[c]` со сдвигом
+// `2c`, а младшая/старшая 4-битка выбирается по `c >= 2`. Один лейн ведёт кусок
+// `c` в обеих половинах: байты те же, сдвиг тот же, отличаются лишь база (+64 у
+// `ql`, +32 у `qh`) и номер шкалы (+8).
+__device__ __forceinline__ float q6k_i8_row_dot(const unsigned char *__restrict__ r,
+                                                const unsigned char *__restrict__ xq,
+                                                int lane,
+                                                int n_in) {
+    const signed char *qa = (const signed char *)xq;
+    const float *xd = (const float *)(xq + n_in);
+
+    const int half = lane >> 5;
+    const int c = (lane & 31) >> 3;   // 0..3: номер 32-значного куска в половине
+    const int t = lane & 7;
+    const int shift = 2 * c;
+    const bool high = c >= 2;
+    const int ql_off = (c & 1) * 32;
+
+    float acc = 0.0f;
+    for (int b = half; b < n_in / QK_K; b += 2) {
+        const unsigned char *blk = r + b * 210;
+        const float d = h2f(*(const unsigned short *)(blk + 208));
+        const signed char *sc = (const signed char *)(blk + 192);
+
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const unsigned char *ql = blk + h * 64 + ql_off + 4 * t;
+            const unsigned char *qh = blk + 128 + h * 32 + 4 * t;
+            // Накопитель — `unsigned`: `q - 32` бывает отрицательным, и
+            // `((q-32) & 0xFF) << 24` как знаковый `int` — переполнение, то есть
+            // UB. На g++ (тест `hip-kernel-i8.sh`) это работало, на clang под
+            // gfx906 — нет: ровно Q6_K и IQ4_XS (единственные два формата с
+            // отрицательными кодами) расходились с float-путём на карте.
+            unsigned int codes = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int nib = high ? (int)(ql[i] >> 4) : (int)(ql[i] & 0x0F);
+                const int q = nib | (((int)(qh[i] >> shift) & 3) << 4);
+                codes |= ((unsigned int)(q - 32) & 0xFFu) << (8 * i);
+            }
+            const int idx = b * QK_K + h * 128 + c * 32 + 4 * t;
+            const int qq = *(const int *)(qa + idx);
+            // шкала веса — на 16 значений, то есть две на кусок
+            const int sci = h * 8 + 2 * c + (t >> 2);
+            const int ai = b * 8 + h * 4 + c;
+            acc += d * (float)sc[sci] * xd[ai] * (float)dot4_i8((int)codes, qq, 0);
+        }
+    }
+    return acc;
+}
+
+// --- IQ4_XS: 136 байт на 256 значений, значения — по таблице IQ4_NL ------------
+// Таблица нелинейная, но целиком помещается в int8 (−127…113), поэтому годится
+// прямо как операнд `dp4a`. Один лейн берёт четыре байта подблока (младшие
+// 4-битки — значения 4t..4t+3, старшие — 16+4t..16+4t+3), то есть 8 значений и
+// два `dp4a`; четыре лейна закрывают подблок, 32 лейна — супер-блок.
+__device__ __forceinline__ float iq4xs_i8_row_dot(const unsigned char *__restrict__ r,
+                                                  const unsigned char *__restrict__ xq,
+                                                  int lane,
+                                                  int n_in) {
+    const float KV[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                          1,    13,   25,  38,  53,  69,  89,  113};
+    const signed char *qa = (const signed char *)xq;
+    const float *xd = (const float *)(xq + n_in);
+
+    const int half = lane >> 5;
+    const int sb = (lane & 31) >> 2;  // 0..7: подблок (32 значения)
+    const int t = lane & 3;
+
+    float acc = 0.0f;
+    for (int b = half; b < n_in / QK_K; b += 2) {
+        const unsigned char *blk = r + b * 136;
+        const float d = h2f(*(const unsigned short *)blk);
+        const unsigned int sh = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8);
+        const unsigned char *sl = blk + 4;
+        const unsigned char *p = blk + 8 + sb * 16 + 4 * t;
+
+        const int lo = (sl[sb >> 1] >> (4 * (sb & 1))) & 0x0F;
+        const int hi = (int)((sh >> (2 * sb)) & 3);
+        const float dl = d * (float)((lo | (hi << 4)) - 32);
+
+        // Таблица IQ4_NL уходит в отрицательные значения (−127…113), поэтому
+        // байты собираются в `unsigned`: `<< 24` у байта со старшим битом — это
+        // переполнение знакового `int`, то есть UB (см. комментарий в Q6_K).
+        unsigned int cl = 0, ch = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            cl |= ((unsigned int)(int)KV[p[i] & 0x0F] & 0xFFu) << (8 * i);
+            ch |= ((unsigned int)(int)KV[p[i] >> 4] & 0xFFu) << (8 * i);
+        }
+        const int base = b * QK_K + sb * 32 + 4 * t;
+        const int qlo = *(const int *)(qa + base);
+        const int qhi = *(const int *)(qa + base + 16);
+        acc += dl * xd[b * 8 + sb] *
+               (float)(dot4_i8((int)cl, qlo, 0) + dot4_i8((int)ch, qhi, 0));
+    }
+    return acc;
+}
+
+// Одна строка матрицы в int8: выбор раскладки по формату. Неизвестный формат
+// сюда не попадает (хост проверяет его до запуска), но честнее вернуть ноль,
+// чем читать память по чужой раскладке.
+__device__ __forceinline__ float quant_i8_row_dot(const unsigned char *__restrict__ r,
+                                                  const unsigned char *__restrict__ xq,
+                                                  int lane,
+                                                  int n_in,
+                                                  int dtype) {
+    switch (dtype) {
+        case 12: return q4k_i8_row_dot(r, xq, lane, n_in);
+        case 13: return q5k_i8_row_dot(r, xq, lane, n_in);
+        case 14: return q6k_i8_row_dot(r, xq, lane, n_in);
+        case 23: return iq4xs_i8_row_dot(r, xq, lane, n_in);
+        default: return 0.0f;
+    }
+}
+
+// Аргументы — как у `gemv_quant`: формат и ширина строки приходят с хоста, так
+// что одно ядро закрывает все форматы (раньше формат был зашит в имя ядра).
+extern "C" __global__ void gemv_quant_i8(const unsigned char *__restrict__ w,
+                                         const unsigned char *__restrict__ xq,
+                                         float *__restrict__ y,
+                                         int n_in,
+                                         int n_out,
+                                         int dtype,
+                                         int row_bytes) {
     const int lane = threadIdx.x & (WAVE - 1);
     const int wave = threadIdx.x / WAVE;
     const int row = blockIdx.x * (blockDim.x / WAVE) + wave;
     if (row >= n_out) {
         return;
     }
-    const int row_bytes = (n_in / QK_K) * 144;
     const unsigned char *r = w + (long long)row * row_bytes;
-    row_epilogue(q4k_i8_row_dot(r, xq, lane, n_in), lane, y, row);
+    row_epilogue(quant_i8_row_dot(r, xq, lane, n_in, dtype), lane, y, row);
 }
 
 // Тот же счёт, но для пачки матриц: блок находит свою матрицу по `first_block`.
-extern "C" __global__ void gemv_q4k_i8_set(QuantSet s, int n_mat, int n_in,
-                                           int dtype, int row_bytes) {
-    (void)dtype;  // Q4_K: раскладка известна из n_in
+extern "C" __global__ void gemv_quant_i8_set(QuantSet s, int n_mat, int n_in,
+                                             int dtype, int row_bytes) {
     if (int(blockIdx.x) >= s.first_block[n_mat]) {
         return;
     }
@@ -531,8 +740,8 @@ extern "C" __global__ void gemv_q4k_i8_set(QuantSet s, int n_mat, int n_in,
         return;
     }
     const unsigned char *r = (const unsigned char *)s.w[m] + (long long)row * row_bytes;
-    row_epilogue(q4k_i8_row_dot(r, (const unsigned char *)s.x[m], lane, n_in), lane,
-                 s.y[m], row);
+    row_epilogue(quant_i8_row_dot(r, (const unsigned char *)s.x[m], lane, n_in, dtype),
+                 lane, s.y[m], row);
 }
 
 // --- Внимание одного токена (decode) по KV-кэшу в VRAM ------------------------

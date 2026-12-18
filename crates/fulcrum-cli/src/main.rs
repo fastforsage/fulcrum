@@ -122,13 +122,21 @@ fn usage() {
     out!("                        [--threads N] [--vram-mb N]");
     out!("       fulcrum devices      (что видит HIP: устройства, VRAM, версия)");
     out!("       fulcrum ppl <file.gguf> <текст|@файл> [--backend …]");
-    out!("                            (perplexity: контроль качества после оптимизаций)");
+    out!("                            (perplexity: контроль качества; FULCRUM_TRACE=1 —");
+    out!("                             ‖attn‖/‖ffn‖/‖x‖ по слоям, видно, где граф уезжает)");
     out!("       fulcrum bench [--device cpu|hip] [--hsaco FILE] [--size N] [--iters N] [--threads N]");
     out!("                            (замер GEMV: Гфлоп/с на выбранном устройстве)");
     out!("       fulcrum bench --quant q4k|q5k|q6k|iq4xs|q8|all [--size N]");
     out!("                            (замер квантованного ядра: мкс и ГБ/с по весам —");
     out!("                             это то, что определяет ток/с; FULCRUM_GEMV_LDS=0 —");
     out!("                             сравнить с чтением x из L2 вместо LDS)");
+    out!("       fulcrum bench --rocblas [--size N] [--hsaco FILE]");
+    out!("                            (плотный f32-GEMV: наше ядро против rocBLAS —");
+    out!("                             мкс, ГБ/с и сверка чисел; квантованные веса");
+    out!("                             rocBLAS не умеет — у него нет шкал на блок)");
+    out!("       fulcrum bench --pcie [--size 64] [--iters 10]");
+    out!("                            (сколько ГБ/с реально идёт хост ↔ карта: H2D и D2H,");
+    out!("                             плюс мс на токен при f=0.8 и f=0.15; ядра не нужны)");
     out!("       fulcrum logits <file.gguf> 1,9038,2501   (отладка: логиты по id)");
     out!("       fulcrum tensor <file.gguf> <name> [row]  (отладка: деквант строки)");
     out!("       fulcrum health [http://127.0.0.1:8090/health]   (exit 0 — жив)");
@@ -436,6 +444,18 @@ fn hsaco_path(flag: Option<&str>) -> Option<String> {
 /// Сначала библиотека, потом ядра: самая частая причина — «ROCm не стоит», и
 /// сообщение должно говорить именно об этом, а не про отсутствующий `.hsaco`.
 fn open_hip(hsaco: Option<&str>, vram_mb: Option<usize>) -> Result<HipBackend, String> {
+    let backend = open_hip_quiet(hsaco, vram_mb)?;
+    eprintln!(
+        "GPU: {} — под веса до {:.0} МиБ VRAM",
+        backend.describe(),
+        backend.vram_budget() as f64 / (1u64 << 20) as f64
+    );
+    Ok(backend)
+}
+
+/// То же, но без строки в stderr: нужно, когда в одном процессе поднимается
+/// два бэкенда (сравнение путей в `bench --rocblas`).
+fn open_hip_quiet(hsaco: Option<&str>, vram_mb: Option<usize>) -> Result<HipBackend, String> {
     let hip = fulcrum_hip::Hip::load().map_err(|e| e.to_string())?;
     let path = hsaco_path(hsaco).ok_or_else(|| {
         "не заданы ядра gfx906: укажите --hsaco FILE или FULCRUM_HIP_MODULE=... (см. docs/HIP.md)"
@@ -443,16 +463,10 @@ fn open_hip(hsaco: Option<&str>, vram_mb: Option<usize>) -> Result<HipBackend, S
     })?;
     let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     let backend = HipBackend::open_with_hip(hip, &bytes)?;
-    let backend = match vram_mb {
+    Ok(match vram_mb {
         Some(mb) => backend.with_vram_budget(mb),
         None => backend,
-    };
-    eprintln!(
-        "GPU: {} — под веса до {:.0} МиБ VRAM",
-        backend.describe(),
-        backend.vram_budget() as f64 / (1u64 << 20) as f64
-    );
-    Ok(backend)
+    })
 }
 
 /// Бэкенд по флагу. `hip` без GPU — ошибка (пользователь попросил явно),
@@ -464,6 +478,117 @@ fn require_gpu() -> bool {
 
 fn wants_gpu(v: Option<&str>) -> bool {
     matches!(v.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("true") | Some("yes"))
+}
+
+/// Сравнение двух путей для **плотного f32** GEMV: наше ядро и rocBLAS.
+///
+/// Зачем отдельно от `bench --quant`: rocBLAS умеет только плотные матрицы. У
+/// IQ4_XS/Q4_K/Q6_K своя шкала на 32 значения — применить её rocBLAS нечем,
+/// поэтому квантованные GEMV остаются на `dp4a`-ядрах, и приписывать rocBLAS
+/// ускорение 35B-модели было бы неправдой. А вот плотные f32-тензоры (F32 из
+/// файла и путь «деквант на CPU → VRAM») он считает заметно лучше нашего ядра.
+///
+/// Печатает микросекунды, ГБ/с по весам и Гфлоп/с для обоих путей плюс сверку
+/// чисел: ускорение, полученное ценой других чисел, нам не нужно.
+fn bench_rocblas(size: usize, iters: Option<usize>, hsaco: Option<&str>) {
+    let mut ours = open_hip_quiet(hsaco, None).unwrap_or_else(|e| {
+        eprintln!("ошибка GPU: {e}");
+        std::process::exit(1);
+    });
+    ours = ours.with_rocblas(false);
+    let mut blas = open_hip_quiet(hsaco, None).unwrap_or_else(|e| {
+        eprintln!("ошибка GPU: {e}");
+        std::process::exit(1);
+    });
+    blas = blas.with_rocblas(true);
+    eprintln!("GPU: {} — {}", ours.describe(), blas.rocblas_status());
+    if blas.rocblas_status().starts_with("rocBLAS нет") {
+        eprintln!(
+            "rocBLAS не найден: он идёт в комплекте ROCm (/opt/rocm/lib/librocblas.so). \
+             Сравнивать нечего — плотные f32 считает наше ядро."
+        );
+        std::process::exit(1);
+    }
+
+    // Те же данные, что у `bench`: детерминированные, без зависимостей.
+    let n = size * size;
+    let mut st: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((st >> 40) as f32 / 8_388_608.0) - 0.5
+    };
+    let mut w_bytes: Vec<u8> = Vec::with_capacity(n * 4);
+    for _ in 0..n {
+        w_bytes.extend_from_slice(&next().to_le_bytes());
+    }
+    let x: Vec<f32> = (0..size).map(|_| next()).collect();
+    let g = Gemv {
+        name: "bench.rocblas",
+        dtype: fulcrum_gguf::DType::F32,
+        rows: &w_bytes,
+        row_bytes: size * 4,
+        n_out: size,
+        x: &x,
+    };
+
+    let time_one = |backend: &dyn Backend, y: &mut Vec<f32>| -> f64 {
+        // прогрев: для GPU это ещё и заливка весов в VRAM
+        if let Err(e) = backend.gemv(&g, y) {
+            eprintln!("ошибка GEMV: {e}");
+            std::process::exit(1);
+        }
+        let n_iter = iters.unwrap_or_else(|| {
+            let t = std::time::Instant::now();
+            let _ = backend.gemv(&g, y);
+            let warm = t.elapsed().as_secs_f64().max(1e-9);
+            ((0.3 / warm).ceil() as usize).clamp(1, 200)
+        });
+        let t0 = std::time::Instant::now();
+        for _ in 0..n_iter {
+            if let Err(e) = backend.gemv(&g, y) {
+                eprintln!("ошибка GEMV: {e}");
+                std::process::exit(1);
+            }
+        }
+        t0.elapsed().as_secs_f64() / n_iter as f64
+    };
+
+    let mut y_ours = vec![0f32; size];
+    let mut y_blas = vec![0f32; size];
+    let ours_s = time_one(&ours, &mut y_ours);
+    let blas_s = time_one(&blas, &mut y_blas);
+
+    let bytes = (n * 4) as f64;
+    let flops = 2.0 * (size as f64) * (size as f64);
+    out!(
+        "формат:     f32 · матрица {size}×{size} ({:.1} МиБ по весам)",
+        bytes / (1u64 << 20) as f64
+    );
+    out!("путь                 мкс/вызов   ГБ/с по весам   Гфлоп/с");
+    out!("-------------------------------------------------------");
+    for (name, secs) in [("наше ядро gemv_f32", ours_s), ("rocBLAS sgemv", blas_s)] {
+        out!(
+            "{name:<20} {:>8.1}   {:>12.1}   {:>7.1}",
+            secs * 1e6,
+            bytes / secs / 1e9,
+            flops / secs / 1e9
+        );
+    }
+    // Сверка: путь rocBLAS не имеет права считать другие числа.
+    let worst = y_ours
+        .iter()
+        .zip(&y_blas)
+        .fold(0f32, |m, (a, b)| m.max((a - b).abs()))
+        / y_ours.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-9);
+    out!(
+        "разница:    {:.1}× по времени · числа {} (отн. {worst:.1e})",
+        ours_s / blas_s,
+        if worst < 1e-3 { "сошлись" } else { "РАСХОДЯТСЯ" }
+    );
+    out!(
+        "квантованные форматы (Q4_K/Q5_K/Q6_K/IQ4_XS) в rocBLAS не уходят: \
+         у него нет шкал на блок — там работают dp4a-ядра (bench --quant)"
+    );
 }
 
 /// Замер **квантованного** GEMV: то, чем модель реально считает на GPU.
@@ -516,7 +641,7 @@ fn bench_quant(
     if backend.is_gpu() {
         out!("транспорт:  {}", backend.stats_line().unwrap_or_default());
         out!(
-            "активации:  {} (Q4_K; FULCRUM_GEMV_INT8=0 — float-ядро)",
+            "активации:  {} (Q4_K/Q5_K/Q6_K/IQ4_XS; FULCRUM_GEMV_INT8=0 — float-ядро)",
             backend.activation_format()
         );
     }
@@ -601,8 +726,14 @@ fn bench_quant(
         // Сверка с CPU-эталоном: ядро может быть быстрым и неправильным.
         // Допуск зависит от точности активаций: int8-ядро (q8_1) физически не
         // может дать 1e-3 на Q4_K — его шум порядка 1e-2, и это ожидаемо.
-        let int8 = backend.activation_format() == "q8_1" && dtype == DType::Q4_K;
-        let tol = if int8 { 2e-2 } else { 1e-3 };
+        let int8 = backend.activation_format() == "q8_1" && fulcrum_runtime::hip::i8_supported(dtype);
+        // Допуски разные, потому что и ошибки разные по природе. int8 — шум
+        // 8-битной активации (2e-2). float — тот же f32, но сумма идёт лейн за
+        // лейном против построчной на CPU: на строках с взаимным погашением это
+        // даёт 1e-3 на сумме 0.33 при слагаемых порядка единиц. 1e-3 ловил
+        // именно это и печатал «1 строка расходится» на здоровом ядре, поэтому
+        // 5e-3: ошибка раскладки даёт единицы, третий знак её не маскирует.
+        let tol = if int8 { 2e-2 } else { 5e-3 };
         let cpu = CpuBackend::with_threads(resolve_threads(threads));
         let mut yc = vec![0f32; n_out];
         let check = match cpu.gemv(&g, &mut yc) {
@@ -623,6 +754,20 @@ fn bench_quant(
                         "ok".to_string()
                     }
                 } else {
+                    // Первые разошедшиеся строки — в stderr: по индексам видно,
+                    // где кончается «правильная» часть (периодичность блока,
+                    // строки или куска), и не нужно гадать по одному числу.
+                    let mut rows: Vec<String> = Vec::new();
+                    for i in 0..n_out {
+                        if rows.len() >= 5 {
+                            break;
+                        }
+                        let rel = (yc[i] - y[i]).abs() / yc[i].abs().max(1.0);
+                        if rel > tol {
+                            rows.push(format!("{i}: gpu {:.5} · cpu {:.5} · {rel:.1e}", y[i], yc[i]));
+                        }
+                    }
+                    eprintln!("  {name}: расходятся строки — {}", rows.join(" · "));
                     format!("{bad} строк расходятся (макс. откл. {worst:.1e})")
                 }
             }
@@ -634,6 +779,38 @@ fn bench_quant(
         out!("--------------------------------------------------------------");
         out!("ориентир: MI50 HBM ~800 ГБ/с. Если ГБ/с далеко от этого, упор в ядро,");
         out!("а не в карту. Сравните с FULCRUM_GEMV_LDS=0 (x из L2 вместо LDS).");
+    }
+}
+
+/// `fulcrum bench --pcie` — сколько ГБ/с реально идёт хост ↔ карта.
+///
+/// Это второй вход в модель скорости: время токена ≈ «веса из VRAM» +
+/// `f` · «все веса» / эта скорость (см. docs/DECODE-PLAN.md §1). Ядра для
+/// замера не нужны, поэтому .hsaco здесь не требуется.
+fn bench_pcie(size: usize, iters: Option<usize>) {
+    let hip = match fulcrum_hip::Hip::load() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("ошибка GPU: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mb = size.clamp(16, 512);
+    let iters = iters.unwrap_or(10).clamp(1, 200);
+    match fulcrum_runtime::hip::transfer_gbs(&hip, mb, iters) {
+        Ok((h2d, d2h)) => {
+            out!("шина: {mb} МБ × {iters} · H2D {h2d:.1} ГБ/с · D2H {d2h:.1} ГБ/с");
+            out!(
+                "токен ≈ 11 мс (1 ГБ весов из VRAM) + f · 1 ГБ / {h2d:.1} ГБ/с: \
+                 при f=0.8 — {:.0} мс, при f=0.15 — {:.0} мс",
+                1000.0 * 0.8 / h2d,
+                1000.0 * 0.15 / h2d
+            );
+        }
+        Err(e) => {
+            eprintln!("ошибка шины: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -738,10 +915,14 @@ fn bench(args: Vec<String>) {
     let mut iters: Option<usize> = None;
     let mut threads: Option<usize> = None;
     let mut quant: Option<String> = None;
+    let mut pcie = false;
+    let mut rocblas = false;
+    let mut device_given = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--device" | "--backend" => {
+                device_given = true;
                 device = match it.next().as_deref() {
                     Some("hip") | Some("gpu") => BackendKind::Hip,
                     Some("auto") => BackendKind::Auto,
@@ -749,6 +930,8 @@ fn bench(args: Vec<String>) {
                 }
             }
             "--hsaco" => hsaco = it.next(),
+            "--pcie" | "--transfer" => pcie = true,
+            "--rocblas" | "--compare-rocblas" => rocblas = true,
             "--quant" | "-q" => quant = it.next(),
             "--size" | "-s" => size = it.next().and_then(|v| v.parse().ok()).unwrap_or(size),
             "--iters" => iters = it.next().and_then(|v| v.parse().ok()),
@@ -762,6 +945,22 @@ fn bench(args: Vec<String>) {
     if size < 64 || size > 16384 {
         eprintln!("bench: размер должен быть 64…16384 (получено {size})");
         std::process::exit(2);
+    }
+    // `bench --quant` — это замер ядра: 2514 мкс на CPU против 107 мкс на
+    // gfx906. Без `--device` он молча мерил CPU, и в логе выходила «полоса
+    // в 20 раз хуже», хотя карту просто не спросили.
+    if quant.is_some() && !device_given {
+        device = BackendKind::Auto;
+    }
+
+    if pcie {
+        bench_pcie(size, iters);
+        return;
+    }
+
+    if rocblas {
+        bench_rocblas(size, iters, hsaco.as_deref());
+        return;
     }
 
     if let Some(q) = quant.as_deref() {
@@ -947,6 +1146,9 @@ fn ppl(path: &str, args: Vec<String>) {
     model.reset();
     let mut nll = 0f64;
     let mut worst: (f32, u32) = (0.0, 0);
+    // Первый же прогноз — самый быстрый признак «граф жив»: у исправной модели
+    // после первого токена уже видно осмысленное продолжение.
+    let mut first_pred: Option<(u32, f32)> = None;
     for i in 1..ids.len() {
         let lg = model.forward(ids[i - 1], i - 1);
         let t = ids[i] as usize;
@@ -956,6 +1158,14 @@ fn ppl(path: &str, args: Vec<String>) {
         nll += n;
         if n as f32 > worst.0 {
             worst = (n as f32, ids[i]);
+        }
+        if i == 1 {
+            let (best, best_lg) = lg
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |acc, (j, &x)| if x > acc.1 { (j, x) } else { acc });
+            let p = ((best_lg - max) as f64).exp() / sum;
+            first_pred = Some((best as u32, p as f32));
         }
     }
     let n = (ids.len() - 1) as f64;
@@ -974,6 +1184,10 @@ fn ppl(path: &str, args: Vec<String>) {
     out!("NLL:        {per_tok:.4} нат/токен, {bits:.4} бит/токен");
     out!("perplexity: {:.4}", per_tok.exp());
     out!("худший токен: id {} — {:.2} нат", worst.1, worst.0);
+    if let Some((id, p)) = first_pred {
+        let s = tok.token_str(id).unwrap_or("?");
+        out!("прогноз после 1-го токена: id {id} «{s}» p={p:.4}");
+    }
     if model.vram_used() > 0 {
         out!("в VRAM:     {:.1} МиБ под веса", model.vram_used() as f64 / (1u64 << 20) as f64);
     }
@@ -1022,8 +1236,32 @@ fn generate(path: &str, args: Vec<String>) {
         }
     }
 
-    if o.ctx > 0 {
-        model.set_ctx(o.ctx.min(model.ctx()));
+    // Контекст по умолчанию: не «сколько влезло в шапку», а сколько нужно
+    // генерации. У Ornith в шапке 262144 — это KV на ~5.9 ГиБ VRAM, и он
+    // молча отнимается у кэша весов: на 16 ГиБ карте веса уходят в PCIe
+    // (`f` → 0.8), и токен стоит 200 мс вместо 12. Модель от этого не
+    // ломается, поэтому забыть `--ctx` легко, а найти — тяжело.
+    let default_ctx = 8192;
+    let want_ctx = if o.ctx > 0 {
+        o.ctx.min(model.ctx())
+    } else {
+        default_ctx.min(model.ctx())
+    };
+    if o.ctx == 0 && model.ctx() > default_ctx {
+        eprintln!(
+            "ctx не задан: беру {want_ctx} вместо {} из шапки — KV на {} токенов съел бы \
+             VRAM у весов; для длинного контекста передайте --ctx N",
+            model.ctx(),
+            model.ctx()
+        );
+    }
+    if want_ctx != model.ctx() {
+        model.set_ctx(want_ctx);
+    }
+    // План VRAM — после выбора контекста: именно ctx решает, сколько VRAM
+    // останется весам (и, значит, какой будет f).
+    if let Some(line) = model.vram_plan() {
+        eprintln!("{line}");
     }
     let ctx_left = model.ctx().saturating_sub(o.n + 2);
     let mut prompt = o.prompt.clone();
@@ -1107,9 +1345,11 @@ fn generate_loop(
     // «считает» не отличить. Заодно видно, осели веса в VRAM или стримятся.
     let prefill_s = t_prefill.elapsed().as_secs_f32();
     if let Some(st) = model.backend_stats() {
-        eprintln!("префилл: {} токенов за {prefill_s:.1} c · {st}", ids.len());
+        // `\n` — потому что промпт выше печатается в stdout без перевода строки:
+        // без него в терминале выходило «Расскажи про Венерупрефилл: …».
+        eprintln!("\nпрефилл: {} токенов за {prefill_s:.1} c · {st}", ids.len());
     } else {
-        eprintln!("префилл: {} токенов за {prefill_s:.1} c", ids.len());
+        eprintln!("\nпрефилл: {} токенов за {prefill_s:.1} c", ids.len());
     }
     let mut slow = 0usize;
 

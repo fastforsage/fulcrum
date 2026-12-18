@@ -79,6 +79,22 @@ MODELS_DIR=/home/admin/models docker compose up -d --force-recreate
 docker exec fulcrum fulcrum devices
 ```
 
+Одна команда на всё (работает из любого каталога): собирает образ, пересоздаёт
+контейнер и прогоняет `doctor`, `bench --rocblas`, `bench --quant all`,
+`bench --pcie`, а если передать путь к модели — ещё и профиль с проверкой
+`rocBLAS`:
+
+```bash
+./scripts/gpu-check.sh                                    # сборка + замеры
+./scripts/gpu-check.sh /home/admin/models/model.gguf       # плюс профиль на модели
+```
+
+**Пути.** Проект и модели лежат на хосте (`/home/admin/projects/fulcrum`,
+`/home/admin/models`), но всё, что запущено **в контейнере**, видит модели только
+как `/models`: `fulcrum generate /home/admin/models/x.gguf` внутри контейнера
+упадёт — правильный путь `/models/x.gguf`. `gpu-check.sh` переводит одно в
+другое сам.
+
 Дальше — сборка и установка одной командой из корня репозитория:
 
 ```bash
@@ -348,6 +364,7 @@ JSON API — `GET /api/stats`, health — `GET /health`, адрес для кл�
 | `POST /api/model/unload` | выгрузить: `{"ok":true,"unloaded":true,"model":null}` |
 | `GET /api/model` | текущая модель и каталог: `{"model":{…},"dir":"/models"}` (`null`, если не загружена) |
 | `GET /api/bench?n=128&prompt=Hello` | замер: `{"tokens_per_sec","ttft_ms","prompt_tokens_per_sec","tokens","elapsed_ms",…}`; без модели — 503 |
+| `GET /api/bench/hw` | проверка машины: `{"ok","pcie":{"h2d_gbs","d2h_gbs","ms_f08","ms_f015"}}` или `pcie_error`, плюс `f`, `hits_pct` из профиля модели; HTTP 200 и без ROCm |
 | `GET /api/log?since=N` | `{"next":N,"lines":[…]}` — только новые строки журнала (кольцевой буфер на 500) |
 | `GET /api/selftest` | сервер сам дёргает свой `/v1/models` (с ключом из окружения): `{"ok":true,"status":200,"model":…,"key_ok":true}` |
 

@@ -486,6 +486,32 @@ fn bench_hip_without_gpu_exits_one() {
     assert!(stderr(&o).contains("ошибка GPU"), "{}", stderr(&o));
 }
 
+/// `bench --quant` без `--device` — это замер карты, а не CPU: иначе на
+/// gfx906-машине в логе оказывались 2514 мкс вместо 107 и это выглядело как
+/// «сборка сломалась».
+#[test]
+fn bench_quant_without_device_prefers_the_card() {
+    let o = run(&["bench", "--quant", "q4k", "--size", "256", "--iters", "2"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    // без ROCm `auto` честно падает на CPU и говорит об этом — но не молчит
+    assert!(out.contains("устройство:"), "{out}");
+    assert!(out.contains("формат q4k"), "{out}");
+}
+
+#[test]
+fn bench_quant_explicit_cpu_stays_cpu() {
+    let o = run(&["bench", "--quant", "q4k", "--device", "cpu", "--size", "256", "--iters", "2"]);
+    assert!(o.status.success(), "stderr: {}", stderr(&o));
+    assert!(stdout(&o).contains("устройство: cpu"), "{}", stdout(&o));
+}
+
+#[test]
+fn bench_help_lists_pcie() {
+    let out = stdout(&run(&["--help"]));
+    assert!(out.contains("bench --pcie"), "флаг не задокументирован: {out}");
+}
+
 #[test]
 fn bench_rejects_absurd_size() {
     let o = run(&["bench", "--size", "10"]);

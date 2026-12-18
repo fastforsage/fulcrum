@@ -148,6 +148,15 @@ impl AnyModel {
     }
 
     /// Сколько байт весов сейчас на устройстве (CPU — 0).
+    /// План VRAM: помещается ли модель в кэш весов и какой отсюда `f`.
+    /// `None` — бэкенд без бюджета (CPU) или модель без этой метрики.
+    pub fn vram_plan(&self) -> Option<String> {
+        match self {
+            AnyModel::Dense(_) => None,
+            AnyModel::Hybrid(m) => m.vram_plan(),
+        }
+    }
+
     pub fn vram_used(&self) -> usize {
         match self {
             AnyModel::Dense(m) => m.vram_used(),

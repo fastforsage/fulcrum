@@ -39,13 +39,13 @@ pub fn half_to_f32(h: u16) -> f32 {
 }
 
 #[inline]
-fn f16_at(b: &[u8], off: usize) -> f32 {
+pub(crate) fn f16_at(b: &[u8], off: usize) -> f32 {
     half_to_f32(u16::from_le_bytes([b[off], b[off + 1]]))
 }
 
 /// `get_scale_min_k4` из llama.cpp: 6-битные scale/min из 12 байт.
 #[inline]
-fn scale_min_k4(j: usize, q: &[u8]) -> (f32, f32) {
+pub(crate) fn scale_min_k4(j: usize, q: &[u8]) -> (f32, f32) {
     if j < 4 {
         ((q[j] & 63) as f32, (q[j + 4] & 63) as f32)
     } else {

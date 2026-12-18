@@ -55,3 +55,18 @@ for f in crates/*/kernels/hip/*.hip; do
         exit 1
     fi
 done
+
+# Обратная проверка: под волну 32 ядро обязано отказать на сборке, а не
+# собраться и посчитать неверно (см. `#error` в шапке `gemv_f32.hip`). Без этой
+# проверки защиту можно случайно снять правкой комментария, и никто не заметит:
+# на gfx906 всё зелено, а на RDNA сумма по строке теряет половину слагаемых.
+for f in crates/*/kernels/hip/*.hip; do
+    [ -e "$f" ] || continue
+    if g++ -std=c++17 -x c++ -fsyntax-only -I"$shim" -Wno-unknown-pragmas \
+        -D__AMDGCN_WAVEFRONT_SIZE=32 "$f" 2>/dev/null; then
+        echo "ОШИБКА: $f собрался под волну 32 — защита от RDNA не сработала" >&2
+        exit 1
+    else
+        echo "ok   волна 32 отвергнута $f"
+    fi
+done

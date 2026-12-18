@@ -188,11 +188,11 @@ hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t module, const cha
         *fn = (hipFunction_t)5;
         return HIP_SUCCESS;
     }
-    if (strcmp(name, "gemv_q4k_i8") == 0) {
+    if (strcmp(name, "gemv_quant_i8") == 0) {
         *fn = (hipFunction_t)6;
         return HIP_SUCCESS;
     }
-    if (strcmp(name, "gemv_q4k_i8_set") == 0) {
+    if (strcmp(name, "gemv_quant_i8_set") == 0) {
         *fn = (hipFunction_t)7;
         return HIP_SUCCESS;
     }
@@ -399,46 +399,48 @@ static int quant_set_of(void *const *params, const char **base_out, int *n_mat_o
     return HIP_SUCCESS;
 }
 
-static void k_scale_min_stub(int j, const unsigned char *q, float *sc, float *m) {
-    if (j < 4) {
-        *sc = (float)(q[j] & 63);
-        *m = (float)(q[j + 4] & 63);
-    } else {
-        *sc = (float)((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
-        *m = (float)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-    }
-}
-
-/* Целочисленное Q4_K × q8_1 — та же математика, что в gemv_q4k_i8:
- * `xq` = [int8 q[n_in]] [f32 d[n/32]] [f32 s[n/32]], шкалы подблоков по 32. */
-static void q4k_i8_row_stub(const unsigned char *r, const unsigned char *xq, int n_in,
-                            float *y, int row) {
+/* Целочисленное ядро `gemv_quant_i8`: эталон считается «в лоб» — строка
+ * деквантуется покомпонентно (`dq_*`), затем скалярное произведение с
+ * распакованными 8-битными активациями:
+ *   `xq` = [int8 q[n_in]] [f32 d[n/32]] [f32 s[n/32]].
+ *
+ * Почему не так, как в ядре: ядро читает коды четвёрками и раскладывает их по
+ * лейнам (`dp4a`), и ровно эта раскладка — самое хрупкое место (сдвиги, какие
+ * 4-битки в каком байте). Если бы заглушка повторяла раскладку, обе стороны
+ * могли бы ошибиться одинаково и «согласиться» — так уже было с ABI `QuantSet`.
+ * Здесь раскладки нет вовсе, поэтому расхождение видно в тесте.
+ *
+ * Член `−dmin·m` у Q4_K/Q5_K в ядре считается по точной сумме `x` (`xs`), здесь
+ * — по восстановленному x; разница на два порядка меньше шума активации. */
+static void i8_row_stub(const unsigned char *r, const unsigned char *xq, int n_in,
+                        int dtype, float *y, int row) {
     const signed char *qa = (const signed char *)xq;
-    const float *xd = (const float *)(xq + n_in);
-    const float *xs = (const float *)(xq + n_in) + n_in / 32;
-    float acc = 0.0f;
-    for (int b = 0; b < n_in / 256; b++) {
-        const unsigned char *blk = r + (size_t)b * 144;
-        const float d = h2f_stub(*(const unsigned short *)blk);
-        const float dmin = h2f_stub(*(const unsigned short *)(blk + 2));
-        const unsigned char *scales = blk + 4;
-        for (int g = 0; g < 4; g++) {
-            const unsigned char *p = blk + 16 + g * 32;
-            for (int sub = 0; sub < 2; sub++) {
-                const int is = 2 * g + sub;
-                float sc, mn;
-                k_scale_min_stub(is, scales, &sc, &mn);
-                int dot = 0;
-                for (int i = 0; i < 32; i++) {
-                    const int q = sub == 0 ? (p[i] & 0x0F) : (p[i] >> 4);
-                    const int idx = b * 256 + g * 64 + sub * 32 + i;
-                    dot += q * (int)qa[idx];
-                }
-                acc += (d * sc) * xd[b * 8 + is] * (float)dot;
-                acc -= (dmin * mn) * xs[b * 8 + is];
-            }
-        }
+    float *row_vals = (float *)malloc(sizeof(float) * (size_t)(n_in > 0 ? n_in : 1));
+    if (!row_vals) {
+        y[row] = NAN;
+        return;
     }
+    switch (dtype) {
+        case 8: dq_q8_0(r, row_vals, n_in); break;
+        case 12: dq_q4_k(r, row_vals, n_in); break;
+        case 13: dq_q5_k(r, row_vals, n_in); break;
+        case 14: dq_q6_k(r, row_vals, n_in); break;
+        case 23: dq_iq4_xs(r, row_vals, n_in); break;
+        default:
+            free(row_vals);
+            y[row] = NAN;
+            return;
+    }
+    // Активация в ядре — целые `qa` со шкалой `xd` на каждые 32 значения (плюс
+    // точная сумма `xs` для члена `−dmin·m`); здесь то же самое, но поэлементно
+    // и без раскладки по лейнам: сначала восстанавливаем x, потом умножаем.
+    const float *xd = (const float *)(xq + n_in);
+    float acc = 0.0f;
+    for (int i = 0; i < n_in; i++) {
+        const float x = (float)qa[i] * xd[i / 32];
+        acc += row_vals[i] * x;
+    }
+    free(row_vals);
     y[row] = acc;
 }
 
@@ -540,29 +542,31 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
     }
 
     if ((long)fn == 6) {
-        /* gemv_q4k_i8(w, xq, y, n_in, n_out) */
+        /* gemv_quant_i8(w, xq, y, n_in, n_out, dtype, row_bytes) */
         const unsigned char *w = *(const unsigned char **)params[0];
         const unsigned char *xq = *(const unsigned char **)params[1];
         float *y = *(float **)params[2];
         const int n_in = *(const int *)params[3];
         const int n_out = *(const int *)params[4];
+        const int dtype = *(const int *)params[5];
+        const int row_bytes = *(const int *)params[6];
         const unsigned long rows_per_block = bx >= 64 ? bx / 64 : 1;
         if ((unsigned long)gx * rows_per_block < (unsigned long)n_out) return 3;
+        if (row_bytes <= 0 || n_in <= 0) return 6;
         fulcrum_stub_launch_count++;
         fulcrum_stub_last_grid = (int)gx;
         for (int r = 0; r < n_out; r++) {
-            q4k_i8_row_stub(w + (size_t)r * (size_t)(n_in / 256) * 144, xq, n_in, y, r);
+            i8_row_stub(w + (size_t)r * (size_t)row_bytes, xq, n_in, dtype, y, r);
         }
         return HIP_SUCCESS;
     }
 
     if ((long)fn == 7) {
-        /* gemv_q4k_i8_set(QuantSet s, n_mat, n_in, dtype, row_bytes) */
+        /* gemv_quant_i8_set(QuantSet s, n_mat, n_in, dtype, row_bytes) */
         const char *base = NULL;
         int n_mat = 0, n_in = 0, dtype = 0, row_bytes = 0;
         int rc = quant_set_of(params, &base, &n_mat, &n_in, &dtype, &row_bytes);
         if (rc != HIP_SUCCESS) return rc;
-        (void)dtype;
         const unsigned char *const *w = (const unsigned char *const *)base;
         const unsigned char *const *x = (const unsigned char *const *)(base + 16 * sizeof(void *));
         float *const *y = (float *const *)(base + 32 * sizeof(void *));
@@ -571,7 +575,7 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn, unsigned int gx, unsigned int
         fulcrum_stub_last_grid = (int)gx;
         for (int m = 0; m < n_mat; m++) {
             for (int r = 0; r < n_out[m]; r++) {
-                q4k_i8_row_stub(w[m] + (size_t)r * (size_t)row_bytes, x[m], n_in, y[m], r);
+                i8_row_stub(w[m] + (size_t)r * (size_t)row_bytes, x[m], n_in, dtype, y[m], r);
             }
         }
         return HIP_SUCCESS;

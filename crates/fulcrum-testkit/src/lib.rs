@@ -783,13 +783,22 @@ pub fn hip_stub_source() -> &'static str {
     include_str!("hip_stub.c")
 }
 
-/// Собрать заглушку в `.so` через `gcc`. `None` — gcc нет или сборка не удалась.
+/// Исходник поддельной `librocblas.so` (см. `rocblas_stub.c`).
+///
+/// Зачем: у rocBLAS своя библиотека и свой хэндл, и проверять их надо так же —
+/// без карты. Заглушка считает `y = op(A)·x` на той же памяти, что HIP-заглушка
+/// выдаёт за VRAM, поэтому паритет с CPU получается настоящим.
+pub fn rocblas_stub_source() -> &'static str {
+    include_str!("rocblas_stub.c")
+}
+
+/// Собрать `.so` из исходника через `gcc`. `None` — gcc нет или сборка не удалась.
 ///
 /// Тесты на этом не падают: без компилятора C они просто пропускаются.
-pub fn build_hip_stub() -> Option<std::path::PathBuf> {
+fn build_shared(tag: &str, source: &str) -> Option<std::path::PathBuf> {
     use std::io::Write as _;
     let tag = format!(
-        "{}-{}",
+        "{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -797,11 +806,11 @@ pub fn build_hip_stub() -> Option<std::path::PathBuf> {
             .unwrap_or(0)
     );
     let dir = std::env::temp_dir();
-    let src = dir.join(format!("fulcrum-hip-stub-{tag}.c"));
-    let out = dir.join(format!("fulcrum-hip-stub-{tag}.so"));
+    let src = dir.join(format!("fulcrum-{tag}.c"));
+    let out = dir.join(format!("fulcrum-{tag}.so"));
     {
         let mut f = std::fs::File::create(&src).ok()?;
-        f.write_all(hip_stub_source().as_bytes()).ok()?;
+        f.write_all(source.as_bytes()).ok()?;
     }
     let status = std::process::Command::new("gcc")
         .args(["-shared", "-fPIC", "-O2", "-o"])
@@ -814,6 +823,16 @@ pub fn build_hip_stub() -> Option<std::path::PathBuf> {
         return None;
     }
     Some(out)
+}
+
+/// Собрать заглушку HIP в `.so`.
+pub fn build_hip_stub() -> Option<std::path::PathBuf> {
+    build_shared("hip-stub", hip_stub_source())
+}
+
+/// Собрать заглушку rocBLAS в `.so`.
+pub fn build_rocblas_stub() -> Option<std::path::PathBuf> {
+    build_shared("rocblas-stub", rocblas_stub_source())
 }
 
 impl Synth {
@@ -888,6 +907,78 @@ impl Synth {
         }
         b
     }
+}
+
+/// Байты матрицы `n_out × in_dim` в формате с int8-раскладкой.
+///
+/// Нужны, чтобы проверять квантованные ядра по форматам без настоящих моделей:
+/// шкалы ставятся осмысленные (d = 0.01, sc = 1, min = 0), коды — из LCG.
+/// Так значения получаются мелкими, но различимыми, и сумма по строке не
+/// вырождается в ноль — иначе относительная ошибка ничего не значит.
+///
+/// Поддержаны ровно те форматы, для которых есть int8-ядро:
+/// Q4_K (144 Б/256), Q5_K (176), Q6_K (210), IQ4_XS (136).
+///
+/// `dtype` — номер типа ggml (12 Q4_K, 13 Q5_K, 14 Q6_K, 23 IQ4_XS): сам
+/// testkit не тянет за собой `fulcrum-gguf`, чтобы остаться без зависимостей.
+pub fn quant_bytes(dtype: u32, n_out: usize, in_dim: usize, seed: u64) -> Vec<u8> {
+    assert_eq!(in_dim % 256, 0, "форматы K-квантов: in_dim кратен 256");
+    let block_bytes = match dtype {
+        12 => 144usize,
+        13 => 176,
+        14 => 210,
+        23 => 136,
+        other => panic!("quant_bytes: тип {other} не поддержан"),
+    };
+    let per_row = in_dim / 256;
+    let mut out = Vec::with_capacity(n_out * per_row * block_bytes);
+    for r in 0..n_out {
+        for b in 0..per_row {
+            let mut blk = vec![0u8; block_bytes];
+            let mut s = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(((r as u64) << 40) ^ (b as u64));
+            for byte in blk.iter_mut() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *byte = (s >> 33) as u8;
+            }
+            match dtype {
+                12 => {
+                    // d = 0.01, dmin = 0, sc первых четырёх подблоков = 1
+                    blk[0..2].copy_from_slice(&f16_bits(0.01).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f16_bits(0.0).to_le_bytes());
+                    for v in blk[4..8].iter_mut() {
+                        *v = 1;
+                    }
+                }
+                13 => {
+                    blk[0..2].copy_from_slice(&f16_bits(0.01).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f16_bits(0.0).to_le_bytes());
+                    for v in blk[4..8].iter_mut() {
+                        *v = 1;
+                    }
+                }
+                14 => {
+                    // 16 шкал подблоков = 1, d = 0.01 (в конце блока)
+                    for v in blk[192..208].iter_mut() {
+                        *v = 1;
+                    }
+                    blk[208..210].copy_from_slice(&f16_bits(0.01).to_le_bytes());
+                }
+                23 => {
+                    // d = 0.01, шкала подблока = 33 → 6-битка 33, то есть d·1
+                    blk[0..2].copy_from_slice(&f16_bits(0.01).to_le_bytes());
+                    blk[2..4].copy_from_slice(&0xAAAAu16.to_le_bytes()); // старшие 2 бита = 2
+                    for v in blk[4..8].iter_mut() {
+                        *v = 0x11; // младшие 4 бита = 1
+                    }
+                }
+                _ => unreachable!(),
+            }
+            out.extend_from_slice(&blk);
+        }
+    }
+    out
 }
 
 /// Байты Q4_K-матрицы `n_out × n_in` с **ненулевыми** конечными значениями.

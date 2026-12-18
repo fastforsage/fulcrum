@@ -510,7 +510,9 @@ fn hip_quant_kernel_matches_cpu_on_q8_0_weights() {
         let a = cpu.eval_tokens(prompt);
         let b = gpu.eval_tokens(prompt);
         let diff = max_rel_diff(&a, &b);
-        assert!(diff < 1e-6, "Q8_0: HIP и CPU разошлись на {prompt:?}: {diff:e}");
+        // 3e-5, а не 1e-6: CPU суммирует строку в восьми полосах AVX2, HIP —
+        // своим порядком. Ошибка раскладки даёт порядок единиц, а не 2e-6.
+        assert!(diff < 3e-5, "Q8_0: HIP и CPU разошлись на {prompt:?}: {diff:e}");
     }
 }
 
@@ -518,6 +520,10 @@ fn hip_quant_kernel_matches_cpu_on_q8_0_weights() {
 /// основные в APEX/UD-квантах 35B, Q5_K/Q6_K — хвост), сверяются с CPU
 /// байт-в-байт: раскладка `ql/qh/sc` и таблица IQ4_NL должны совпадать с
 /// `quant.rs`, иначе модель посчитается тихо неправильно.
+///
+/// Допуск 3e-5, а не 1e-6: CPU теперь считает строку AVX2-ядром (восемь полос,
+/// свёртка в конце), а HIP — своим порядком. Проверяется раскладка, а ошибка
+/// раскладки даёт расхождение в единицы, не в 3e-6.
 fn quant_parity(dtype: u32, name: &str) {
     let Some(lib) = fulcrum_testkit::build_hip_stub() else {
         eprintln!("пропуск: нет gcc");
@@ -532,11 +538,11 @@ fn quant_parity(dtype: u32, name: &str) {
     let mut gpu =
         LlamaModel::load_with_backend(&path, Box::new(backend.with_gemv_int8(false))).unwrap();
 
-    for prompt in [&[3u32, 17, 42][..], &[7, 2][..]] {
+    for prompt in [&[7][..], &[2][..], &[7, 2, 3][..], &[3, 17, 42][..], &[7, 2][..]] {
         let a = cpu.eval_tokens(prompt);
         let b = gpu.eval_tokens(prompt);
         let diff = max_rel_diff(&a, &b);
-        assert!(diff < 1e-6, "{name}: HIP и CPU разошлись на {prompt:?}: {diff:e}");
+        assert!(diff < 3e-5, "{name}: HIP и CPU разошлись на {prompt:?}: {diff:e}");
     }
 }
 
@@ -803,6 +809,11 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 ///
 /// Сверка идёт с CPU (независимый деквант) и с float-путём того же бэкенда:
 /// первое ловит неверный `pack_q8_1`, второе — неверное чтение шкал в ядре.
+///
+/// Модель здесь одна — Q4_K: на синтетическом файле Q6_K логиты получаются
+/// мелкие на фоне больших внутренних величин, и относительная ошибка на логитах
+/// шумит сильнее самого допуска. Остальные форматы проверяются на уровне GEMV
+/// (`hip_int8_matches_float_for_every_format`), где шум виден без этой подмены.
 #[test]
 fn hip_int8_kernel_is_within_quantization_noise() {
     let Some(lib) = fulcrum_testkit::build_hip_stub() else {
@@ -850,6 +861,60 @@ fn hip_int8_kernel_is_within_quantization_noise() {
     assert_eq!(exact.activation_format(), "f32");
 }
 
+/// int8-ядро обязано считать то же, что float-ядро, **для каждого формата**:
+/// у Q4_K, Q5_K, Q6_K и IQ4_XS разные длины блоков, разные места шкал и разные
+/// сдвиги у кодов, то есть одна раскладка ничего не говорит про остальные три.
+///
+/// Сравниваются два пути одного бэкенда (float и int8) на одной и той же
+/// матрице: float-путь разбирает байты файла в лоб, int8 раскладывает их
+/// четвёрками по лейнам. Расхождение здесь — это раскладка, а не квантование:
+/// шум 8-битной активации на порядок меньше допуска.
+#[test]
+fn hip_int8_matches_float_for_every_format() {
+    use fulcrum_gguf::DType;
+    let Some(lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let (n_out, in_dim) = (48usize, 512usize);
+    let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32 * 0.017).sin()) * 0.4).collect();
+
+    for (dtype, name) in [
+        (DType::Q4_K, "Q4_K"),
+        (DType::Q5_K, "Q5_K"),
+        (DType::Q6_K, "Q6_K"),
+        (DType::IQ4_XS, "IQ4_XS"),
+    ] {
+        let rows = fulcrum_testkit::quant_bytes(dtype as u32, n_out, in_dim, 0x5EED);
+        let row_bytes = rows.len() / n_out;
+        let g = fulcrum_runtime::backend::Gemv {
+            name: "i8.gemv",
+            dtype,
+            rows: &rows,
+            row_bytes,
+            n_out,
+            x: &x,
+        };
+        let run = |int8: bool| -> Vec<f32> {
+            let hip = fulcrum_hip::Hip::load_lib(lib.to_str().unwrap()).unwrap();
+            let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
+                .unwrap()
+                .with_gemv_int8(int8)
+                // на заглушке `dp4a` считается переносимым кодом и сходится на
+                // всех четырёх форматах; на карте Q6_K/IQ4_XS пока выключены
+                .with_gemv_int8_all_formats(int8);
+            let mut y = vec![0f32; n_out];
+            backend.gemv(&g, &mut y).unwrap();
+            y
+        };
+        let fast = run(true);
+        let exact = run(false);
+        let d = max_rel_diff(&exact, &fast);
+        assert!(d < 3e-2, "{name}: int8 ушёл от float на {d:e}");
+        assert!(cosine(&exact, &fast) > 0.9999, "{name}: int8 сменил направление");
+    }
+}
+
 /// Упаковка `x` в q8_1: шкала на каждые 32 значения, сумма — по настоящим `x`,
 /// восстановление в пределах шага квантования. Ошибка здесь тихо ломает все
 /// int8-GEMV сразу, а видно её только по качеству текста.
@@ -886,4 +951,217 @@ fn pack_q8_1_keeps_scales_and_sums() {
             assert!((back - v).abs() <= d[b], "значение {}: {back} против {v}", b * 32 + i);
         }
     }
+}
+
+// --- rocBLAS: плотные f32 только ------------------------------------------
+
+/// `y = W·x` для плотных f32-весов умеет не только наше ядро: это ровно
+/// `sgemv`, и rocBLAS считает его лучше. Проверяем три вещи на заглушке:
+/// числа совпадают с эталоном, в профиле видно, что GEMV ушёл в rocBLAS, и
+/// квантованные веса туда **не** попадают (у rocBLAS нет построчных шкал).
+#[test]
+fn hip_dense_f32_gemv_goes_through_rocblas() {
+    let (Some(hip_lib), Some(rb_lib)) = (
+        fulcrum_testkit::build_hip_stub(),
+        fulcrum_testkit::build_rocblas_stub(),
+    ) else {
+        eprintln!("пропуск: нет gcc — заглушки не собрать");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(hip_lib.to_str().unwrap()).expect("заглушка HIP");
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
+        .expect("модуль+ядро")
+        .with_rocblas_lib(rb_lib.to_str().unwrap());
+    assert!(backend.describe().contains("rocBLAS"), "{}", backend.describe());
+
+    let (n_out, n_in) = (8usize, 64usize);
+    let mut rows: Vec<u8> = Vec::new();
+    for r in 0..n_out {
+        for i in 0..n_in {
+            let v = (((r * n_in + i) as f32) * 0.017).sin();
+            rows.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let x: Vec<f32> = (0..n_in).map(|i| ((i as f32 + 1.0) * 0.31).cos()).collect();
+    let g = Gemv {
+        name: "плотные f32",
+        dtype: DType::F32,
+        rows: &rows,
+        row_bytes: n_in * 4,
+        n_out,
+        x: &x,
+    };
+
+    let mut got = vec![0f32; n_out];
+    backend.gemv(&g, &mut got).unwrap();
+    let mut want = vec![0f32; n_out];
+    RefBackend.gemv(&g, &mut want).unwrap();
+    let diff = max_rel_diff(&want, &got);
+    assert!(diff < 1e-6, "rocBLAS и эталон разошлись: {diff:e}");
+
+    let line = backend.stats_line().unwrap();
+    assert!(line.contains("rocBLAS 1 GEMV"), "rocBLAS не участвовал: {line}");
+
+    // квантованный GEMV — мимо rocBLAS: он не умеет блочные шкалы
+    let vals: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.13).sin() * 9.0).collect();
+    let q4 = q4_k_row(&vals);
+    let xq: Vec<f32> = (0..256).map(|i| ((i as f32 + 2.0) * 0.07).cos()).collect();
+    let gq = Gemv {
+        name: "q4k",
+        dtype: DType::Q4_K,
+        rows: &q4,
+        row_bytes: 144,
+        n_out: 1,
+        x: &xq,
+    };
+    let mut yq = vec![0f32; 1];
+    backend.gemv(&gq, &mut yq).unwrap();
+    let line = backend.stats_line().unwrap();
+    assert!(
+        line.contains("rocBLAS 1 GEMV"),
+        "квантованный GEMV ушёл в rocBLAS, а не должен: {line}"
+    );
+}
+
+/// Без библиотеки rocBLAS плотный путь работает как раньше и молчит про неё:
+/// отсутствие необязательного ускорителя не должно менять числа или падать.
+#[test]
+fn hip_dense_f32_without_rocblas_uses_our_kernel() {
+    let Some(hip_lib) = fulcrum_testkit::build_hip_stub() else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(hip_lib.to_str().unwrap()).expect("заглушка HIP");
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO").unwrap();
+
+    let (n_out, n_in) = (4usize, 32usize);
+    let mut rows: Vec<u8> = Vec::new();
+    for r in 0..n_out {
+        for i in 0..n_in {
+            rows.extend_from_slice(&((((r * n_in + i) as f32) * 0.05).sin()).to_le_bytes());
+        }
+    }
+    let x: Vec<f32> = (0..n_in).map(|i| ((i as f32 + 0.5) * 0.21).sin()).collect();
+    let g = Gemv { name: "f32", dtype: DType::F32, rows: &rows, row_bytes: n_in * 4, n_out, x: &x };
+    let mut got = vec![0f32; n_out];
+    backend.gemv(&g, &mut got).unwrap();
+    let mut want = vec![0f32; n_out];
+    RefBackend.gemv(&g, &mut want).unwrap();
+    assert!(max_rel_diff(&want, &got) < 1e-6);
+    assert!(!backend.stats_line().unwrap().contains("rocBLAS"));
+}
+
+/// Квантованная модель: rocBLAS загружен, но звать его не с чем. Профиль
+/// говорит это прямо — иначе выглядит, будто библиотеку положили рядом зря.
+#[test]
+fn quantized_model_reports_rocblas_has_nothing_to_do() {
+    let (Some(hip_lib), Some(rb_lib)) = (
+        fulcrum_testkit::build_hip_stub(),
+        fulcrum_testkit::build_rocblas_stub(),
+    ) else {
+        eprintln!("пропуск: нет gcc");
+        return;
+    };
+    let hip = fulcrum_hip::Hip::load_lib(hip_lib.to_str().unwrap()).expect("заглушка HIP");
+    let backend = HipBackend::open_with_hip(hip, b"FULCRUM-STUB-HSACO")
+        .unwrap()
+        .with_rocblas_lib(rb_lib.to_str().unwrap());
+
+    let vals: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.19).sin() * 7.0).collect();
+    let q4 = q4_k_row(&vals);
+    let x: Vec<f32> = (0..256).map(|i| ((i as f32 + 1.0) * 0.05).cos()).collect();
+    let g = Gemv { name: "q4k", dtype: DType::Q4_K, rows: &q4, row_bytes: 144, n_out: 1, x: &x };
+    let mut y = vec![0f32; 1];
+    backend.gemv(&g, &mut y).unwrap();
+
+    let line = backend.stats_line().unwrap();
+    assert!(
+        line.contains("rocBLAS загружен, но GEMV через него 0"),
+        "профиль молчит про неиспользованный rocBLAS: {line}"
+    );
+}
+
+/// Векторное ядро (`dot_row`) против независимого эталона: строки пишут те же
+/// упаковщики, что в ggml-тестах, а сумма считается в f64 по `dequant`-значениям.
+/// Так ловится не «вектор согласился со скаляром», а ошибка чтения раскладки.
+#[test]
+fn simd_dot_matches_independent_f64_reference() {
+    let vals: Vec<f32> = (0..256)
+        .map(|i| (((i as f32) * 0.37).sin().abs() * 20.0).round())
+        .collect();
+    let x: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.031).cos()).collect();
+    let cases = [
+        (DType::Q4_K, q4_k_row(&vals)),
+        (DType::Q5_K, q5_k_row(&vals)),
+        (DType::Q6_K, q6_k_row(&vals)),
+        (DType::Q8_0, q8_0_row(&vals)),
+    ];
+    for (dtype, row) in cases {
+        let mut deq = vec![0f32; 256];
+        fulcrum_kernels::quant::dequant_row_by_id(dtype as u32, &row, &mut deq).unwrap();
+        let want: f64 = deq.iter().zip(&x).map(|(w, xi)| *w as f64 * *xi as f64).sum();
+        let got = fulcrum_kernels::simd::dot_row(dtype, &row, &x).unwrap();
+        let diff = (got as f64 - want).abs() / want.abs().max(1e-9);
+        assert!(diff < 1e-5, "{dtype:?}: {got} против {want} (отн. {diff})");
+    }
+}
+
+/// Пакет GEMV на CPU делит **задания** между потоками пула, а не сумму внутри
+/// строки. Числа обязаны совпасть с поштучным запуском бит-в-бит.
+#[test]
+fn cpu_gemv_many_matches_one_by_one_bitwise() {
+    use fulcrum_runtime::backend::GemvJob;
+
+    let in_dim = 256usize;
+    let x: Vec<f32> = (0..in_dim).map(|i| ((i as f32 + 1.0) * 0.19).sin()).collect();
+    let mats: Vec<Vec<u8>> = (0..12usize)
+        .map(|m| {
+            let mut buf = Vec::new();
+            for r in 0..1 + m % 5 {
+                let vals: Vec<f32> = (0..in_dim)
+                    .map(|i| (((i + r * 7 + m * 3) as f32) * 0.23).sin().abs() * 15.0)
+                    .collect();
+                buf.extend_from_slice(&q4_k_row(&vals));
+            }
+            buf
+        })
+        .collect();
+    let heights: Vec<usize> = (0..mats.len()).map(|m| 1 + m % 5).collect();
+
+    let single = CpuBackend::with_threads(1);
+    let mut one: Vec<Vec<f32>> = heights.iter().map(|&n| vec![0f32; n]).collect();
+    for (i, y) in one.iter_mut().enumerate() {
+        let g = Gemv {
+            name: "w",
+            dtype: DType::Q4_K,
+            rows: &mats[i],
+            row_bytes: 144,
+            n_out: heights[i],
+            x: &x,
+        };
+        single.gemv(&g, y).unwrap();
+    }
+
+    let mut batched: Vec<Vec<f32>> = heights.iter().map(|&n| vec![0f32; n]).collect();
+    {
+        let mut jobs: Vec<GemvJob<'_>> = batched
+            .iter_mut()
+            .enumerate()
+            .map(|(i, y)| {
+                GemvJob::new(
+                    Gemv {
+                        name: "w",
+                        dtype: DType::Q4_K,
+                        rows: &mats[i],
+                        row_bytes: 144,
+                        n_out: heights[i],
+                        x: &x,
+                    },
+                    y,
+                )
+            })
+            .collect();
+        CpuBackend::with_threads(8).gemv_many(&mut jobs).unwrap();
+    }
+    assert_eq!(one, batched, "пакет на пуле разошёлся с поштучным запуском");
 }
