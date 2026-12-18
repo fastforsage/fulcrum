@@ -510,7 +510,9 @@ fn hip_quant_kernel_matches_cpu_on_q8_0_weights() {
         let a = cpu.eval_tokens(prompt);
         let b = gpu.eval_tokens(prompt);
         let diff = max_rel_diff(&a, &b);
-        assert!(diff < 1e-6, "Q8_0: HIP и CPU разошлись на {prompt:?}: {diff:e}");
+        // 3e-5, а не 1e-6: CPU суммирует строку в восьми полосах AVX2, HIP —
+        // своим порядком. Ошибка раскладки даёт порядок единиц, а не 2e-6.
+        assert!(diff < 3e-5, "Q8_0: HIP и CPU разошлись на {prompt:?}: {diff:e}");
     }
 }
 
@@ -518,6 +520,10 @@ fn hip_quant_kernel_matches_cpu_on_q8_0_weights() {
 /// основные в APEX/UD-квантах 35B, Q5_K/Q6_K — хвост), сверяются с CPU
 /// байт-в-байт: раскладка `ql/qh/sc` и таблица IQ4_NL должны совпадать с
 /// `quant.rs`, иначе модель посчитается тихо неправильно.
+///
+/// Допуск 3e-5, а не 1e-6: CPU теперь считает строку AVX2-ядром (восемь полос,
+/// свёртка в конце), а HIP — своим порядком. Проверяется раскладка, а ошибка
+/// раскладки даёт расхождение в единицы, не в 3e-6.
 fn quant_parity(dtype: u32, name: &str) {
     let Some(lib) = fulcrum_testkit::build_hip_stub() else {
         eprintln!("пропуск: нет gcc");
@@ -536,7 +542,7 @@ fn quant_parity(dtype: u32, name: &str) {
         let a = cpu.eval_tokens(prompt);
         let b = gpu.eval_tokens(prompt);
         let diff = max_rel_diff(&a, &b);
-        assert!(diff < 1e-6, "{name}: HIP и CPU разошлись на {prompt:?}: {diff:e}");
+        assert!(diff < 3e-5, "{name}: HIP и CPU разошлись на {prompt:?}: {diff:e}");
     }
 }
 

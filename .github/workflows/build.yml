@@ -37,17 +37,6 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked --all-targets
 
-      # Диагностика без логов: текст ошибки уходит в аннотации проверки, а они
-      # читаются через API там, где логи задания недоступны.
-      - name: ошибки в аннотациях
-        if: failure()
-        run: |
-          set +e
-          cargo test --workspace --locked --all-targets 2>&1 | tee /tmp/all.log > /dev/null
-          grep -E "(^error|panicked|FAILED|assertion|  -->|left:|right:)" -A 3 /tmp/all.log | head -400 > /tmp/err.txt
-          echo "строк: $(wc -l < /tmp/err.txt)"
-          python3 -c "import pathlib;t=pathlib.Path('/tmp/err.txt').read_text(errors='replace');m=t.replace('%','%25').replace(chr(10),'%0A')[:60000];print('::error title=compile::'+m)"
-
       # --all-targets не включает doctest, а пример в документации GgufBuilder
       # компилируется и выполняется — пусть это тоже проверяется
       - name: doctest
