@@ -155,7 +155,8 @@ mod x86 {
     /// Старший бит кванта Q5_K: у пары под-блоков `t` он лежит в бите `2t`
     /// каждого байта `qh`. Шифт 16-битными словами «загрязняет» старшие биты
     /// байта — маска `1` это снимает, ровно как в ggml.
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "fma")]
     unsafe fn q5_hi_bits(qh: __m128i, t: usize) -> __m128i {
         let one = _mm_set1_epi8(1);
         let sh = match t {
@@ -168,7 +169,8 @@ mod x86 {
     }
 
     /// Два старших бита кванта Q6_K (значение `0..3`, сдвинутое в `<<4`).
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "fma")]
     unsafe fn q6_hi_bits(qh: __m128i, s: usize) -> __m128i {
         let three = _mm_set1_epi8(3);
         let sh = match s {
@@ -181,7 +183,8 @@ mod x86 {
     }
 
     /// Q4_K: 144 байта на 256 значений, 8 под-блоков по 32.
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "fma")]
     pub unsafe fn dot_q4_k_avx2(row: &[u8], x: &[f32], blocks: usize) -> f32 {
         let mask = _mm_set1_epi8(0x0F);
         let mut acc = _mm256_setzero_ps();
@@ -217,7 +220,8 @@ mod x86 {
     }
 
     /// Q5_K: 176 байт (d, dmin, scales[12], qh[32], ql[128]).
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "fma")]
     pub unsafe fn dot_q5_k_avx2(row: &[u8], x: &[f32], blocks: usize) -> f32 {
         let mask = _mm_set1_epi8(0x0F);
         let mut acc = _mm256_setzero_ps();
@@ -264,7 +268,8 @@ mod x86 {
 
     /// Q6_K: 210 байт (`ql[128]`, `qh[64]`, `scales[16]` i8, `d` f16 в конце).
     /// Код 0..63 со смещением 32, шкала — на 16 значений.
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "fma")]
     pub unsafe fn dot_q6_k_avx2(row: &[u8], x: &[f32], blocks: usize) -> f32 {
         let mask = _mm_set1_epi8(0x0F);
         let bias = _mm256_set1_epi32(32);
@@ -313,7 +318,8 @@ mod x86 {
 
     /// IQ4_XS: 136 байт на 256 значений; коды — индексы в таблицу `IQ4_NL`,
     /// которая целиком влезает в один 16-байтный `pshufb`.
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "fma")]
     pub unsafe fn dot_iq4_xs_avx2(row: &[u8], x: &[f32], blocks: usize) -> f32 {
         let tbl = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
         let nib = _mm_set1_epi8(0x0F);
@@ -355,7 +361,8 @@ mod x86 {
     }
 
     /// Q8_0: 34 байта на 32 значения (`d`, затем 32 `i8`).
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "fma")]
     pub unsafe fn dot_q8_0_avx2(row: &[u8], x: &[f32], blocks: usize) -> f32 {
         let mut acc = _mm256_setzero_ps();
         let mut xo = 0usize;
